@@ -24,6 +24,14 @@ from src.core.config.constants import (
     SHAZAM_REQUEST_DELAY_SECONDS,
     ACOUSTID_LOOKUP_ENDPOINT,
     AUDIOTAG_ENDPOINT,
+    DEFAULT_LONG_SCAN_SEMITONE_STEPS,
+    DEFAULT_LONG_SCAN_SPEED_DRIFT_STEPS,
+    DEFAULT_ALLOW_CLOUD_LONG_SCAN,
+    SYNTH_TEMP_DIRNAME,
+    DISCORD_MAX_RETRIES,
+    DISCORD_EMBED_COLOR_HIGH_CONFIDENCE,
+    REPORT_FILENAME_PREFIX,
+    SUPPORTED_REPORT_FORMATS,
 )
 from src.core.config.models import (
     LocalMatchResult,
@@ -380,3 +388,73 @@ def test_local_match_result_and_options(tmp_path: Path) -> None:
     )
     assert result.candidate_id == 5
     assert result.early_stopped is True
+
+
+def test_long_scan_and_notification_constants() -> None:
+    """Verify presence and validity of Milestone 5 constants."""
+    assert len(DEFAULT_LONG_SCAN_SEMITONE_STEPS) > 0
+    assert len(DEFAULT_LONG_SCAN_SPEED_DRIFT_STEPS) > 0
+    assert DEFAULT_ALLOW_CLOUD_LONG_SCAN is False
+    assert SYNTH_TEMP_DIRNAME == ".tmp_variations"
+    assert DISCORD_MAX_RETRIES == 3
+    assert DISCORD_EMBED_COLOR_HIGH_CONFIDENCE == 0x10B981
+    assert REPORT_FILENAME_PREFIX == "asterismo_scan_report"
+    assert "json" in SUPPORTED_REPORT_FORMATS
+    assert "csv" in SUPPORTED_REPORT_FORMATS
+    assert "md" in SUPPORTED_REPORT_FORMATS
+
+
+def test_app_settings_long_scan_configuration(tmp_path: Path) -> None:
+    """Verify AppSettings handling of long scan parameters."""
+    base_dir = tmp_path / "app_root"
+    settings = AppSettings.default(base_dir)
+
+    assert settings.long_scan_semitones == DEFAULT_LONG_SCAN_SEMITONE_STEPS
+    assert settings.long_scan_speed_drifts == DEFAULT_LONG_SCAN_SPEED_DRIFT_STEPS
+    assert settings.allow_cloud_long_scan is False
+
+    # Custom serialization & deserialization roundtrip
+    custom_dict = settings.to_dict()
+    custom_dict["long_scan_semitones"] = [-1.5, 1.5]
+    custom_dict["long_scan_speed_drifts"] = [-3.0, 3.0]
+    custom_dict["allow_cloud_long_scan"] = True
+
+    restored = AppSettings.from_dict(custom_dict, base_dir=base_dir)
+    assert restored.long_scan_semitones == (-1.5, 1.5)
+    assert restored.long_scan_speed_drifts == (-3.0, 3.0)
+    assert restored.allow_cloud_long_scan is True
+
+    # Invalid types raise ConfigurationError
+    with pytest.raises(ConfigurationError, match="Invalid long_scan_semitones"):
+        AppSettings(paths=settings.paths, long_scan_semitones=["invalid_num"])  # type: ignore[arg-type]
+
+    with pytest.raises(ConfigurationError, match="Invalid long_scan_speed_drifts"):
+        AppSettings(paths=settings.paths, long_scan_speed_drifts=["invalid_num"])  # type: ignore[arg-type]
+
+
+def test_match_options_long_scan_fields() -> None:
+    """Verify MatchOptions long scan parameter validation."""
+    options = MatchOptions(
+        scan_mode=ScanMode.LONG,
+        semitone_steps=(-1.0, 1.0),
+        speed_drift_steps=(-2.0, 2.0),
+        allow_cloud_long_scan=True,
+    )
+    assert options.scan_mode == ScanMode.LONG
+    assert options.semitone_steps == (-1.0, 1.0)
+    assert options.speed_drift_steps == (-2.0, 2.0)
+    assert options.allow_cloud_long_scan is True
+
+    # Coercion from strings
+    coerced = MatchOptions(scan_mode="both")  # type: ignore[arg-type]
+    assert coerced.scan_mode == ScanMode.BOTH
+
+    with pytest.raises(ConfigurationError, match="Invalid scan mode in MatchOptions"):
+        MatchOptions(scan_mode="invalid")  # type: ignore[arg-type]
+
+    with pytest.raises(ConfigurationError, match="Invalid semitone_steps"):
+        MatchOptions(semitone_steps=["bad_value"])  # type: ignore[arg-type]
+
+    with pytest.raises(ConfigurationError, match="Invalid speed_drift_steps"):
+        MatchOptions(speed_drift_steps=["bad_value"])  # type: ignore[arg-type]
+

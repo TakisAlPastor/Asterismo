@@ -24,6 +24,9 @@ from src.core.config.constants import (
     LOCAL_MATCH_EARLY_STOP_THRESHOLD,
     ALL_RECOGNITION_ENGINES,
     ENGINE_NAME_AUDFPRINT,
+    DEFAULT_LONG_SCAN_SEMITONE_STEPS,
+    DEFAULT_LONG_SCAN_SPEED_DRIFT_STEPS,
+    DEFAULT_ALLOW_CLOUD_LONG_SCAN,
 )
 
 
@@ -189,9 +192,30 @@ class AppSettings:
     cookies_browser: BrowserCookieSource = BrowserCookieSource.NONE
     skip_already_fingerprinted: bool = True
     extra_ytdlp_args: str = ""
+    long_scan_semitones: tuple[float, ...] = DEFAULT_LONG_SCAN_SEMITONE_STEPS
+    long_scan_speed_drifts: tuple[float,
+                                  ...] = DEFAULT_LONG_SCAN_SPEED_DRIFT_STEPS
+    allow_cloud_long_scan: bool = DEFAULT_ALLOW_CLOUD_LONG_SCAN
 
     def __post_init__(self) -> None:
         """Validate bounds and coerce string enums safely."""
+        if not isinstance(self.long_scan_semitones, tuple):
+            try:
+                self.long_scan_semitones = tuple(
+                    float(x) for x in self.long_scan_semitones)
+            except (ValueError, TypeError) as err:
+                raise ConfigurationError(
+                    f"Invalid long_scan_semitones: {self.long_scan_semitones}") from err
+
+        if not isinstance(self.long_scan_speed_drifts, tuple):
+            try:
+                self.long_scan_speed_drifts = tuple(
+                    float(x) for x in self.long_scan_speed_drifts)
+            except (ValueError, TypeError) as err:
+                raise ConfigurationError(
+                    f"Invalid long_scan_speed_drifts: {self.long_scan_speed_drifts}") from err
+
+        self.allow_cloud_long_scan = bool(self.allow_cloud_long_scan)
         if not isinstance(self.theme, ThemeMode):
             try:
                 self.theme = ThemeMode(str(self.theme).lower())
@@ -260,6 +284,9 @@ class AppSettings:
             "cookies_browser": str(self.cookies_browser.value),
             "skip_already_fingerprinted": self.skip_already_fingerprinted,
             "extra_ytdlp_args": self.extra_ytdlp_args,
+            "long_scan_semitones": list(self.long_scan_semitones),
+            "long_scan_speed_drifts": list(self.long_scan_speed_drifts),
+            "allow_cloud_long_scan": self.allow_cloud_long_scan,
         }
 
     @classmethod
@@ -294,6 +321,12 @@ class AppSettings:
                 data.get("skip_already_fingerprinted", defaults.skip_already_fingerprinted)),
             extra_ytdlp_args=str(
                 data.get("extra_ytdlp_args", defaults.extra_ytdlp_args)),
+            long_scan_semitones=tuple(float(x) for x in data.get(
+                "long_scan_semitones", defaults.long_scan_semitones)),
+            long_scan_speed_drifts=tuple(float(x) for x in data.get(
+                "long_scan_speed_drifts", defaults.long_scan_speed_drifts)),
+            allow_cloud_long_scan=bool(data.get(
+                "allow_cloud_long_scan", defaults.allow_cloud_long_scan)),
         )
 
 
@@ -573,8 +606,39 @@ class MatchOptions:
     min_aligned_hashes: int = LOCAL_MATCH_MIN_HASH_THRESHOLD
     early_stop_threshold: int = LOCAL_MATCH_EARLY_STOP_THRESHOLD
     enabled_engines: tuple[str, ...] = (ENGINE_NAME_AUDFPRINT,)
+    scan_mode: ScanMode = ScanMode.QUICK
+    semitone_steps: tuple[float, ...] = DEFAULT_LONG_SCAN_SEMITONE_STEPS
+    speed_drift_steps: tuple[float, ...] = DEFAULT_LONG_SCAN_SPEED_DRIFT_STEPS
+    allow_cloud_long_scan: bool = DEFAULT_ALLOW_CLOUD_LONG_SCAN
 
     def __post_init__(self) -> None:
+        if not isinstance(self.scan_mode, ScanMode):
+            try:
+                object.__setattr__(self, "scan_mode", ScanMode(
+                    str(self.scan_mode).lower()))
+            except ValueError as err:
+                raise ConfigurationError(
+                    f"Invalid scan mode in MatchOptions: {self.scan_mode}") from err
+
+        if not isinstance(self.semitone_steps, tuple):
+            try:
+                object.__setattr__(self, "semitone_steps", tuple(
+                    float(s) for s in self.semitone_steps))
+            except (ValueError, TypeError) as err:
+                raise ConfigurationError(
+                    f"Invalid semitone_steps: {self.semitone_steps}") from err
+
+        if not isinstance(self.speed_drift_steps, tuple):
+            try:
+                object.__setattr__(self, "speed_drift_steps", tuple(
+                    float(d) for d in self.speed_drift_steps))
+            except (ValueError, TypeError) as err:
+                raise ConfigurationError(
+                    f"Invalid speed_drift_steps: {self.speed_drift_steps}") from err
+
+        object.__setattr__(self, "allow_cloud_long_scan",
+                           bool(self.allow_cloud_long_scan))
+
         if self.min_aligned_hashes < 1:
             raise ConfigurationError(
                 f"min_aligned_hashes must be >= 1, got {self.min_aligned_hashes}"

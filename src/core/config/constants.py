@@ -232,3 +232,47 @@ AUDIOTAG_ERROR_KEY_INVALID: str = "KEY_INVALID"
 AUDIOTAG_STATUS_FOUND: str = "found"
 AUDIOTAG_STATUS_NOT_FOUND: str = "not found"
 AUDIOTAG_STATUS_WAIT: str = "wait"
+
+# Long Scan (Tempo & Pitch Permutation) Constants
+DEFAULT_LONG_SCAN_SEMITONE_STEPS: tuple[float, ...] = (
+    -2.0,
+    -1.0,
+    -0.5,
+    0.5,
+    1.0,
+    2.0,
+)
+DEFAULT_LONG_SCAN_SPEED_DRIFT_STEPS: tuple[float, ...] = (
+    -4.0,
+    -2.0,
+    2.0,
+    4.167,
+)
+DEFAULT_ALLOW_CLOUD_LONG_SCAN: bool = False
+SYNTH_TEMP_DIRNAME: str = ".tmp_variations"
+SYNTH_DEFAULT_SAMPLERATE: int = 44100
+SYNTH_FFMPEG_TIMEOUT_SEC: float = 120.0
+FILTER_NAME_RUBBERBAND: str = "rubberband"
+FILTER_NAME_ASETRATE: str = "asetrate"
+FILTER_NAME_ARESAMPLE: str = "aresample"
+FILTER_NAME_ATEMPO: str = "atempo"
+
+# Discord Webhook & Alerts Constants
+DISCORD_MAX_RETRIES: int = 3
+DISCORD_DEFAULT_TIMEOUT_SEC: float = 10.0
+DISCORD_MIN_DISPATCH_INTERVAL_SEC: float = 0.50
+DISCORD_MAX_RETRY_AFTER_SEC: float = 60.0
+DISCORD_EMBED_COLOR_HIGH_CONFIDENCE: int = 0x10B981  # Emerald green
+DISCORD_EMBED_COLOR_MEDIUM_CONFIDENCE: int = 0xF59E0B  # Amber
+DISCORD_EMBED_COLOR_TEST: int = 0x3B82F6  # Blue
+
+# Scan Report Exporter Constants
+REPORT_FILENAME_PREFIX: str = "asterismo_scan_report"
+REPORT_FORMAT_JSON: str = "json"
+REPORT_FORMAT_CSV: str = "csv"
+REPORT_FORMAT_MD: str = "md"
+SUPPORTED_REPORT_FORMATS: tuple[str, ...] = (
+    REPORT_FORMAT_JSON,
+    REPORT_FORMAT_CSV,
+    REPORT_FORMAT_MD,
+)
