@@ -27,6 +27,7 @@ from src.core.matcher.multi_matcher import (
     MultiEngineCandidateResult,
     MultiEngineMatcherService,
 )
+from src.core.notifications import DiscordWebhookService
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +36,7 @@ class MatcherWorker(QObject):
     """Thread-safe background worker orchestrating batch multi-engine identification scans."""
 
     progress_updated = Signal(int, int, str)  # current, total, candidate_name
+    variation_progress = Signal(str, str)  # candidate_name, variation_label
     # MultiEngineCandidateResult or LocalMatchResult
     candidate_completed = Signal(object)
     match_detected = Signal(object)  # ScanMatchRecord
@@ -50,12 +52,14 @@ class MatcherWorker(QObject):
         candidates: Sequence[ScanCandidateRecord],
         target_databases: Sequence[Path] = (),
         options: MatchOptions | None = None,
+        webhook_service: DiscordWebhookService | None = None,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
         self._service = matcher_service
         self._candidates = tuple(candidates)
         self._target_databases = tuple(target_databases)
+        self._webhook_service = webhook_service
 
         # Merge target databases if provided
         if options is not None:
@@ -127,6 +131,20 @@ class MatcherWorker(QObject):
                 )
                 self.progress_updated.emit(idx, total, candidate.file_name)
 
+                current_variation = "Raw Audio"
+
+                def _on_variation_started(var_label: str) -> None:
+                    nonlocal current_variation
+                    current_variation = var_label
+                    self.variation_progress.emit(
+                        candidate.file_name, var_label)
+                    self.status_changed.emit(
+                        f"Scanning ({idx + 1}/{total}): {candidate.file_name} [{var_label}]"
+                    )
+                    self.log_emitted.emit(
+                        f"[{candidate.file_name}] Synthesizing variation: {var_label}"
+                    )
+
                 def _on_engine_finished(engine_name: str, hits: Sequence[ScanMatchRecord]) -> None:
                     for m in hits:
                         self.match_detected.emit(m)
@@ -138,8 +156,16 @@ class MatcherWorker(QObject):
                             conf_pct = int(round(m.confidence * 100))
                             info_text = f"{conf_pct}% confidence via {m.matched_database}"
                         self.log_emitted.emit(
-                            f"[MATCH - {engine_name.upper()}] '{candidate.file_name}' -> '{track_display}' ({info_text})"
+                            f"[MATCH - {engine_name.upper()}] '{candidate.file_name}' -> '{track_display}' ({info_text}) [{current_variation}]"
                         )
+                        if self._webhook_service and self._webhook_service.is_configured:
+                            asyncio.create_task(
+                                self._webhook_service.send_match_alert(
+                                    candidate_name=candidate.file_name,
+                                    match=m,
+                                    variation_label=current_variation,
+                                )
+                            )
 
                 def _on_engine_error(engine_name: str, error_msg: str) -> None:
                     self.log_emitted.emit(
@@ -152,6 +178,7 @@ class MatcherWorker(QObject):
                     cancel_token=self._cancel_event,
                     on_engine_finished=_on_engine_finished,
                     on_engine_error=_on_engine_error,
+                    on_variation_started=_on_variation_started,
                 )
                 all_results.append(res)
                 self.progress_updated.emit(idx + 1, total, candidate.file_name)

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import inspect
+import json
 import logging
 from pathlib import Path
 import threading
@@ -20,6 +21,7 @@ from src.core.config.models import (
     MatchOptions,
     ScanCandidateRecord,
     ScanMatchRecord,
+    ScanMode,
 )
 from src.core.database.candidate_repository import CandidateRepository
 from src.core.matcher.adapters.base import (
@@ -29,6 +31,7 @@ from src.core.matcher.adapters.base import (
     RecognitionQuotaExhaustedError,
 )
 from src.core.matcher.local_matcher import LocalMatcherService
+from src.core.synthesizer import VariationSynthesizerService
 
 logger = logging.getLogger(__name__)
 
@@ -62,10 +65,12 @@ class MultiEngineMatcherService:
         candidate_repo: CandidateRepository,
         local_matcher: LocalMatcherService | None = None,
         cloud_adapters: Sequence[RecognitionEngine] = (),
+        synthesizer: VariationSynthesizerService | None = None,
     ) -> None:
         self._repo = candidate_repo
         self._local_matcher = local_matcher
         self._cloud_adapters = tuple(cloud_adapters)
+        self._synthesizer = synthesizer or VariationSynthesizerService()
 
     @property
     def local_matcher(self) -> LocalMatcherService | None:
@@ -77,6 +82,11 @@ class MultiEngineMatcherService:
         """Return sequence of registered cloud recognition adapters."""
         return self._cloud_adapters
 
+    @property
+    def synthesizer(self) -> VariationSynthesizerService:
+        """Return the configured variation synthesizer service."""
+        return self._synthesizer
+
     async def match_candidate(
         self,
         candidate: ScanCandidateRecord,
@@ -85,141 +95,223 @@ class MultiEngineMatcherService:
         on_engine_finished: Callable[[
             str, Sequence[ScanMatchRecord]], None] | None = None,
         on_engine_error: Callable[[str, str], None] | None = None,
+        on_variation_started: Callable[[str], None] | None = None,
     ) -> MultiEngineCandidateResult:
-        """Execute sequential identification cascade for a single audio candidate."""
+        """Execute tiered identification cascade (Quick, Long, Both) for a single candidate."""
         if cancel_token and cancel_token.is_set():
             raise RecognitionEngineCancelledError(
-                "Scan cancelled before candidate processing.")
+                "Scan cancelled before candidate processing."
+            )
 
         t0 = time.monotonic()
         all_matches: list[ScanMatchRecord] = []
         queried_engines: list[str] = []
         early_stopped = False
 
+        def _add_engine(eng: str) -> None:
+            if eng not in queried_engines:
+                queried_engines.append(eng)
+
         # Purge existing matches for candidate before fresh scan
         if candidate.id is not None:
             self._repo.clear_matches_for_candidate(candidate.id)
 
-        # 1. Local audfprint matching (if enabled and target databases specified)
-        if (
-            ENGINE_NAME_AUDFPRINT in options.enabled_engines
-            and self._local_matcher is not None
-            and options.target_databases
-        ):
-            if cancel_token and cancel_token.is_set():
-                raise RecognitionEngineCancelledError(
-                    "Scan cancelled before local matching.")
-
-            queried_engines.append(ENGINE_NAME_AUDFPRINT)
-            local_res = self._local_matcher.match_single_candidate(
-                candidate=candidate,
-                target_databases=options.target_databases,
-                options=options,
-                cancel_event=cancel_token,
-            )
-
-            all_matches.extend(local_res.matches)
-            if on_engine_finished is not None:
-                on_engine_finished(ENGINE_NAME_AUDFPRINT, local_res.matches)
-
-            # Early stop condition for local landmark matcher
-            if options.stop_on_first_match and local_res.matches:
-                top_hit = max(
-                    (m.aligned_hashes for m in local_res.matches), default=0)
-                if top_hit >= options.early_stop_threshold:
-                    early_stopped = True
-
-        # 2. Sequential cloud engine cascade (Shazam -> AcoustID -> AudioTag)
-        cloud_order = (ENGINE_NAME_SHAZAM, ENGINE_NAME_ACOUSTID,
-                       ENGINE_NAME_AUDIOTAG)
         adapter_map = {
-            adapter.engine_name: adapter for adapter in self._cloud_adapters}
+            adapter.engine_name: adapter for adapter in self._cloud_adapters
+        }
+        cloud_order = (
+            ENGINE_NAME_SHAZAM,
+            ENGINE_NAME_ACOUSTID,
+            ENGINE_NAME_AUDIOTAG,
+        )
 
-        for engine_name in cloud_order:
-            if early_stopped:
-                break
+        async def _scan_target(
+            target_path: Path,
+            variation_label: str,
+            allow_cloud: bool,
+        ) -> tuple[list[ScanMatchRecord], bool]:
+            target_matches: list[ScanMatchRecord] = []
+            target_early_stop = False
 
-            if cancel_token and cancel_token.is_set():
-                raise RecognitionEngineCancelledError(
-                    f"Scan cancelled before querying {engine_name}."
-                )
-
-            if engine_name not in options.enabled_engines:
-                continue
-
-            adapter = adapter_map.get(engine_name)
-            if adapter is None or not adapter.is_available:
-                logger.info(
-                    "Engine '%s' is unavailable or not configured. Skipping.",
-                    engine_name,
-                )
-                continue
-
-            queried_engines.append(engine_name)
-            try:
-                cloud_hits = await adapter.identify(
-                    candidate.file_path,
-                    cancel_token=cancel_token,
-                )
-            except RecognitionQuotaExhaustedError as exc:
-                logger.warning("Quota exhausted for %s: %s", engine_name, exc)
-                cloud_hits = ()
-                if on_engine_error is not None:
-                    on_engine_error(engine_name, str(exc))
-            except RecognitionEngineError as exc:
-                logger.warning(
-                    "Recognition engine %s failed for %s: %s",
-                    engine_name,
-                    candidate.file_name,
-                    exc,
-                )
-                cloud_hits = ()
-                if on_engine_error is not None:
-                    on_engine_error(engine_name, str(exc))
-
-            # Persist cloud match records
-            engine_matches: list[ScanMatchRecord] = []
-            for hit in cloud_hits:
-                if candidate.id is not None:
-                    saved_match = self._repo.add_match(
-                        candidate_id=candidate.id,
-                        matched_track=hit.matched_track,
-                        matched_database=hit.matched_database,
-                        engine=hit.engine,
-                        aligned_hashes=hit.aligned_hashes,
-                        raw_hashes=hit.raw_hashes,
-                        offset_seconds=hit.offset_seconds,
-                        confidence=hit.confidence,
-                        details_json=hit.details_json,
+            # 1. Local audfprint matching
+            if (
+                ENGINE_NAME_AUDFPRINT in options.enabled_engines
+                and self._local_matcher is not None
+                and options.target_databases
+            ):
+                if cancel_token and cancel_token.is_set():
+                    raise RecognitionEngineCancelledError(
+                        "Scan cancelled during local matching."
                     )
-                    engine_matches.append(saved_match)
-                else:
-                    engine_matches.append(
-                        ScanMatchRecord(
-                            candidate_id=1,
-                            matched_track=hit.matched_track,
-                            matched_database=hit.matched_database,
-                            engine=hit.engine,
-                            aligned_hashes=hit.aligned_hashes,
-                            raw_hashes=hit.raw_hashes,
-                            offset_seconds=hit.offset_seconds,
-                            confidence=hit.confidence,
-                            details_json=hit.details_json,
+
+                _add_engine(ENGINE_NAME_AUDFPRINT)
+                target_cand = ScanCandidateRecord(
+                    file_path=target_path,
+                    file_name=candidate.file_name,
+                    relative_path=candidate.relative_path,
+                    file_size_bytes=target_path.stat().st_size
+                    if target_path.exists()
+                    else candidate.file_size_bytes,
+                    id=candidate.id,
+                )
+                local_res = self._local_matcher.match_single_candidate(
+                    candidate=target_cand,
+                    target_databases=options.target_databases,
+                    options=options,
+                    cancel_event=cancel_token,
+                )
+
+                target_matches.extend(local_res.matches)
+                if on_engine_finished is not None and local_res.matches:
+                    on_engine_finished(
+                        ENGINE_NAME_AUDFPRINT, local_res.matches)
+
+                if options.stop_on_first_match and local_res.matches:
+                    top_hit = max(
+                        (m.aligned_hashes for m in local_res.matches), default=0
+                    )
+                    if top_hit >= options.early_stop_threshold:
+                        return target_matches, True
+
+            # 2. Sequential cloud cascade (if enabled and permitted for target)
+            if allow_cloud:
+                for engine_name in cloud_order:
+                    if target_early_stop:
+                        break
+
+                    if cancel_token and cancel_token.is_set():
+                        raise RecognitionEngineCancelledError(
+                            f"Scan cancelled before querying {engine_name}."
                         )
+
+                    if engine_name not in options.enabled_engines:
+                        continue
+
+                    adapter = adapter_map.get(engine_name)
+                    if adapter is None or not adapter.is_available:
+                        continue
+
+                    _add_engine(engine_name)
+                    try:
+                        cloud_hits = await adapter.identify(
+                            target_path,
+                            cancel_token=cancel_token,
+                        )
+                    except RecognitionQuotaExhaustedError as exc:
+                        logger.warning(
+                            "Quota exhausted for %s: %s", engine_name, exc
+                        )
+                        cloud_hits = ()
+                        if on_engine_error is not None:
+                            on_engine_error(engine_name, str(exc))
+                    except RecognitionEngineError as exc:
+                        logger.warning(
+                            "Recognition engine %s failed for %s: %s",
+                            engine_name,
+                            candidate.file_name,
+                            exc,
+                        )
+                        cloud_hits = ()
+                        if on_engine_error is not None:
+                            on_engine_error(engine_name, str(exc))
+
+                    engine_matches: list[ScanMatchRecord] = []
+                    for hit in cloud_hits:
+                        details_dict = {}
+                        if hit.details_json:
+                            try:
+                                details_dict = json.loads(hit.details_json)
+                            except (ValueError, TypeError):
+                                details_dict = {"raw": hit.details_json}
+                        if variation_label != "Raw Audio":
+                            details_dict["variation"] = variation_label
+                        details_str = json.dumps(details_dict)
+
+                        if candidate.id is not None:
+                            saved_match = self._repo.add_match(
+                                candidate_id=candidate.id,
+                                matched_track=hit.matched_track,
+                                matched_database=hit.matched_database,
+                                engine=hit.engine,
+                                aligned_hashes=hit.aligned_hashes,
+                                raw_hashes=hit.raw_hashes,
+                                offset_seconds=hit.offset_seconds,
+                                confidence=hit.confidence,
+                                details_json=details_str,
+                            )
+                            engine_matches.append(saved_match)
+                        else:
+                            engine_matches.append(
+                                ScanMatchRecord(
+                                    candidate_id=1,
+                                    matched_track=hit.matched_track,
+                                    matched_database=hit.matched_database,
+                                    engine=hit.engine,
+                                    aligned_hashes=hit.aligned_hashes,
+                                    raw_hashes=hit.raw_hashes,
+                                    offset_seconds=hit.offset_seconds,
+                                    confidence=hit.confidence,
+                                    details_json=details_str,
+                                )
+                            )
+
+                    target_matches.extend(engine_matches)
+                    if on_engine_finished is not None and engine_matches:
+                        on_engine_finished(engine_name, engine_matches)
+
+                    if options.stop_on_first_match and engine_matches:
+                        if any(m.confidence >= 0.80 for m in engine_matches):
+                            target_early_stop = True
+                            break
+
+            return target_matches, target_early_stop
+
+        # Execute according to scan mode
+        scan_mode = options.scan_mode
+
+        # Step A: Quick Scan (Raw audio)
+        if scan_mode in (ScanMode.QUICK, ScanMode.BOTH):
+            quick_hits, early_stopped = await _scan_target(
+                candidate.file_path,
+                variation_label="Raw Audio",
+                allow_cloud=True,
+            )
+            all_matches.extend(quick_hits)
+            if candidate.id is not None:
+                self._repo.record_quick_scan(candidate.id)
+
+        # Step B: Long Scan (Pitch/tempo permutations)
+        should_run_long = scan_mode == ScanMode.LONG or (
+            scan_mode == ScanMode.BOTH and not early_stopped
+        )
+
+        if should_run_long:
+            for var in self._synthesizer.iterate_ephemeral_variations(
+                input_path=candidate.file_path,
+                semitone_steps=options.semitone_steps,
+                speed_drift_steps=options.speed_drift_steps,
+                cancel_token=cancel_token,
+            ):
+                if cancel_token and cancel_token.is_set():
+                    raise RecognitionEngineCancelledError(
+                        "Scan cancelled during Long Scan."
                     )
 
-            all_matches.extend(engine_matches)
-            if on_engine_finished is not None:
-                on_engine_finished(engine_name, engine_matches)
+                if on_variation_started is not None:
+                    on_variation_started(var.label)
 
-            # Check early stop on confident cloud match
-            if options.stop_on_first_match and engine_matches:
-                if any(m.confidence >= 0.80 for m in engine_matches):
+                var_hits, stop_now = await _scan_target(
+                    target_path=var.variation_path,
+                    variation_label=var.label,
+                    allow_cloud=options.allow_cloud_long_scan,
+                )
+                all_matches.extend(var_hits)
+                if stop_now and options.stop_on_first_match:
                     early_stopped = True
                     break
 
-        if candidate.id is not None:
-            self._repo.record_quick_scan(candidate.id)
+            if candidate.id is not None:
+                self._repo.record_long_scan(candidate.id)
 
         elapsed = round(time.monotonic() - t0, 3)
         return MultiEngineCandidateResult(

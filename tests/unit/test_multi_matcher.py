@@ -19,6 +19,7 @@ from src.core.config.models import (
     MatchOptions,
     ScanCandidateRecord,
     ScanMatchRecord,
+    ScanMode,
 )
 from src.core.matcher.adapters.base import (
     CloudMatchResult,
@@ -28,6 +29,7 @@ from src.core.matcher.multi_matcher import (
     MultiEngineCandidateResult,
     MultiEngineMatcherService,
 )
+from src.core.synthesizer import AudioVariation
 
 
 @pytest.fixture
@@ -378,5 +380,195 @@ def test_multi_matcher_aclose_cascades() -> None:
         await service.aclose()
         mock_adapter1.aclose.assert_awaited_once()
         mock_adapter2.aclose.assert_awaited_once()
+
+    asyncio.run(_run())
+
+
+def test_multi_matcher_long_scan_mode(candidate_record: ScanCandidateRecord, tmp_path: Path) -> None:
+    """Verify ScanMode.LONG iterates permutations, guards cloud engines by default, and timestamps long_scanned_at."""
+    async def _run() -> None:
+        mock_repo = MagicMock()
+        mock_local = MagicMock()
+        mock_synth = MagicMock()
+
+        var_path = tmp_path / "var_song_drift.wav"
+        var_path.write_bytes(b"DATA")
+        mock_var = AudioVariation(
+            candidate_path=candidate_record.file_path,
+            variation_path=var_path,
+            variation_type="speed_drift",
+            parameter_value=4.167,
+            label="Speed Drift (+4.17%)",
+        )
+        mock_synth.iterate_ephemeral_variations.return_value = iter([mock_var])
+
+        var_hit = ScanMatchRecord(
+            candidate_id=42,
+            matched_track="Found via PAL Speedup",
+            matched_database="pal.pklz",
+            engine=ENGINE_NAME_AUDFPRINT,
+            aligned_hashes=19,
+            confidence=0.92,
+        )
+        mock_local.match_single_candidate.return_value = LocalMatchResult(
+            candidate_path=var_path,
+            candidate_id=42,
+            matches=(var_hit,),
+            databases_searched=1,
+            early_stopped=True,
+        )
+
+        mock_shazam = MagicMock()
+        mock_shazam.engine_name = ENGINE_NAME_SHAZAM
+        mock_shazam.is_available = True
+        mock_shazam.identify = AsyncMock()
+
+        service = MultiEngineMatcherService(
+            candidate_repo=mock_repo,
+            local_matcher=mock_local,
+            cloud_adapters=(mock_shazam,),
+            synthesizer=mock_synth,
+        )
+
+        options = MatchOptions(
+            target_databases=(tmp_path / "pal.pklz",),
+            scan_mode=ScanMode.LONG,
+            allow_cloud_long_scan=False,
+            stop_on_first_match=True,
+            early_stop_threshold=15,
+            enabled_engines=(ENGINE_NAME_AUDFPRINT, ENGINE_NAME_SHAZAM),
+        )
+
+        result = await service.match_candidate(candidate_record, options)
+
+        # Confirm synthesizer was called and cloud was NOT called
+        mock_synth.iterate_ephemeral_variations.assert_called_once()
+        mock_shazam.identify.assert_not_called()
+
+        # Confirm long_scan timestamp recorded and quick_scan not called
+        mock_repo.record_long_scan.assert_called_once_with(42)
+        mock_repo.record_quick_scan.assert_not_called()
+
+        assert len(result.matches) == 1
+        assert result.matches[0].matched_track == "Found via PAL Speedup"
+
+    asyncio.run(_run())
+
+
+def test_multi_matcher_both_mode_early_stop_skips_long(candidate_record: ScanCandidateRecord, tmp_path: Path) -> None:
+    """Verify ScanMode.BOTH skips Long scan when raw audio yields confident match."""
+    async def _run() -> None:
+        mock_repo = MagicMock()
+        mock_local = MagicMock()
+        mock_synth = MagicMock()
+
+        raw_hit = ScanMatchRecord(
+            candidate_id=42,
+            matched_track="Direct Hit",
+            matched_database="direct.pklz",
+            engine=ENGINE_NAME_AUDFPRINT,
+            aligned_hashes=25,
+            confidence=0.95,
+        )
+        mock_local.match_single_candidate.return_value = LocalMatchResult(
+            candidate_path=candidate_record.file_path,
+            candidate_id=42,
+            matches=(raw_hit,),
+            databases_searched=1,
+            early_stopped=True,
+        )
+
+        service = MultiEngineMatcherService(
+            candidate_repo=mock_repo,
+            local_matcher=mock_local,
+            cloud_adapters=(),
+            synthesizer=mock_synth,
+        )
+
+        options = MatchOptions(
+            target_databases=(tmp_path / "direct.pklz",),
+            scan_mode=ScanMode.BOTH,
+            stop_on_first_match=True,
+            early_stop_threshold=15,
+            enabled_engines=(ENGINE_NAME_AUDFPRINT,),
+        )
+
+        result = await service.match_candidate(candidate_record, options)
+
+        # Quick scan recorded, Long scan bypassed
+        mock_repo.record_quick_scan.assert_called_once_with(42)
+        mock_repo.record_long_scan.assert_not_called()
+        mock_synth.iterate_ephemeral_variations.assert_not_called()
+        assert len(result.matches) == 1
+
+    asyncio.run(_run())
+
+
+def test_multi_matcher_both_mode_cascades_to_long(candidate_record: ScanCandidateRecord, tmp_path: Path) -> None:
+    """Verify ScanMode.BOTH cascades into Long scan when raw audio yields zero matches."""
+    async def _run() -> None:
+        mock_repo = MagicMock()
+        mock_local = MagicMock()
+        mock_synth = MagicMock()
+
+        var_path = tmp_path / "var_shifted.wav"
+        var_path.write_bytes(b"DATA")
+        mock_var = AudioVariation(
+            candidate_path=candidate_record.file_path,
+            variation_path=var_path,
+            variation_type="semitone_pitch",
+            parameter_value=1.0,
+            label="Pitch Shift (+1.0 st)",
+        )
+        mock_synth.iterate_ephemeral_variations.return_value = iter([mock_var])
+
+        # Raw scan returns empty; variation scan returns match
+        raw_result = LocalMatchResult(
+            candidate_path=candidate_record.file_path,
+            candidate_id=42,
+            matches=(),
+            databases_searched=1,
+            early_stopped=False,
+        )
+        var_hit = ScanMatchRecord(
+            candidate_id=42,
+            matched_track="Found Track via Pitch",
+            matched_database="pitch.pklz",
+            engine=ENGINE_NAME_AUDFPRINT,
+            aligned_hashes=16,
+            confidence=0.88,
+        )
+        var_result = LocalMatchResult(
+            candidate_path=var_path,
+            candidate_id=42,
+            matches=(var_hit,),
+            databases_searched=1,
+            early_stopped=True,
+        )
+        mock_local.match_single_candidate.side_effect = [
+            raw_result, var_result]
+
+        service = MultiEngineMatcherService(
+            candidate_repo=mock_repo,
+            local_matcher=mock_local,
+            cloud_adapters=(),
+            synthesizer=mock_synth,
+        )
+
+        options = MatchOptions(
+            target_databases=(tmp_path / "db.pklz",),
+            scan_mode=ScanMode.BOTH,
+            stop_on_first_match=True,
+            early_stop_threshold=15,
+            enabled_engines=(ENGINE_NAME_AUDFPRINT,),
+        )
+
+        result = await service.match_candidate(candidate_record, options)
+
+        # Both quick and long timestamps recorded
+        mock_repo.record_quick_scan.assert_called_once_with(42)
+        mock_repo.record_long_scan.assert_called_once_with(42)
+        mock_synth.iterate_ephemeral_variations.assert_called_once()
+        assert len(result.matches) == 1
 
     asyncio.run(_run())

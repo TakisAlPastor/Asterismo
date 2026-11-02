@@ -216,22 +216,87 @@ def test_matcher_worker_teardown_invoked(qapp: QApplication, sample_candidate: S
     ))
     mock_service.aclose = AsyncMock()
 
-    worker = MatcherWorker(matcher_service=mock_service, candidates=[sample_candidate])
+    worker = MatcherWorker(matcher_service=mock_service,
+                           candidates=[sample_candidate])
     worker.run()
     mock_service.aclose.assert_awaited_once()
 
     # 2. Cancellation case
     mock_service_cancel = MagicMock(spec=MultiEngineMatcherService)
     mock_service_cancel.aclose = AsyncMock()
-    worker_cancel = MatcherWorker(matcher_service=mock_service_cancel, candidates=[sample_candidate])
+    worker_cancel = MatcherWorker(
+        matcher_service=mock_service_cancel, candidates=[sample_candidate])
     worker_cancel.cancel()
     worker_cancel.run()
     mock_service_cancel.aclose.assert_awaited_once()
 
     # 3. Error case
     mock_service_err = MagicMock(spec=MultiEngineMatcherService)
-    mock_service_err.match_candidate = AsyncMock(side_effect=RuntimeError("Fatal scan failure"))
+    mock_service_err.match_candidate = AsyncMock(
+        side_effect=RuntimeError("Fatal scan failure"))
     mock_service_err.aclose = AsyncMock()
-    worker_err = MatcherWorker(matcher_service=mock_service_err, candidates=[sample_candidate])
+    worker_err = MatcherWorker(
+        matcher_service=mock_service_err, candidates=[sample_candidate])
     worker_err.run()
     mock_service_err.aclose.assert_awaited_once()
+
+
+def test_matcher_worker_variation_progress_and_webhook_dispatch(
+    qapp: QApplication, sample_candidate: ScanCandidateRecord
+) -> None:
+    """Verify MatcherWorker emits variation_progress and routes hits to DiscordWebhookService."""
+    mock_service = MagicMock(spec=MultiEngineMatcherService)
+    mock_webhook = MagicMock()
+    mock_webhook.is_configured = True
+    mock_webhook.send_match_alert = AsyncMock()
+
+    match_record = ScanMatchRecord(
+        candidate_id=1,
+        engine=ENGINE_NAME_SHAZAM,
+        matched_database="Shazam",
+        matched_track="Found Track",
+        confidence=1.0,
+    )
+
+    candidate_res = MultiEngineCandidateResult(
+        candidate_path=sample_candidate.file_path,
+        candidate_id=1,
+        matches=(match_record,),
+        engines_queried=(ENGINE_NAME_SHAZAM,),
+        elapsed_seconds=0.5,
+    )
+
+    async def _mock_match_candidate(*args, on_engine_finished=None, on_variation_started=None, **kwargs):
+        if on_variation_started:
+            on_variation_started("Speed Drift (+4.17%)")
+        if on_engine_finished:
+            on_engine_finished(ENGINE_NAME_SHAZAM, [match_record])
+        # Allow background asyncio tasks to run
+        await asyncio.sleep(0.01)
+        return candidate_res
+
+    mock_service.match_candidate = AsyncMock(side_effect=_mock_match_candidate)
+
+    worker = MatcherWorker(
+        matcher_service=mock_service,
+        candidates=[sample_candidate],
+        webhook_service=mock_webhook,
+    )
+
+    variation_events: list[tuple[str, str]] = []
+    worker.variation_progress.connect(
+        lambda name, label: variation_events.append((name, label))
+    )
+
+    worker.run()
+
+    # Confirm variation_progress signal emitted
+    assert len(variation_events) == 1
+    assert variation_events[0] == ("song.mp3", "Speed Drift (+4.17%)")
+
+    # Confirm webhook dispatch called with correct arguments
+    mock_webhook.send_match_alert.assert_called_once_with(
+        candidate_name="song.mp3",
+        match=match_record,
+        variation_label="Speed Drift (+4.17%)",
+    )
