@@ -238,6 +238,49 @@ def build_stylesheet(theme: ThemeMode) -> str:
         border-color: {pal.accent};
     }}
 
+    QRadioButton {{
+        spacing: 8px;
+        color: {pal.text_secondary};
+        font-weight: 500;
+    }}
+
+    QRadioButton:checked {{
+        color: {pal.text_primary};
+        font-weight: 600;
+    }}
+
+    QRadioButton:hover {{
+        color: {pal.text_primary};
+    }}
+
+    QRadioButton::indicator {{
+        width: 18px;
+        height: 18px;
+        border-radius: 10px;
+        border: 2px solid {pal.border};
+        background-color: {pal.bg_surface};
+    }}
+
+    QRadioButton::indicator:hover {{
+        border-color: {pal.border_focus};
+    }}
+
+    QRadioButton::indicator:checked {{
+        border: 2px solid {pal.border_focus};
+        background: qradialgradient(
+            cx: 0.5, cy: 0.5, radius: 0.45, fx: 0.5, fy: 0.5,
+            stop: 0 {pal.border_focus},
+            stop: 0.55 {pal.border_focus},
+            stop: 0.6 {pal.bg_surface},
+            stop: 1.0 {pal.bg_surface}
+        );
+    }}
+
+    QRadioButton::indicator:disabled {{
+        border-color: {pal.border};
+        background-color: {pal.bg_surface_alt};
+    }}
+
     QPlainTextEdit#log_console {{
         background-color: {pal.bg_sidebar};
         border: 1px solid {pal.border};

@@ -55,14 +55,13 @@ def test_settings_view_load_and_save(qapp: QApplication, tmp_path: Path) -> None
     assert view._scan_combo.currentText() == "long"
     assert view._semitones_edit.text() == "-1.0, 1.0"
     assert view._speed_drifts_edit.text() == "-2.0, 2.0"
-    assert view._cb_allow_cloud_long_scan.isChecked() is True
+    assert not hasattr(view, "_cb_allow_cloud_long_scan")
     assert view._discord_edit.text() == "https://discord.com/api/webhooks/123/abc"
 
     # 2. Modify values in UI
     view._scan_combo.setCurrentText("both")
     view._semitones_edit.setText("-0.5, 0.5, 1.5")
     view._speed_drifts_edit.setText("-3.0, 3.0")
-    view._cb_allow_cloud_long_scan.setChecked(False)
     view._discord_edit.setText("https://discord.com/api/webhooks/999/xyz")
 
     # 3. Save data
@@ -76,7 +75,7 @@ def test_settings_view_load_and_save(qapp: QApplication, tmp_path: Path) -> None
     assert saved_settings.scan_mode == ScanMode.BOTH
     assert saved_settings.long_scan_semitones == (-0.5, 0.5, 1.5)
     assert saved_settings.long_scan_speed_drifts == (-3.0, 3.0)
-    assert saved_settings.allow_cloud_long_scan is False
+    assert saved_settings.allow_cloud_long_scan is True
 
     mock_settings_repo.save.assert_called_once_with(saved_settings)
     mock_secrets_store.save.assert_called_once()
@@ -107,7 +106,6 @@ def test_settings_view_reset_defaults(qapp: QApplication, tmp_path: Path) -> Non
     view.reset_defaults()
 
     assert view._scan_combo.currentText() == "quick"
-    assert view._cb_allow_cloud_long_scan.isChecked() is False
     assert view._semitones_edit.text() == ", ".join(str(s)
                                                     for s in DEFAULT_LONG_SCAN_SEMITONE_STEPS)
     assert view._speed_drifts_edit.text() == ", ".join(str(d)

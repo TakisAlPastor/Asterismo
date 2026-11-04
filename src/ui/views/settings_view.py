@@ -241,14 +241,6 @@ class SettingsView(QWidget):
             "Coupled speed drift percentages (asetrate/aresample, e.g. -4.0, -2.0, 2.0, 4.167).")
         long_scan_grid.addWidget(self._speed_drifts_edit, 1, 1)
 
-        # Allow Cloud Long Scan toggle
-        self._cb_allow_cloud_long_scan = QCheckBox(
-            "Allow Cloud Engines in Long Scan", long_scan_card)
-        self._cb_allow_cloud_long_scan.setToolTip(
-            "Warning: Enabling cloud recognition during Long Scan sends multiple API queries per track and may exhaust quotas."
-        )
-        long_scan_grid.addWidget(self._cb_allow_cloud_long_scan, 2, 0, 1, 2)
-
         long_scan_layout.addLayout(long_scan_grid)
         container_layout.addWidget(long_scan_card)
 
@@ -384,8 +376,6 @@ class SettingsView(QWidget):
             ", ".join(str(s) for s in settings.long_scan_semitones))
         self._speed_drifts_edit.setText(
             ", ".join(str(d) for d in settings.long_scan_speed_drifts))
-        self._cb_allow_cloud_long_scan.setChecked(
-            settings.allow_cloud_long_scan)
 
         self._acoustid_edit.setText(secrets.acoustid_api_key)
         self._audiotag_edit.setText(secrets.audiotag_api_key)
@@ -422,7 +412,7 @@ class SettingsView(QWidget):
             fp_worker_count=self._workers_spin.value(),
             long_scan_semitones=semitones,
             long_scan_speed_drifts=speed_drifts,
-            allow_cloud_long_scan=self._cb_allow_cloud_long_scan.isChecked(),
+            allow_cloud_long_scan=current.allow_cloud_long_scan,
         )
 
         secrets = SecretCredentials(
@@ -460,8 +450,6 @@ class SettingsView(QWidget):
             ", ".join(str(s) for s in defaults.long_scan_semitones))
         self._speed_drifts_edit.setText(
             ", ".join(str(d) for d in defaults.long_scan_speed_drifts))
-        self._cb_allow_cloud_long_scan.setChecked(
-            defaults.allow_cloud_long_scan)
 
     @Slot()
     def open_dependency_doctor(self) -> None:
