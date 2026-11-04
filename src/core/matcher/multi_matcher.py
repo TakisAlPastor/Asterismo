@@ -286,6 +286,30 @@ class MultiEngineMatcherService:
         )
 
         if should_run_long:
+            has_local = (
+                ENGINE_NAME_AUDFPRINT in options.enabled_engines
+                and bool(options.target_databases)
+            )
+            has_cloud = any(
+                e in options.enabled_engines
+                for e in (ENGINE_NAME_SHAZAM, ENGINE_NAME_ACOUSTID, ENGINE_NAME_AUDIOTAG)
+            )
+
+            if not has_local and (has_cloud and not options.allow_cloud_long_scan):
+                if on_engine_error is not None:
+                    on_engine_error(
+                        "notice",
+                        "Long Scan omitted: Cloud permutations permission is not enabled.",
+                    )
+                should_run_long = False
+            elif has_local and (has_cloud and not options.allow_cloud_long_scan):
+                if on_engine_error is not None:
+                    on_engine_error(
+                        "notice",
+                        "Long Scan cloud queries omitted: Permission is not enabled.",
+                    )
+
+        if should_run_long:
             for var in self._synthesizer.iterate_ephemeral_variations(
                 input_path=candidate.file_path,
                 semitone_steps=options.semitone_steps,

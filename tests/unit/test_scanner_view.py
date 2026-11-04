@@ -900,3 +900,53 @@ def test_scanner_view_variation_progress_does_not_cancel_worker(qapp: QApplicati
     assert "Speed Drift (+2.0%)" in view._status_label.text()
     mock_worker.cancel.assert_not_called()
 
+
+def test_scanner_view_start_scan_omitted_when_long_without_cloud_permission_and_no_local(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    """Verify that start_scan directly displays omission message when in Long mode with no permitted engines."""
+    (
+        cand_repo,
+        cat_repo,
+        matcher_service,
+        reconciler,
+        settings_repo,
+    ) = _create_mock_repos(tmp_path)
+
+    cand = ScanCandidateRecord(
+        id=1,
+        file_path=tmp_path / "song.mp3",
+        file_name="song.mp3",
+        relative_path="song.mp3",
+        file_size_bytes=1000,
+        status=ScanCandidateStatus.PENDING,
+    )
+    cand_repo.list_candidates.return_value = [cand]
+    cat_repo.list_entries.return_value = []
+
+    logs = []
+    view = ScannerView(
+        candidate_repo=cand_repo,
+        catalog_repo=cat_repo,
+        matcher_service=matcher_service,
+        reconciler=reconciler,
+        settings_repo=settings_repo,
+    )
+    view.log_requested.connect(logs.append)
+
+    # Candidate checked
+    view._cand_table.item(0, 0).setCheckState(Qt.CheckState.Checked)
+
+    # Mode: Long Scan, Cloud Permission: False, Local engine: False, Shazam: True
+    view.set_scan_mode(ScanMode.LONG)
+    view._cb_allow_cloud_long_scan.setChecked(False)
+    view._cb_engine_local.setChecked(False)
+    view._cb_engine_shazam.setChecked(True)
+
+    view.start_scan()
+
+    assert view._worker_thread is None
+    assert "Cloud permutations permission is not enabled" in view._status_label.text()
+    assert any("Long Scan omitted: Cloud permutations permission is not enabled" in msg for msg in logs)
+
+

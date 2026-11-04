@@ -955,6 +955,16 @@ class ScannerView(QWidget):
                 "[!] Scan aborted: At least one target .pklz database must be selected when Local engine is enabled.")
             return
 
+        if (
+            self.get_scan_mode() == ScanMode.LONG
+            and not self._cb_allow_cloud_long_scan.isChecked()
+            and ENGINE_NAME_AUDFPRINT not in enabled_engines
+        ):
+            self._status_label.setText("Long Scan omitted: Cloud permutations permission is not enabled.")
+            self.log_requested.emit(
+                "[!] Long Scan omitted: Cloud permutations permission is not enabled.")
+            return
+
         scan_mode = self.get_scan_mode()
         settings = self._settings_repo.load() if self._settings_repo else None
         semitones = settings.long_scan_semitones if settings else None

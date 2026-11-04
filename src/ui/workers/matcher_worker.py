@@ -164,9 +164,12 @@ class MatcherWorker(QObject):
                             )
 
                 def _on_engine_error(engine_name: str, error_msg: str) -> None:
-                    self.log_emitted.emit(
-                        f"[ERROR - {engine_name.upper()}] '{candidate.file_name}': {error_msg}"
-                    )
+                    if engine_name.lower() == "notice":
+                        self.log_emitted.emit(f"[!] {error_msg}")
+                    else:
+                        self.log_emitted.emit(
+                            f"[ERROR - {engine_name.upper()}] '{candidate.file_name}': {error_msg}"
+                        )
 
                 res = await self._service.match_candidate(
                     candidate=candidate,

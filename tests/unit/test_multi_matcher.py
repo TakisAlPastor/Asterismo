@@ -572,3 +572,43 @@ def test_multi_matcher_both_mode_cascades_to_long(candidate_record: ScanCandidat
         assert len(result.matches) == 1
 
     asyncio.run(_run())
+
+
+def test_multi_matcher_long_scan_omitted_when_cloud_not_allowed_and_local_disabled(
+    candidate_record: ScanCandidateRecord,
+) -> None:
+    """Verify that Long Scan skips variation synthesis when only cloud engines are selected without permission."""
+    async def _run() -> None:
+        mock_repo = MagicMock()
+        mock_shazam = MagicMock()
+        mock_shazam.engine_name = ENGINE_NAME_SHAZAM
+        mock_shazam.is_available = True
+        mock_synth = MagicMock()
+
+        service = MultiEngineMatcherService(
+            candidate_repo=mock_repo,
+            local_matcher=None,
+            cloud_adapters=(mock_shazam,),
+            synthesizer=mock_synth,
+        )
+
+        options = MatchOptions(
+            scan_mode=ScanMode.LONG,
+            allow_cloud_long_scan=False,
+            enabled_engines=(ENGINE_NAME_SHAZAM,),
+        )
+
+        notices = []
+        result = await service.match_candidate(
+            candidate_record,
+            options,
+            on_engine_error=lambda eng, msg: notices.append((eng, msg)),
+        )
+
+        # Variations MUST be skipped
+        mock_synth.iterate_ephemeral_variations.assert_not_called()
+        assert any("Cloud permutations permission is not enabled" in msg for eng, msg in notices)
+        assert result.matches == ()
+
+    asyncio.run(_run())
+
