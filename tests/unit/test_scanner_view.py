@@ -870,3 +870,33 @@ def test_scanner_view_report_export_actions(qapp: QApplication, tmp_path: Path) 
     assert md_file is not None
     assert md_file.is_file()
     assert "Lost Track" in md_file.read_text(encoding="utf-8")
+
+
+def test_scanner_view_variation_progress_does_not_cancel_worker(qapp: QApplication, tmp_path: Path) -> None:
+    """Verify _on_variation_progress updates status without cancelling active worker."""
+    (
+        cand_repo,
+        cat_repo,
+        matcher_service,
+        reconciler,
+        settings_repo,
+    ) = _create_mock_repos(tmp_path)
+    cand_repo.list_candidates.return_value = []
+    cat_repo.list_entries.return_value = []
+
+    view = ScannerView(
+        candidate_repo=cand_repo,
+        catalog_repo=cat_repo,
+        matcher_service=matcher_service,
+        reconciler=reconciler,
+        settings_repo=settings_repo,
+    )
+
+    mock_worker = MagicMock()
+    view._worker = mock_worker
+
+    view._on_variation_progress("test.mp3", "Speed Drift (+2.0%)")
+
+    assert "Speed Drift (+2.0%)" in view._status_label.text()
+    mock_worker.cancel.assert_not_called()
+

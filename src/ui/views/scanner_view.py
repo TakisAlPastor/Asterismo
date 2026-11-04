@@ -1020,9 +1020,6 @@ class ScannerView(QWidget):
     def _on_variation_progress(self, filename: str, variation_label: str) -> None:
         """Update status label during long scan acoustic permutations."""
         self._status_label.setText(f"Scanning '{filename}' [{variation_label}]...")
-        if self._worker is not None:
-            self._worker.cancel()
-            self._status_label.setText("Cancelling scan...")
 
     @Slot(int, int, str)
     def _on_worker_progress(self, current: int, total: int, filename: str) -> None:
