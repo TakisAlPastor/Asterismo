@@ -29,6 +29,7 @@ MANIFEST
 # PyInstaller
 *.manifest
 *.spec
+!asterismo.spec
 
 # Installer logs
 pip-log.txt

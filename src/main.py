@@ -38,7 +38,10 @@ from src.ui.theme import build_stylesheet
 def bootstrap_application(base_dir: Path | None = None) -> tuple[QApplication, MainWindow]:
     """Initialize core databases, services, and MainWindow shell."""
     if base_dir is None:
-        base_dir = Path(__file__).resolve().parent.parent
+        if getattr(sys, "frozen", False):
+            base_dir = Path(sys.executable).resolve().parent
+        else:
+            base_dir = Path(__file__).resolve().parent.parent
 
     # 1. Initialize Database and run migrations (V1, V2)
     state_dir = base_dir.resolve() / STATE_DIRNAME
