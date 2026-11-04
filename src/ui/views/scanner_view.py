@@ -6,6 +6,7 @@ from pathlib import Path
 from PySide6.QtCore import QEvent, QObject, QPoint, Qt, QThread, Signal, Slot
 from PySide6.QtGui import QKeyEvent
 from PySide6.QtWidgets import (
+    QButtonGroup,
     QCheckBox,
     QFrame,
     QHBoxLayout,
@@ -13,6 +14,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMenu,
+    QMessageBox,
     QProgressBar,
     QPushButton,
     QRadioButton,
@@ -32,6 +34,9 @@ from src.core.config.constants import (
     ENGINE_NAME_SHAZAM,
     LOCAL_MATCH_EARLY_STOP_THRESHOLD,
     LOCAL_MATCH_MIN_HASH_THRESHOLD,
+    REPORT_FORMAT_CSV,
+    REPORT_FORMAT_JSON,
+    REPORT_FORMAT_MD,
 )
 from src.core.config.models import (
     MatchOptions,
@@ -39,6 +44,7 @@ from src.core.config.models import (
     ScanCandidateRecord,
     ScanCandidateStatus,
     ScanMatchRecord,
+    ScanMode,
 )
 from src.core.config.secrets_store import SecretsStore
 from src.core.database.candidate_repository import CandidateRepository
@@ -51,6 +57,7 @@ from src.core.matcher.adapters.shazam_adapter import ShazamAdapter
 from src.core.matcher.candidate_reconciler import CandidateReconciler
 from src.core.matcher.local_matcher import LocalMatcherService
 from src.core.matcher.multi_matcher import MultiEngineMatcherService
+from src.core.notifications import DiscordWebhookService, ReportExporterService
 from src.ui.theme import (
     CARD_BORDER_RADIUS,
     FONT_SIZE_BODY,
@@ -108,6 +115,10 @@ class ScannerView(QWidget):
         self._worker: MatcherWorker | None = None
 
         self._init_ui()
+        settings = self._settings_repo.load() if self._settings_repo else None
+        if settings:
+            self.set_scan_mode(settings.scan_mode)
+            self._cb_allow_cloud_long_scan.setChecked(settings.allow_cloud_long_scan)
         self.reload_databases()
         self.reload_candidates()
         self.refresh_credential_status()
@@ -166,12 +177,23 @@ class ScannerView(QWidget):
         self._btn_purge_missing.clicked.connect(self.purge_missing_candidates)
         cand_toolbar.addWidget(self._btn_purge_missing)
 
+        self._btn_export_menu = QPushButton("Export Report", left_widget)
+        export_menu = QMenu(self._btn_export_menu)
+        action_csv = export_menu.addAction("Export as CSV (.csv)")
+        action_json = export_menu.addAction("Export as JSON (.json)")
+        action_md = export_menu.addAction("Export as Markdown (.md)")
+        action_csv.triggered.connect(lambda: self.export_report(REPORT_FORMAT_CSV))
+        action_json.triggered.connect(lambda: self.export_report(REPORT_FORMAT_JSON))
+        action_md.triggered.connect(lambda: self.export_report(REPORT_FORMAT_MD))
+        self._btn_export_menu.setMenu(export_menu)
+        cand_toolbar.addWidget(self._btn_export_menu)
+
         left_layout.addLayout(cand_toolbar)
 
         # Candidate Table
-        self._cand_table = QTableWidget(0, 6, left_widget)
+        self._cand_table = QTableWidget(0, 7, left_widget)
         self._cand_table.setHorizontalHeaderLabels(
-            ["Target", "Status", "Filename", "Duration", "Quick Scanned", "Matches"]
+            ["Target", "Status", "Filename", "Duration", "Quick Scanned", "Long Scanned", "Matches"]
         )
         self._cand_table.setAlternatingRowColors(True)
         self._cand_table.setSelectionBehavior(
@@ -190,6 +212,7 @@ class ScannerView(QWidget):
         header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
         header.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
         header.setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(6, QHeaderView.ResizeMode.ResizeToContents)
         self._cand_table.itemSelectionChanged.connect(
             self._on_candidate_selected)
         left_layout.addWidget(self._cand_table, 2)
@@ -304,10 +327,28 @@ class ScannerView(QWidget):
         top_row.setSpacing(LAYOUT_SPACING_STD)
 
         # Mode Selection
+        self._scan_mode_group = QButtonGroup(self)
         self._radio_quick_scan = QRadioButton(
-            "Quick Scan (Raw Audio)", controls_frame)
+            "Quick Scan", controls_frame)
+        self._radio_long_scan = QRadioButton(
+            "Long Scan", controls_frame)
+        self._radio_both_scan = QRadioButton(
+            "Both", controls_frame)
+
+        self._scan_mode_group.addButton(self._radio_quick_scan, 0)
+        self._scan_mode_group.addButton(self._radio_long_scan, 1)
+        self._scan_mode_group.addButton(self._radio_both_scan, 2)
         self._radio_quick_scan.setChecked(True)
-        top_row.addWidget(self._radio_quick_scan)
+
+        mode_box = QHBoxLayout()
+        mode_box.setSpacing(LAYOUT_SPACING_SMALL)
+        mode_label = QLabel("Mode:", controls_frame)
+        mode_label.setStyleSheet("font-weight: bold;")
+        mode_box.addWidget(mode_label)
+        mode_box.addWidget(self._radio_quick_scan)
+        mode_box.addWidget(self._radio_long_scan)
+        mode_box.addWidget(self._radio_both_scan)
+        top_row.addLayout(mode_box)
 
         # Early Stop Checkbox
         self._cb_early_stop = QCheckBox(
@@ -316,6 +357,15 @@ class ScannerView(QWidget):
         )
         self._cb_early_stop.setChecked(True)
         top_row.addWidget(self._cb_early_stop)
+
+        # Cloud Engines in Long Scan
+        self._cb_allow_cloud_long_scan = QCheckBox(
+            "Allow Cloud in Long Scan",
+            controls_frame,
+        )
+        self._cb_allow_cloud_long_scan.setChecked(False)
+        self._cb_allow_cloud_long_scan.clicked.connect(self._on_cloud_long_scan_clicked)
+        top_row.addWidget(self._cb_allow_cloud_long_scan)
 
         top_row.addStretch(1)
 
@@ -448,6 +498,45 @@ class ScannerView(QWidget):
         if self._cb_engine_audiotag.isChecked() and self._cb_engine_audiotag.isEnabled():
             engines.append(ENGINE_NAME_AUDIOTAG)
         return tuple(engines)
+
+    def get_scan_mode(self) -> ScanMode:
+        """Return the active scan mode selected in the UI."""
+        if self._radio_long_scan.isChecked():
+            return ScanMode.LONG
+        if self._radio_both_scan.isChecked():
+            return ScanMode.BOTH
+        return ScanMode.QUICK
+
+    def set_scan_mode(self, mode: ScanMode) -> None:
+        """Set the active scan mode radio button."""
+        if mode == ScanMode.LONG:
+            self._radio_long_scan.setChecked(True)
+        elif mode == ScanMode.BOTH:
+            self._radio_both_scan.setChecked(True)
+        else:
+            self._radio_quick_scan.setChecked(True)
+
+    @Slot()
+    def _on_cloud_long_scan_clicked(self) -> None:
+        """Handle user toggling of cloud engines in Long Scan mode with confirmation warning."""
+        if self._cb_allow_cloud_long_scan.isChecked():
+            confirmed = self._confirm_cloud_long_scan()
+            if not confirmed:
+                self._cb_allow_cloud_long_scan.setChecked(False)
+
+    def _confirm_cloud_long_scan(self) -> bool:
+        """Display a confirmation warning dialog about cloud rate limits and quota costs."""
+        reply = QMessageBox.warning(
+            self,
+            "Enable Cloud Engines for Long Scan?",
+            "Warning: Permuting pitch and tempo across external cloud APIs "
+            "(Shazam, AcoustID, AudioTag) will execute multiple API requests per candidate track.\n\n"
+            "This can rapidly consume AudioTag credit quotas and trigger Shazam/AcoustID rate limits.\n\n"
+            "Are you sure you want to enable cloud recognition for Long Scan permutations?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        return reply == QMessageBox.StandardButton.Yes
 
     def _get_active_matcher_service(self) -> MultiEngineMatcherService | LocalMatcherService:
         """Resolve or build MultiEngineMatcherService with the latest configured adapters."""
@@ -605,6 +694,33 @@ class ScannerView(QWidget):
         self._apply_candidate_filter(self._cand_filter_combo.text())
 
     @Slot(str)
+    def export_report(self, format_type: str = REPORT_FORMAT_JSON) -> Path | None:
+        """Export candidate match hits into a structured audit report."""
+        settings = self._settings_repo.load() if self._settings_repo else None
+        output_dir = settings.paths.output_dir if settings else Path("output")
+
+        records: list[tuple[ScanCandidateRecord, ScanMatchRecord]] = []
+        for cand in self._candidates:
+            if cand.id:
+                for match in self._candidate_repo.get_matches_for_candidate(cand.id):
+                    records.append((cand, match))
+
+        try:
+            out_file = ReportExporterService.export_report(
+                records=records,
+                output_dir=output_dir,
+                format_type=format_type,
+            )
+            msg = f"[+] Exported {len(records)} match record(s) to {out_file.name} ({format_type.upper()})"
+            self.log_requested.emit(msg)
+            return out_file
+        except Exception as exc:
+            err = f"Failed to export report ({format_type}): {exc}"
+            logger.exception(err)
+            self.log_requested.emit(f"[!] {err}")
+            return None
+
+    @Slot(str)
     def _apply_candidate_filter(self, filter_text: str = "") -> None:
         """Filter candidate table in memory."""
         query = filter_text.strip().lower()
@@ -646,9 +762,12 @@ class ScannerView(QWidget):
                 _format_duration(cand.duration_seconds)))
 
             # Quick Scanned
-            quick_text = cand.quick_scanned_at[:
-                                               19] if cand.quick_scanned_at else "-"
+            quick_text = cand.quick_scanned_at[:19] if cand.quick_scanned_at else "-"
             self._cand_table.setItem(row, 4, QTableWidgetItem(quick_text))
+
+            # Long Scanned
+            long_text = cand.long_scanned_at[:19] if cand.long_scanned_at else "-"
+            self._cand_table.setItem(row, 5, QTableWidgetItem(long_text))
 
             # Matches Count
             matches = self._candidate_repo.get_matches_for_candidate(
@@ -657,7 +776,7 @@ class ScannerView(QWidget):
             if matches:
                 match_item.setForeground(Qt.GlobalColor.cyan)
                 match_item.setToolTip(f"{len(matches)} match hits detected")
-            self._cand_table.setItem(row, 5, match_item)
+            self._cand_table.setItem(row, 6, match_item)
 
     # ------------------- Database Selector Helpers -------------------
 
@@ -836,12 +955,21 @@ class ScannerView(QWidget):
                 "[!] Scan aborted: At least one target .pklz database must be selected when Local engine is enabled.")
             return
 
+        scan_mode = self.get_scan_mode()
+        settings = self._settings_repo.load() if self._settings_repo else None
+        semitones = settings.long_scan_semitones if settings else None
+        speed_drifts = settings.long_scan_speed_drifts if settings else None
+
         options = MatchOptions(
             target_databases=tuple(selected_dbs),
             stop_on_first_match=self._cb_early_stop.isChecked(),
             min_aligned_hashes=LOCAL_MATCH_MIN_HASH_THRESHOLD,
             early_stop_threshold=LOCAL_MATCH_EARLY_STOP_THRESHOLD,
             enabled_engines=enabled_engines,
+            scan_mode=scan_mode,
+            allow_cloud_long_scan=self._cb_allow_cloud_long_scan.isChecked(),
+            semitone_steps=semitones or (-2.0, -1.0, -0.5, 0.5, 1.0, 2.0),
+            speed_drift_steps=speed_drifts or (-4.0, -2.0, 2.0, 4.167),
         )
 
         self._btn_start_scan.setEnabled(False)
@@ -851,18 +979,26 @@ class ScannerView(QWidget):
 
         matcher_to_use = self._get_active_matcher_service()
 
+        webhook_service = None
+        if self._secrets_store:
+            secrets = self._secrets_store.load()
+            if secrets and secrets.discord_webhook_url and secrets.discord_webhook_url.strip():
+                webhook_service = DiscordWebhookService(secrets.discord_webhook_url.strip())
+
         self._worker_thread = QThread(self)
         self._worker = MatcherWorker(
             matcher_service=matcher_to_use,
             candidates=selected_candidates,
             target_databases=selected_dbs,
             options=options,
+            webhook_service=webhook_service,
         )
         self._worker.moveToThread(self._worker_thread)
 
         self._worker_thread.started.connect(self._worker.run)
         self._worker.status_changed.connect(self._status_label.setText)
         self._worker.progress_updated.connect(self._on_worker_progress)
+        self._worker.variation_progress.connect(self._on_variation_progress)
         self._worker.log_emitted.connect(self.log_requested)
         self._worker.candidate_completed.connect(self._on_candidate_completed)
         self._worker.scan_completed.connect(self._on_scan_completed)
@@ -876,6 +1012,14 @@ class ScannerView(QWidget):
     @Slot()
     def cancel_scan(self) -> None:
         """Request graceful abort of active scan worker."""
+        if self._worker is not None:
+            self._worker.cancel()
+            self._status_label.setText("Cancelling scan...")
+
+    @Slot(str, str)
+    def _on_variation_progress(self, filename: str, variation_label: str) -> None:
+        """Update status label during long scan acoustic permutations."""
+        self._status_label.setText(f"Scanning '{filename}' [{variation_label}]...")
         if self._worker is not None:
             self._worker.cancel()
             self._status_label.setText("Cancelling scan...")

@@ -6,6 +6,7 @@ from dataclasses import replace
 from pathlib import Path
 from PySide6.QtCore import Qt, Signal, Slot
 from PySide6.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QFileDialog,
     QFrame,
@@ -21,6 +22,8 @@ from PySide6.QtWidgets import (
 )
 
 from src.core.config.constants import (
+    DEFAULT_LONG_SCAN_SEMITONE_STEPS,
+    DEFAULT_LONG_SCAN_SPEED_DRIFT_STEPS,
     DEFAULT_MAX_CONCURRENT_DOWNLOADS,
     MIN_POSITIVE_INT,
 )
@@ -33,6 +36,7 @@ from src.core.config.models import (
 )
 from src.core.config.secrets_store import SecretsStore
 from src.core.database.settings_repository import SettingsRepository
+from src.core.notifications import DiscordWebhookService
 from src.core.process.dependency_doctor import DependencyDoctorService
 from src.ui.theme import (
 
@@ -45,6 +49,21 @@ from src.ui.theme import (
     LAYOUT_MARGIN_STD,
     LAYOUT_SPACING_STD,
 )
+
+
+def _parse_float_sequence(text: str, default: tuple[float, ...]) -> tuple[float, ...]:
+    """Parse comma-separated numeric string into a tuple of floats, falling back to default."""
+    if not text.strip():
+        return default
+    results: list[float] = []
+    for token in text.split(","):
+        cleaned = token.strip()
+        if cleaned:
+            try:
+                results.append(float(cleaned))
+            except ValueError:
+                pass
+    return tuple(results) if results else default
 
 
 class SettingsView(QWidget):
@@ -109,7 +128,6 @@ class SettingsView(QWidget):
             "Output Results Folder:", 2, paths_grid, paths_card)
         self._logs_dir_edit = self._create_path_row(
             "Application Logs Folder:", 3, paths_grid, paths_card)
-
 
         self._archive_dir_edit = self._create_path_row(
             "Harvested Audio Archive Folder:", 4, paths_grid, paths_card)
@@ -184,7 +202,57 @@ class SettingsView(QWidget):
         opts_layout.addLayout(opts_grid)
         container_layout.addWidget(opts_card)
 
-        # 3. API Secrets Card
+        # 4. Long Scan Acoustic Variations Card
+        long_scan_card = QFrame(container)
+        long_scan_card.setProperty("class", "card")
+        long_scan_layout = QVBoxLayout(long_scan_card)
+
+        long_scan_title = QLabel(
+            "Long Scan Acoustic Variations", long_scan_card)
+        long_scan_title.setProperty("class", "header")
+        long_scan_layout.addWidget(long_scan_title)
+
+        long_scan_desc = QLabel(
+            "Configure pitch shifting (semitones) and coupled analog speed drift percentages applied during Long Scan.",
+            long_scan_card,
+        )
+        long_scan_desc.setProperty("class", "muted")
+        long_scan_layout.addWidget(long_scan_desc)
+
+        long_scan_grid = QGridLayout()
+        long_scan_grid.setSpacing(8)
+
+        # Semitone steps
+        long_scan_grid.addWidget(
+            QLabel("Semitone Shifts (comma-separated):", long_scan_card), 0, 0)
+        self._semitones_edit = QLineEdit(long_scan_card)
+        self._semitones_edit.setPlaceholderText(
+            "-2.0, -1.0, -0.5, 0.5, 1.0, 2.0")
+        self._semitones_edit.setToolTip(
+            "Semitone offsets for independent pitch shifts (rubberband/atempo).")
+        long_scan_grid.addWidget(self._semitones_edit, 0, 1)
+
+        # Speed drift steps
+        long_scan_grid.addWidget(
+            QLabel("Speed Drift % (comma-separated):", long_scan_card), 1, 0)
+        self._speed_drifts_edit = QLineEdit(long_scan_card)
+        self._speed_drifts_edit.setPlaceholderText("-4.0, -2.0, 2.0, 4.167")
+        self._speed_drifts_edit.setToolTip(
+            "Coupled speed drift percentages (asetrate/aresample, e.g. -4.0, -2.0, 2.0, 4.167).")
+        long_scan_grid.addWidget(self._speed_drifts_edit, 1, 1)
+
+        # Allow Cloud Long Scan toggle
+        self._cb_allow_cloud_long_scan = QCheckBox(
+            "Allow Cloud Engines in Long Scan", long_scan_card)
+        self._cb_allow_cloud_long_scan.setToolTip(
+            "Warning: Enabling cloud recognition during Long Scan sends multiple API queries per track and may exhaust quotas."
+        )
+        long_scan_grid.addWidget(self._cb_allow_cloud_long_scan, 2, 0, 1, 2)
+
+        long_scan_layout.addLayout(long_scan_grid)
+        container_layout.addWidget(long_scan_card)
+
+        # 5. API Secrets Card
         secrets_card = QFrame(container)
         secrets_card.setProperty("class", "card")
         secrets_layout = QVBoxLayout(secrets_card)
@@ -201,8 +269,20 @@ class SettingsView(QWidget):
             "AcoustID API Key:", 0, sec_grid, secrets_card)
         self._audiotag_edit = self._create_secret_row(
             "AudioTag API Key:", 1, sec_grid, secrets_card)
-        self._discord_edit = self._create_secret_row(
-            "Discord Webhook URL:", 2, sec_grid, secrets_card)
+
+        sec_grid.addWidget(QLabel("Discord Webhook URL:", secrets_card), 2, 0)
+        self._discord_edit = QLineEdit(secrets_card)
+        self._discord_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        sec_grid.addWidget(self._discord_edit, 2, 1)
+
+        toggle_discord_btn = QPushButton("Show", secrets_card)
+        toggle_discord_btn.clicked.connect(
+            lambda: self._toggle_echo(self._discord_edit, toggle_discord_btn))
+        sec_grid.addWidget(toggle_discord_btn, 2, 2)
+
+        self._test_webhook_btn = QPushButton("Test Webhook", secrets_card)
+        self._test_webhook_btn.clicked.connect(self.test_discord_webhook)
+        sec_grid.addWidget(self._test_webhook_btn, 2, 3)
 
         secrets_layout.addLayout(sec_grid)
         container_layout.addWidget(secrets_card)
@@ -260,6 +340,29 @@ class SettingsView(QWidget):
             button.setText("Show")
 
     @Slot()
+    def test_discord_webhook(self) -> tuple[bool, str]:
+        """Dispatch a test notification to verify Discord webhook connectivity."""
+        url = self._discord_edit.text().strip()
+        if not url:
+            msg = "Discord Webhook URL is empty."
+            self.log_requested.emit(f"[!] {msg}")
+            return False, msg
+
+        service = DiscordWebhookService(url)
+        try:
+            ok, msg = service.send_test_notification_sync()
+            if ok:
+                self.log_requested.emit(f"[+] Discord Webhook Test: {msg}")
+            else:
+                self.log_requested.emit(
+                    f"[!] Discord Webhook Test Failed: {msg}")
+            return ok, msg
+        except Exception as exc:
+            msg = str(exc)
+            self.log_requested.emit(f"[!] Discord Webhook Test Error: {msg}")
+            return False, msg
+
+    @Slot()
     def load_data(self) -> None:
         """Load settings from SQLite and secrets from .secrets.json into UI fields."""
         settings = self._settings_repo.load()
@@ -276,6 +379,13 @@ class SettingsView(QWidget):
         self._scan_combo.setCurrentText(settings.scan_mode.value)
         self._downloads_spin.setValue(settings.max_concurrent_downloads)
         self._workers_spin.setValue(settings.fp_worker_count)
+
+        self._semitones_edit.setText(
+            ", ".join(str(s) for s in settings.long_scan_semitones))
+        self._speed_drifts_edit.setText(
+            ", ".join(str(d) for d in settings.long_scan_speed_drifts))
+        self._cb_allow_cloud_long_scan.setChecked(
+            settings.allow_cloud_long_scan)
 
         self._acoustid_edit.setText(secrets.acoustid_api_key)
         self._audiotag_edit.setText(secrets.audiotag_api_key)
@@ -294,6 +404,15 @@ class SettingsView(QWidget):
             archive_dir=Path(self._archive_dir_edit.text().strip()),
         )
 
+        semitones = _parse_float_sequence(
+            self._semitones_edit.text(),
+            DEFAULT_LONG_SCAN_SEMITONE_STEPS,
+        )
+        speed_drifts = _parse_float_sequence(
+            self._speed_drifts_edit.text(),
+            DEFAULT_LONG_SCAN_SPEED_DRIFT_STEPS,
+        )
+
         settings = replace(
             current,
             paths=paths,
@@ -301,6 +420,9 @@ class SettingsView(QWidget):
             scan_mode=ScanMode(self._scan_combo.currentText()),
             max_concurrent_downloads=self._downloads_spin.value(),
             fp_worker_count=self._workers_spin.value(),
+            long_scan_semitones=semitones,
+            long_scan_speed_drifts=speed_drifts,
+            allow_cloud_long_scan=self._cb_allow_cloud_long_scan.isChecked(),
         )
 
         secrets = SecretCredentials(
@@ -333,6 +455,13 @@ class SettingsView(QWidget):
         self._scan_combo.setCurrentText(defaults.scan_mode.value)
         self._downloads_spin.setValue(defaults.max_concurrent_downloads)
         self._workers_spin.setValue(defaults.fp_worker_count)
+
+        self._semitones_edit.setText(
+            ", ".join(str(s) for s in defaults.long_scan_semitones))
+        self._speed_drifts_edit.setText(
+            ", ".join(str(d) for d in defaults.long_scan_speed_drifts))
+        self._cb_allow_cloud_long_scan.setChecked(
+            defaults.allow_cloud_long_scan)
 
     @Slot()
     def open_dependency_doctor(self) -> None:

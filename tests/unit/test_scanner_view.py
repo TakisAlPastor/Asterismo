@@ -1,10 +1,11 @@
 """Unit tests for ScannerView and LocalMatcherWorker."""
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QMessageBox
 
 from src.core.config.constants import (
     ENGINE_NAME_ACOUSTID,
@@ -20,6 +21,7 @@ from src.core.config.models import (
     ScanCandidateRecord,
     ScanCandidateStatus,
     ScanMatchRecord,
+    ScanMode,
     SecretCredentials,
     WorkspacePaths,
 )
@@ -121,14 +123,19 @@ def test_scanner_view_init_and_population(qapp: QApplication, tmp_path: Path) ->
 
     # Candidate table checks
     assert view._cand_table.rowCount() == 2
+    assert view._cand_table.columnCount() == 7
     assert view._cand_table.item(0, 2).text() == "song1.mp3"
     assert view._cand_table.item(0, 1).text() == "PENDING"
     assert view._cand_table.item(0, 3).text() == "02:06"
-    assert view._cand_table.item(0, 5).text() == "0"
+    assert view._cand_table.item(0, 4).text() == "-"
+    assert view._cand_table.item(0, 5).text() == "-"
+    assert view._cand_table.item(0, 6).text() == "0"
 
     assert view._cand_table.item(1, 2).text() == "song2.wav"
     assert view._cand_table.item(1, 1).text() == "SCANNED"
-    assert view._cand_table.item(1, 5).text() == "1"
+    assert view._cand_table.item(1, 4).text() == "2026-10-29T12:00:00"
+    assert view._cand_table.item(1, 5).text() == "-"
+    assert view._cand_table.item(1, 6).text() == "1"
 
     # Database tree checks
     assert view._db_tree.topLevelItemCount() == 1
@@ -729,3 +736,137 @@ def test_scanner_view_multi_engine_matches_inspector(qapp: QApplication, tmp_pat
     assert view._matches_table.item(1, 3).text() == '{"score": 0.88}'
     assert view._matches_table.item(1, 4).text() == "0.00"
     assert "88.0%" in view._matches_table.item(1, 5).text()
+
+
+def test_scanner_view_scan_mode_selection(qapp: QApplication, tmp_path: Path) -> None:
+    """Verify scan mode radio group toggles and get_scan_mode / set_scan_mode."""
+    (
+        cand_repo,
+        cat_repo,
+        matcher_service,
+        reconciler,
+        settings_repo,
+    ) = _create_mock_repos(tmp_path)
+    cand_repo.list_candidates.return_value = []
+    cat_repo.list_entries.return_value = []
+
+    view = ScannerView(
+        candidate_repo=cand_repo,
+        catalog_repo=cat_repo,
+        matcher_service=matcher_service,
+        reconciler=reconciler,
+        settings_repo=settings_repo,
+    )
+
+    assert view.get_scan_mode() == ScanMode.QUICK
+
+    view.set_scan_mode(ScanMode.LONG)
+    assert view.get_scan_mode() == ScanMode.LONG
+    assert view._radio_long_scan.isChecked()
+
+    view.set_scan_mode(ScanMode.BOTH)
+    assert view.get_scan_mode() == ScanMode.BOTH
+    assert view._radio_both_scan.isChecked()
+
+    view._radio_quick_scan.click()
+    assert view.get_scan_mode() == ScanMode.QUICK
+
+
+def test_scanner_view_cloud_long_scan_confirmation_dialog(qapp: QApplication, tmp_path: Path) -> None:
+    """Verify confirmation warning dialog behavior when toggling cloud long scan."""
+    (
+        cand_repo,
+        cat_repo,
+        matcher_service,
+        reconciler,
+        settings_repo,
+    ) = _create_mock_repos(tmp_path)
+    cand_repo.list_candidates.return_value = []
+    cat_repo.list_entries.return_value = []
+
+    view = ScannerView(
+        candidate_repo=cand_repo,
+        catalog_repo=cat_repo,
+        matcher_service=matcher_service,
+        reconciler=reconciler,
+        settings_repo=settings_repo,
+    )
+
+    assert view._cb_allow_cloud_long_scan.isChecked() is False
+
+    # 1. User clicks checkbox and rejects warning
+    with patch.object(QMessageBox, "warning", return_value=QMessageBox.StandardButton.No):
+        view._cb_allow_cloud_long_scan.setChecked(True)
+        view._on_cloud_long_scan_clicked()
+        assert view._cb_allow_cloud_long_scan.isChecked() is False
+
+    # 2. User clicks checkbox and confirms warning
+    with patch.object(QMessageBox, "warning", return_value=QMessageBox.StandardButton.Yes):
+        view._cb_allow_cloud_long_scan.setChecked(True)
+        view._on_cloud_long_scan_clicked()
+        assert view._cb_allow_cloud_long_scan.isChecked() is True
+
+
+def test_scanner_view_report_export_actions(qapp: QApplication, tmp_path: Path) -> None:
+    """Verify export_report generates CSV, JSON, and Markdown files under configured output dir."""
+    (
+        cand_repo,
+        cat_repo,
+        matcher_service,
+        reconciler,
+        settings_repo,
+    ) = _create_mock_repos(tmp_path)
+
+    out_dir = tmp_path / "custom_output"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    paths = replace(WorkspacePaths.default(tmp_path), output_dir=out_dir)
+    settings = AppSettings(paths=paths)
+    settings_repo.load.return_value = settings
+
+    cand = ScanCandidateRecord(
+        id=5,
+        file_path=tmp_path / "track.mp3",
+        file_name="track.mp3",
+        relative_path="track.mp3",
+        file_size_bytes=1000,
+        status=ScanCandidateStatus.SCANNED,
+        quick_scanned_at="2026-11-03T18:00:00",
+    )
+    match_rec = ScanMatchRecord(
+        id=99,
+        candidate_id=5,
+        engine="audfprint",
+        matched_track="Lost Track",
+        matched_database="db.pklz",
+        aligned_hashes=12,
+        confidence=0.92,
+    )
+    cand_repo.list_candidates.return_value = [cand]
+    cand_repo.get_matches_for_candidate.return_value = [match_rec]
+    cat_repo.list_entries.return_value = []
+
+    view = ScannerView(
+        candidate_repo=cand_repo,
+        catalog_repo=cat_repo,
+        matcher_service=matcher_service,
+        reconciler=reconciler,
+        settings_repo=settings_repo,
+    )
+
+    # Export CSV
+    csv_file = view.export_report("csv")
+    assert csv_file is not None
+    assert csv_file.is_file()
+    assert "Lost Track" in csv_file.read_text(encoding="utf-8")
+
+    # Export JSON
+    json_file = view.export_report("json")
+    assert json_file is not None
+    assert json_file.is_file()
+    assert "Lost Track" in json_file.read_text(encoding="utf-8")
+
+    # Export Markdown
+    md_file = view.export_report("md")
+    assert md_file is not None
+    assert md_file.is_file()
+    assert "Lost Track" in md_file.read_text(encoding="utf-8")

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 import inspect
 import logging
 from pathlib import Path
@@ -64,13 +65,8 @@ class MatcherWorker(QObject):
         # Merge target databases if provided
         if options is not None:
             if self._target_databases and not options.target_databases:
-                self._options = MatchOptions(
-                    target_databases=self._target_databases,
-                    stop_on_first_match=options.stop_on_first_match,
-                    min_aligned_hashes=options.min_aligned_hashes,
-                    early_stop_threshold=options.early_stop_threshold,
-                    enabled_engines=options.enabled_engines,
-                )
+                self._options = replace(
+                    options, target_databases=self._target_databases)
             else:
                 self._options = options
         else:
