@@ -271,8 +271,6 @@ def test_matcher_worker_variation_progress_and_webhook_dispatch(
             on_variation_started("Speed Drift (+4.17%)")
         if on_engine_finished:
             on_engine_finished(ENGINE_NAME_SHAZAM, [match_record])
-        # Allow background asyncio tasks to run
-        await asyncio.sleep(0.01)
         return candidate_res
 
     mock_service.match_candidate = AsyncMock(side_effect=_mock_match_candidate)
@@ -294,9 +292,63 @@ def test_matcher_worker_variation_progress_and_webhook_dispatch(
     assert len(variation_events) == 1
     assert variation_events[0] == ("song.mp3", "Speed Drift (+4.17%)")
 
-    # Confirm webhook dispatch called with correct arguments
+    # Confirm webhook dispatch called with correct arguments even without mock sleep
     mock_webhook.send_match_alert.assert_called_once_with(
         candidate_name="song.mp3",
         match=match_record,
         variation_label="Speed Drift (+4.17%)",
     )
+
+
+def test_matcher_worker_awaits_slow_webhook_before_teardown(
+    qapp: QApplication, sample_candidate: ScanCandidateRecord
+) -> None:
+    """Verify MatcherWorker awaits pending webhook HTTP coroutines instead of cancelling them at loop exit."""
+    mock_service = MagicMock(spec=MultiEngineMatcherService)
+    completed_alerts: list[str] = []
+
+    class _SlowWebhook:
+        is_configured = True
+
+        async def send_match_alert(self, candidate_name: str, match: ScanMatchRecord, variation_label: str = "Raw Audio") -> bool:
+            await asyncio.sleep(0.05)
+            completed_alerts.append(f"{candidate_name}:{match.matched_track}:{variation_label}")
+            return True
+
+    match_record = ScanMatchRecord(
+        candidate_id=1,
+        engine=ENGINE_NAME_AUDFPRINT,
+        matched_database="local.pklz",
+        matched_track="Found Track.mp3",
+        aligned_hashes=20,
+        confidence=0.95,
+    )
+
+    candidate_res = MultiEngineCandidateResult(
+        candidate_path=sample_candidate.file_path,
+        candidate_id=1,
+        matches=(match_record,),
+        engines_queried=(ENGINE_NAME_AUDFPRINT,),
+        elapsed_seconds=0.1,
+    )
+
+    async def _instant_match(*args, on_engine_finished=None, **kwargs):
+        if on_engine_finished:
+            on_engine_finished(ENGINE_NAME_AUDFPRINT, [match_record])
+        return candidate_res
+
+    mock_service.match_candidate = AsyncMock(side_effect=_instant_match)
+
+    worker = MatcherWorker(
+        matcher_service=mock_service,
+        candidates=[sample_candidate],
+        webhook_service=_SlowWebhook(),  # type: ignore[arg-type]
+    )
+
+    log_events: list[str] = []
+    worker.log_emitted.connect(log_events.append)
+
+    worker.run()
+
+    assert completed_alerts == ["song.mp3:Found Track.mp3:Raw Audio"]
+    assert any("Discord alert dispatched" in msg for msg in log_events)

@@ -114,8 +114,43 @@ class MatcherWorker(QObject):
         finally:
             self.finished.emit()
 
+    async def _dispatch_webhook_alert(
+        self,
+        candidate_name: str,
+        match: ScanMatchRecord,
+        variation_label: str,
+    ) -> bool:
+        """Dispatch a single match alert to Discord and emit UI diagnostic logs."""
+        if not self._webhook_service or not self._webhook_service.is_configured:
+            return False
+
+        track_display = Path(match.matched_track).name or match.matched_track
+        try:
+            sent = await self._webhook_service.send_match_alert(
+                candidate_name=candidate_name,
+                match=match,
+                variation_label=variation_label,
+            )
+            if sent:
+                self.log_emitted.emit(
+                    f"[+] Discord alert dispatched: '{candidate_name}' -> '{track_display}'."
+                )
+            else:
+                self.log_emitted.emit(
+                    f"[!] Discord alert failed to deliver for '{candidate_name}' -> '{track_display}'."
+                )
+            return bool(sent)
+        except Exception as exc:
+            logger.warning("Unexpected error dispatching Discord alert: %s", exc)
+            self.log_emitted.emit(
+                f"[!] Discord alert error for '{candidate_name}': {exc}"
+            )
+            return False
+
     async def _run_multi_engine_scan(self, all_results: list[object], total: int) -> None:
         """Execute asynchronous multi-engine identification scan."""
+        # Retain task references so asyncio.run() teardown does not cancel in-flight webhook posts.
+        webhook_tasks: list[asyncio.Task[bool]] = []
         try:
             for idx, candidate in enumerate(self._candidates):
                 if self._cancel_event.is_set():
@@ -155,13 +190,14 @@ class MatcherWorker(QObject):
                             f"[MATCH - {engine_name.upper()}] '{candidate.file_name}' -> '{track_display}' ({info_text}) [{current_variation}]"
                         )
                         if self._webhook_service and self._webhook_service.is_configured:
-                            asyncio.create_task(
-                                self._webhook_service.send_match_alert(
+                            task = asyncio.create_task(
+                                self._dispatch_webhook_alert(
                                     candidate_name=candidate.file_name,
                                     match=m,
                                     variation_label=current_variation,
                                 )
                             )
+                            webhook_tasks.append(task)
 
                 def _on_engine_error(engine_name: str, error_msg: str) -> None:
                     if engine_name.lower() == "notice":
@@ -183,6 +219,9 @@ class MatcherWorker(QObject):
                 self.progress_updated.emit(idx + 1, total, candidate.file_name)
                 self.candidate_completed.emit(res)
         finally:
+            if webhook_tasks:
+                await asyncio.gather(*webhook_tasks, return_exceptions=True)
+
             if hasattr(self._service, "aclose"):
                 try:
                     close_res = self._service.aclose()
@@ -219,6 +258,16 @@ class MatcherWorker(QObject):
                     f"[MATCH] '{candidate.file_name}' -> '{track_display}' "
                     f"({m.aligned_hashes} hashes in {m.matched_database})"
                 )
+            if result.matches and self._webhook_service and self._webhook_service.is_configured:
+                async def _flush() -> None:
+                    for m in result.matches:
+                        await self._dispatch_webhook_alert(
+                            candidate_name=candidate.file_name,
+                            match=m,
+                            variation_label="Raw Audio",
+                        )
+
+                asyncio.run(_flush())
 
 
 # Alias for backward compatibility

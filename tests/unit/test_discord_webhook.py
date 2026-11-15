@@ -156,3 +156,40 @@ def test_send_test_notification_sync() -> None:
     ok, msg = service.send_test_notification_sync()
     assert ok is False
     assert "empty" in msg
+
+
+def test_concurrent_send_match_alert_serialized_pacing(sample_match: ScanMatchRecord) -> None:
+    """Verify concurrent send_match_alert calls serialize without overlapping posts."""
+    in_flight = 0
+    max_concurrent = 0
+
+    async def _fake_post(*args, **kwargs):
+        nonlocal in_flight, max_concurrent
+        in_flight += 1
+        max_concurrent = max(max_concurrent, in_flight)
+        await asyncio.sleep(0.01)
+        in_flight -= 1
+        resp = MagicMock(spec=httpx.Response)
+        resp.status_code = 204
+        resp.is_error = False
+        return resp
+
+    async def _run() -> None:
+        mock_client = MagicMock(spec=httpx.AsyncClient)
+        mock_client.is_closed = False
+        mock_client.post = AsyncMock(side_effect=_fake_post)
+
+        service = DiscordWebhookService(
+            webhook_url="https://discord.com/api/webhooks/123/token",
+            client=mock_client,
+        )
+
+        results = await asyncio.gather(
+            service.send_match_alert("track1.mp3", sample_match),
+            service.send_match_alert("track2.mp3", sample_match),
+        )
+        assert results == [True, True]
+        assert mock_client.post.call_count == 2
+        assert max_concurrent == 1
+
+    asyncio.run(_run())

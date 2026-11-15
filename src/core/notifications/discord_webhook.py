@@ -41,6 +41,16 @@ class DiscordWebhookService:
         self._client = client
         self._timeout = timeout
         self._last_dispatch_time: float = 0.0
+        self._dispatch_lock: asyncio.Lock | None = None
+        self._dispatch_lock_loop: asyncio.AbstractEventLoop | None = None
+
+    def _get_dispatch_lock(self) -> asyncio.Lock:
+        """Return an asyncio.Lock bound to the active running event loop."""
+        loop = asyncio.get_running_loop()
+        if self._dispatch_lock is None or self._dispatch_lock_loop is not loop:
+            self._dispatch_lock = asyncio.Lock()
+            self._dispatch_lock_loop = loop
+        return self._dispatch_lock
 
     @property
     def webhook_url(self) -> str:
@@ -81,62 +91,64 @@ class DiscordWebhookService:
         if not url:
             raise DiscordWebhookError("No Discord webhook URL configured.")
 
-        client = await self._get_client()
-        owns_client = client is not self._client
+        async with self._get_dispatch_lock():
+            client = await self._get_client()
+            owns_client = client is not self._client
 
-        attempts = 0
-        try:
-            while attempts < DISCORD_MAX_RETRIES:
-                attempts += 1
-                await self._throttle_pacing()
+            attempts = 0
+            try:
+                while attempts < DISCORD_MAX_RETRIES:
+                    attempts += 1
+                    await self._throttle_pacing()
 
-                try:
-                    resp = await client.post(url, json=payload)
-                except httpx.RequestError as exc:
-                    if attempts >= DISCORD_MAX_RETRIES:
-                        raise DiscordWebhookError(
-                            f"Discord webhook network failure after {attempts} attempts: {exc}"
-                        ) from exc
-                    await asyncio.sleep(1.0 * attempts)
-                    continue
-
-                if resp.status_code == 429:
-                    # Discord rate-limit encountered
-                    retry_after = 1.0
                     try:
-                        retry_data = resp.json()
-                        retry_after = float(retry_data.get("retry_after", 1.0))
-                    except (ValueError, KeyError, json.JSONDecodeError):
-                        retry_header = resp.headers.get("Retry-After")
-                        if retry_header:
-                            try:
-                                retry_after = float(retry_header)
-                            except ValueError:
-                                retry_after = 2.0
+                        resp = await client.post(url, json=payload)
+                    except httpx.RequestError as exc:
+                        if attempts >= DISCORD_MAX_RETRIES:
+                            raise DiscordWebhookError(
+                                f"Discord webhook network failure after {attempts} attempts: {exc}"
+                            ) from exc
+                        await asyncio.sleep(1.0 * attempts)
+                        continue
 
-                    retry_after = min(max(retry_after, 0.5),
-                                      DISCORD_MAX_RETRY_AFTER_SEC)
-                    logger.warning(
-                        "Discord webhook rate-limited (HTTP 429). Retrying after %.2fs...",
-                        retry_after,
-                    )
-                    await asyncio.sleep(retry_after)
-                    continue
+                    if resp.status_code == 429:
+                        # Discord rate-limit encountered
+                        retry_after = 1.0
+                        try:
+                            retry_data = resp.json()
+                            retry_after = float(
+                                retry_data.get("retry_after", 1.0))
+                        except (ValueError, KeyError, json.JSONDecodeError):
+                            retry_header = resp.headers.get("Retry-After")
+                            if retry_header:
+                                try:
+                                    retry_after = float(retry_header)
+                                except ValueError:
+                                    retry_after = 2.0
 
-                if resp.is_error:
-                    raise DiscordWebhookError(
-                        f"Discord webhook returned error HTTP {resp.status_code}: {resp.text}"
-                    )
+                        retry_after = min(max(retry_after, 0.5),
+                                          DISCORD_MAX_RETRY_AFTER_SEC)
+                        logger.warning(
+                            "Discord webhook rate-limited (HTTP 429). Retrying after %.2fs...",
+                            retry_after,
+                        )
+                        await asyncio.sleep(retry_after)
+                        continue
 
-                self._last_dispatch_time = time.monotonic()
-                return resp
+                    if resp.is_error:
+                        raise DiscordWebhookError(
+                            f"Discord webhook returned error HTTP {resp.status_code}: {resp.text}"
+                        )
 
-            raise DiscordWebhookError(
-                f"Discord webhook exceeded maximum retry attempts ({DISCORD_MAX_RETRIES})."
-            )
-        finally:
-            if owns_client:
-                await client.aclose()
+                    self._last_dispatch_time = time.monotonic()
+                    return resp
+
+                raise DiscordWebhookError(
+                    f"Discord webhook exceeded maximum retry attempts ({DISCORD_MAX_RETRIES})."
+                )
+            finally:
+                if owns_client:
+                    await client.aclose()
 
     def build_match_embed(
         self,
