@@ -6,10 +6,12 @@ import hashlib
 import io
 import pickle
 import sys
+import warnings
 import zipfile
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import numpy as np
 import pytest
 
 from src.core.config.constants import (
@@ -23,8 +25,19 @@ from src.core.config.constants import (
     DEP_KEY_FPCALC,
     DEP_KEY_PYTHON,
     DEP_KEY_WINGET,
+    MEMORY_DB_TARGET,
+    NUMPY_CORE_LEGACY_PREFIX,
+    NUMPY_CORE_MODERN_PREFIX,
 )
 from src.core.config.models import DependencyState, DependencyStatus
+from src.core.database.candidate_repository import CandidateRepository
+from src.core.database.connection import DatabaseManager
+from src.core.database.migrations import ALL_MIGRATIONS, MigrationManager
+from src.core.fingerprinter.builder import (
+    FingerprintBuilderService,
+    ensure_audfprint_importable,
+)
+from src.core.matcher.local_matcher import LocalMatcherService
 from src.core.process.binary_locator import BinaryLocator
 from src.core.process.dependency_doctor import DependencyDoctorService
 from src.core.process.runner import ProcessResult, SilentProcessRunner
@@ -101,9 +114,19 @@ class TestAudfprintIntegrityAndCompatibility:
         # Arrange
         from src.core.fingerprinter.audfprint.hash_table import _rewrite_numpy_core_module, _NumpyCoreCompatUnpickler
 
-        # Act & Assert rewrite helper
-        assert _rewrite_numpy_core_module("numpy._core.multiarray") == "numpy.core.multiarray"
-        assert _rewrite_numpy_core_module("numpy._core") == "numpy.core"
+        # Act & Assert rewrite helper (active NumPy >= 2.0 prefers numpy._core, fallback supports NumPy 1.x)
+        assert _rewrite_numpy_core_module(
+            f"{NUMPY_CORE_LEGACY_PREFIX}.multiarray") == f"{NUMPY_CORE_MODERN_PREFIX}.multiarray"
+        assert _rewrite_numpy_core_module(
+            NUMPY_CORE_LEGACY_PREFIX) == NUMPY_CORE_MODERN_PREFIX
+        assert _rewrite_numpy_core_module(
+            f"{NUMPY_CORE_MODERN_PREFIX}.multiarray") == f"{NUMPY_CORE_MODERN_PREFIX}.multiarray"
+        assert _rewrite_numpy_core_module(
+            NUMPY_CORE_MODERN_PREFIX) == NUMPY_CORE_MODERN_PREFIX
+        assert _rewrite_numpy_core_module(
+            f"{NUMPY_CORE_MODERN_PREFIX}.multiarray", prefer_modern=False) == f"{NUMPY_CORE_LEGACY_PREFIX}.multiarray"
+        assert _rewrite_numpy_core_module(
+            NUMPY_CORE_MODERN_PREFIX, prefer_modern=False) == NUMPY_CORE_LEGACY_PREFIX
         assert _rewrite_numpy_core_module("other_module") == "other_module"
 
         # Test unpickler instantiation
@@ -111,6 +134,51 @@ class TestAudfprintIntegrityAndCompatibility:
         unpickler = _NumpyCoreCompatUnpickler(bio)
         loaded = unpickler.load()
         assert loaded == {"key": "val"}
+
+    def test_pklz_load_paths_emit_zero_numpy_core_deprecation_warnings(self, tmp_path: Path) -> None:
+        """Verify inspect_pklz and match_hashes_against_database load .pklz without numpy.core deprecation warnings."""
+        ensure_audfprint_importable()
+        import hash_table  # type: ignore[import-not-found]
+
+        pklz_path = tmp_path / "compat_test.pklz"
+        ht = hash_table.HashTable(hashbits=8, depth=8)
+        sample_pairs = [(10 + i * 3, 20 + i * 7) for i in range(6)]
+        ht.store("Compat Track", sample_pairs)
+        ht.save(str(pklz_path))
+
+        locator = BinaryLocator()
+        runner = SilentProcessRunner()
+        builder = FingerprintBuilderService(runner=runner, locator=locator)
+
+        db = DatabaseManager(MEMORY_DB_TARGET)
+        try:
+            MigrationManager(db, migrations=ALL_MIGRATIONS).apply_all()
+            local_matcher = LocalMatcherService(
+                candidate_repo=CandidateRepository(db))
+            query_hashes = np.array(sample_pairs, dtype=np.int32)
+
+            with warnings.catch_warnings(record=True) as recorded:
+                warnings.simplefilter("always", DeprecationWarning)
+                stats = builder.inspect_pklz(pklz_path, compute_sha256=False)
+                matches = local_matcher.match_hashes_against_database(
+                    query_hashes=query_hashes,
+                    database_path=pklz_path,
+                    candidate_id=1,
+                    min_aligned_hashes=3,
+                )
+
+            numpy_core_warnings = [
+                w for w in recorded
+                if issubclass(w.category, DeprecationWarning)
+                and NUMPY_CORE_LEGACY_PREFIX in str(w.message)
+            ]
+            assert numpy_core_warnings == []
+            assert stats.track_count == 1
+            assert stats.total_hashes == 6
+            assert len(matches) == 1
+            assert matches[0].matched_track == "Compat Track"
+        finally:
+            db.close()
 
 
 class TestDependencyDoctorService:
@@ -120,7 +188,8 @@ class TestDependencyDoctorService:
         # Arrange
         runner = SilentProcessRunner()
         locator = BinaryLocator()
-        doctor = DependencyDoctorService(binary_locator=locator, process_runner=runner)
+        doctor = DependencyDoctorService(
+            binary_locator=locator, process_runner=runner)
 
         # Act
         status = doctor.check_python_packages()
@@ -134,7 +203,8 @@ class TestDependencyDoctorService:
         # Arrange
         runner = SilentProcessRunner()
         locator = BinaryLocator()
-        doctor = DependencyDoctorService(binary_locator=locator, process_runner=runner)
+        doctor = DependencyDoctorService(
+            binary_locator=locator, process_runner=runner)
 
         # Act
         with patch("importlib.util.find_spec", return_value=None):
@@ -148,7 +218,8 @@ class TestDependencyDoctorService:
         # Arrange
         runner = SilentProcessRunner()
         locator = BinaryLocator()
-        doctor = DependencyDoctorService(binary_locator=locator, process_runner=runner)
+        doctor = DependencyDoctorService(
+            binary_locator=locator, process_runner=runner)
 
         # Act
         status = doctor.check_audfprint()
@@ -162,7 +233,8 @@ class TestDependencyDoctorService:
         # Arrange
         runner = SilentProcessRunner()
         locator = BinaryLocator()
-        doctor = DependencyDoctorService(binary_locator=locator, process_runner=runner)
+        doctor = DependencyDoctorService(
+            binary_locator=locator, process_runner=runner)
 
         # Act
         with patch.object(locator, "locate", return_value=None):
@@ -175,7 +247,8 @@ class TestDependencyDoctorService:
         # Arrange
         runner = SilentProcessRunner()
         locator = BinaryLocator()
-        doctor = DependencyDoctorService(binary_locator=locator, process_runner=runner)
+        doctor = DependencyDoctorService(
+            binary_locator=locator, process_runner=runner)
         dummy_exe = tmp_path / "dummy.exe"
         dummy_exe.write_text("executable")
 
@@ -184,7 +257,8 @@ class TestDependencyDoctorService:
             with patch.object(
                 runner,
                 "run",
-                return_value=ProcessResult(returncode=1, stdout="", stderr="Crash", command=("cmd",)),
+                return_value=ProcessResult(
+                    returncode=1, stdout="", stderr="Crash", command=("cmd",)),
             ):
                 status = doctor.check_binary("custom_bin", "custom_bin.exe")
 
@@ -192,12 +266,12 @@ class TestDependencyDoctorService:
         assert status.state == DependencyState.BROKEN
         assert "Crash" in status.details
 
-
     def test_extract_verified_zip_succeeds_with_matching_sha256(self, tmp_path: Path) -> None:
         # Arrange
         runner = SilentProcessRunner()
         locator = BinaryLocator()
-        doctor = DependencyDoctorService(binary_locator=locator, process_runner=runner)
+        doctor = DependencyDoctorService(
+            binary_locator=locator, process_runner=runner)
 
         # Create a real zip file
         zip_path = tmp_path / "test.zip"
@@ -220,7 +294,8 @@ class TestDependencyDoctorService:
         # Arrange
         runner = SilentProcessRunner()
         locator = BinaryLocator()
-        doctor = DependencyDoctorService(binary_locator=locator, process_runner=runner)
+        doctor = DependencyDoctorService(
+            binary_locator=locator, process_runner=runner)
 
         zip_path = tmp_path / "corrupted.zip"
         with zipfile.ZipFile(zip_path, "w") as zf:
@@ -228,13 +303,15 @@ class TestDependencyDoctorService:
 
         # Act & Assert
         with pytest.raises(ValueError, match="SHA-256 checksum mismatch"):
-            doctor.extract_verified_zip(zip_path, "bad_sha256_hash", tmp_path / "dest")
+            doctor.extract_verified_zip(
+                zip_path, "bad_sha256_hash", tmp_path / "dest")
 
     def test_extract_verified_zip_rejects_zip_slip_traversal(self, tmp_path: Path) -> None:
         # Arrange
         runner = SilentProcessRunner()
         locator = BinaryLocator()
-        doctor = DependencyDoctorService(binary_locator=locator, process_runner=runner)
+        doctor = DependencyDoctorService(
+            binary_locator=locator, process_runner=runner)
 
         zip_path = tmp_path / "malicious.zip"
         with zipfile.ZipFile(zip_path, "w") as zf:
@@ -250,7 +327,8 @@ class TestDependencyDoctorService:
         # Arrange
         runner = SilentProcessRunner()
         locator = BinaryLocator()
-        doctor = DependencyDoctorService(binary_locator=locator, process_runner=runner)
+        doctor = DependencyDoctorService(
+            binary_locator=locator, process_runner=runner)
 
         # Act & Assert
         with patch.object(locator, "locate", return_value=None):
@@ -261,15 +339,18 @@ class TestDependencyDoctorService:
         # Arrange
         runner = SilentProcessRunner()
         locator = BinaryLocator()
-        doctor = DependencyDoctorService(binary_locator=locator, process_runner=runner)
-        mock_winget = Path(r"C:\Users\User\AppData\Local\Microsoft\WindowsApps\winget.exe")
+        doctor = DependencyDoctorService(
+            binary_locator=locator, process_runner=runner)
+        mock_winget = Path(
+            r"C:\Users\User\AppData\Local\Microsoft\WindowsApps\winget.exe")
 
         # Act
         with patch.object(locator, "locate", return_value=mock_winget):
             with patch.object(
                 runner,
                 "run",
-                return_value=ProcessResult(returncode=0, stdout="Success", stderr="", command=("winget",)),
+                return_value=ProcessResult(
+                    returncode=0, stdout="Success", stderr="", command=("winget",)),
             ) as mock_run:
                 result = doctor.provision_via_winget("Gyan.FFmpeg")
 
@@ -287,7 +368,8 @@ class TestDependencyDoctorService:
         # Arrange
         runner = SilentProcessRunner()
         locator = BinaryLocator()
-        doctor = DependencyDoctorService(binary_locator=locator, process_runner=runner)
+        doctor = DependencyDoctorService(
+            binary_locator=locator, process_runner=runner)
         dummy_exe = tmp_path / "tool.exe"
         dummy_exe.write_text("exe", encoding="utf-8")
 
@@ -353,7 +435,8 @@ class TestDependencyDoctorService:
         with patch.object(
             runner,
             "run",
-            return_value=ProcessResult(returncode=1, stdout="", stderr="ImportError: broken", command=("python",)),
+            return_value=ProcessResult(
+                returncode=1, stdout="", stderr="ImportError: broken", command=("python",)),
         ):
             probe_failed = incomplete_doctor.check_audfprint()
         assert probe_failed.state == DependencyState.BROKEN

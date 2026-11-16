@@ -25,18 +25,30 @@ else:
     # Python 2 specific definitions
     import cPickle as pickle  # Py2
 
-# .pklz files created with numpy 2.x store class references under "numpy._core.*", but
-# numpy 1.x only exposes "numpy.core.*". Rather than trying to alias sys.modules, a
-# custom Unpickler rewrites the module path on the fly, before pickle hands it to the
-# import machinery. On numpy 2.x this rewrite is harmless: numpy 2.x ships numpy.core as
-# a working alias for numpy._core, so rewriting produces an equivalent import.
-_NUMPY_CORE_PREFIX = "numpy._core"
-_NUMPY_CORE_REAL_PREFIX = "numpy.core"
+# .pklz files may encode array internals under "numpy.core.*" (NumPy 1.x) or
+# "numpy._core.*" (NumPy 2.x). Rewriting to the active runtime's namespace in the
+# custom Unpickler keeps cross-version archives readable without DeprecationWarnings.
+try:
+    from src.core.config.constants import (
+        NUMPY_CORE_LEGACY_PREFIX,
+        NUMPY_CORE_MODERN_PREFIX,
+    )
+except ImportError:  # Standalone vendored audfprint subprocess fallback
+    NUMPY_CORE_LEGACY_PREFIX = "numpy.core"
+    NUMPY_CORE_MODERN_PREFIX = "numpy._core"
+
+_HAS_NUMPY_MODERN_CORE = hasattr(np, "_core")
 
 
-def _rewrite_numpy_core_module(module):
-    if module == _NUMPY_CORE_PREFIX or module.startswith(_NUMPY_CORE_PREFIX + "."):
-        return _NUMPY_CORE_REAL_PREFIX + module[len(_NUMPY_CORE_PREFIX):]
+def _rewrite_numpy_core_module(module, prefer_modern=_HAS_NUMPY_MODERN_CORE):
+    """Rewrite NumPy internal pickle module paths to match the active NumPy layout."""
+    source_prefix, target_prefix = (
+        (NUMPY_CORE_LEGACY_PREFIX, NUMPY_CORE_MODERN_PREFIX)
+        if prefer_modern
+        else (NUMPY_CORE_MODERN_PREFIX, NUMPY_CORE_LEGACY_PREFIX)
+    )
+    if module == source_prefix or module.startswith(source_prefix + "."):
+        return target_prefix + module[len(source_prefix):]
     return module
 
 
