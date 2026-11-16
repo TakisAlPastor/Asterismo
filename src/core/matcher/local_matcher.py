@@ -191,8 +191,13 @@ class LocalMatcherService:
         cancel_event: threading.Event | None = None,
         on_database_checked: Callable[[
             Path, list[ScanMatchRecord]], None] | None = None,
+        persist: bool = True,
     ) -> LocalMatchResult:
-        """Execute identification matching for a single audio candidate across target databases."""
+        """Execute identification matching for a single audio candidate across target databases.
+
+        When ``persist`` is False (e.g. when called inside an orchestrated multi-variation scan),
+        database cleanup, match insertion, and timestamp recording are skipped so the caller owns persistence.
+        """
         opts = options or MatchOptions()
         t0 = time.monotonic()
 
@@ -204,8 +209,8 @@ class LocalMatcherService:
         early_stopped = False
         dbs_searched = 0
 
-        # Purge stale match history on rescan to prevent duplicate accumulation
-        if candidate.id is not None:
+        # Purge stale match history on standalone rescan when caller does not own persistence
+        if persist and candidate.id is not None:
             self._repo.clear_matches_for_candidate(candidate.id)
 
         for db_path in target_databases:
@@ -235,7 +240,7 @@ class LocalMatcherService:
 
             if db_matches:
                 for match in db_matches:
-                    if candidate.id is not None:
+                    if persist and candidate.id is not None:
                         saved_match = self._repo.add_match(
                             candidate_id=candidate.id,
                             matched_track=match.matched_track,
@@ -261,7 +266,7 @@ class LocalMatcherService:
                     early_stopped = True
                     break
 
-        if candidate.id is not None:
+        if persist and candidate.id is not None:
             self._repo.record_quick_scan(candidate.id)
 
         elapsed = round(time.monotonic() - t0, 3)

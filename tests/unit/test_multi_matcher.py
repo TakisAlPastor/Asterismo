@@ -5,7 +5,7 @@ import asyncio
 import json
 import threading
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -14,6 +14,7 @@ from src.core.config.constants import (
     ENGINE_NAME_AUDFPRINT,
     ENGINE_NAME_AUDIOTAG,
     ENGINE_NAME_SHAZAM,
+    MATCH_METADATA_VARIATION_KEY,
 )
 from src.core.config.models import (
     ConfigurationError,
@@ -780,5 +781,137 @@ def test_multi_matcher_cancels_mid_long_scan_variation(
                 ),
                 cancel_token=cancel_token,
             )
+
+    asyncio.run(_run())
+
+
+def test_multi_matcher_preserves_local_and_cloud_matches_and_variation_tags_across_variations(
+    candidate_repo: CandidateRepository,
+    candidate_record: ScanCandidateRecord,
+    tmp_path: Path,
+) -> None:
+    """Quick and Long variations purge stale history once, retain all SQLite hits, and tag local+cloud variations."""
+    assert candidate_record.id is not None
+
+    async def _run() -> None:
+        # Stale row from a previous scan MUST be purged once at start
+        candidate_repo.add_match(
+            candidate_id=candidate_record.id,
+            matched_track="Stale Previous Scan Hit",
+            matched_database="old.pklz",
+            engine=ENGINE_NAME_AUDFPRINT,
+            aligned_hashes=9,
+            confidence=0.3,
+        )
+
+        db_path = tmp_path / "catalog.pklz"
+        db_path.write_bytes(b"PKLZ")
+
+        var1_path = tmp_path / "var_pitch_1.wav"
+        var1_path.write_bytes(b"VAR1")
+        var2_path = tmp_path / "var_drift_2.wav"
+        var2_path.write_bytes(b"VAR2")
+
+        mock_synth = MagicMock(spec=VariationSynthesizerService)
+        mock_synth.iterate_ephemeral_variations.return_value = iter([
+            AudioVariation(
+                candidate_path=candidate_record.file_path,
+                variation_path=var1_path,
+                variation_type="semitone_pitch",
+                parameter_value=1.0,
+                label="Pitch (+1.0 st)",
+            ),
+            AudioVariation(
+                candidate_path=candidate_record.file_path,
+                variation_path=var2_path,
+                variation_type="speed_drift",
+                parameter_value=2.0,
+                label="Speed Drift (+2.00%)",
+            ),
+        ])
+
+        mock_shazam = _mock_adapter(ShazamAdapter, ENGINE_NAME_SHAZAM)
+        mock_shazam.identify.side_effect = [
+            (
+                CloudMatchResult(
+                    engine=ENGINE_NAME_SHAZAM,
+                    matched_track="Raw Shazam Track",
+                    matched_database="Shazam",
+                    confidence=0.65,
+                ),
+            ),
+            (),
+            (
+                CloudMatchResult(
+                    engine=ENGINE_NAME_SHAZAM,
+                    matched_track="Drift Shazam Track",
+                    matched_database="Shazam",
+                    confidence=0.72,
+                ),
+            ),
+        ]
+
+        local_matcher = LocalMatcherService(candidate_repo=candidate_repo)
+        service = MultiEngineMatcherService(
+            candidate_repo=candidate_repo,
+            local_matcher=local_matcher,
+            cloud_adapters=(mock_shazam,),
+            synthesizer=mock_synth,
+        )
+
+        options = MatchOptions(
+            target_databases=(db_path,),
+            scan_mode=ScanMode.BOTH,
+            stop_on_first_match=False,
+            allow_cloud_long_scan=True,
+            enabled_engines=(ENGINE_NAME_AUDFPRINT, ENGINE_NAME_SHAZAM),
+        )
+
+        with (
+            patch("audfprint_analyze.Analyzer") as mock_analyzer_cls,
+            patch("hash_table.HashTable") as mock_ht_cls,
+            patch("audfprint_match.Matcher") as mock_matcher_cls,
+        ):
+            mock_analyzer = MagicMock()
+            mock_analyzer.wavfile2hashes.return_value = [[10, 1234], [20, 5678]]
+            mock_analyzer.n_hop = 256
+            mock_analyzer.target_sr = 11025
+            mock_analyzer_cls.return_value = mock_analyzer
+
+            mock_ht = MagicMock()
+            mock_ht.names = ["Raw Local Track", "Drift Local Track"]
+            mock_ht_cls.return_value = mock_ht
+
+            mock_matcher = MagicMock()
+            # Pass 1 (Raw Audio): hit track 0; Pass 2 (Pitch +1.0st): miss; Pass 3 (Speed Drift +2.00%): hit track 1
+            mock_matcher.match_hashes.side_effect = [
+                [[0, 8, 10.0, 20]],
+                [],
+                [[1, 10, 15.0, 25]],
+            ]
+            mock_matcher_cls.return_value = mock_matcher
+
+            result = await service.match_candidate(candidate_record, options)
+
+        assert len(result.matches) == 4
+        stored = candidate_repo.get_matches_for_candidate(candidate_record.id)
+        by_track = {m.matched_track: m for m in stored}
+        assert set(by_track.keys()) == {
+            "Raw Local Track",
+            "Raw Shazam Track",
+            "Drift Local Track",
+            "Drift Shazam Track",
+        }
+        # Raw pass hits must NOT carry a variation label; Long scan hits (both local and cloud) MUST carry it
+        assert MATCH_METADATA_VARIATION_KEY not in json.loads(by_track["Raw Local Track"].details_json)
+        assert MATCH_METADATA_VARIATION_KEY not in json.loads(by_track["Raw Shazam Track"].details_json)
+        assert (
+            json.loads(by_track["Drift Local Track"].details_json)[MATCH_METADATA_VARIATION_KEY]
+            == "Speed Drift (+2.00%)"
+        )
+        assert (
+            json.loads(by_track["Drift Shazam Track"].details_json)[MATCH_METADATA_VARIATION_KEY]
+            == "Speed Drift (+2.00%)"
+        )
 
     asyncio.run(_run())

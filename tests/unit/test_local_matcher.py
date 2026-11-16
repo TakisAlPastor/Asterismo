@@ -421,3 +421,67 @@ def test_local_matcher_error_and_empty_hash_paths(
     assert persisted is not None
     assert persisted.status == ScanCandidateStatus.SCANNED
     assert persisted.quick_scanned_at is not None
+
+
+def test_match_single_candidate_persist_false_preserves_existing_sqlite_rows(
+    memory_db: DatabaseManager, tmp_path: Path
+) -> None:
+    """Verify persist=False computes in-memory hits without purging or mutating SQLite rows."""
+    repo = CandidateRepository(memory_db)
+    audio_file = tmp_path / "var_clip.wav"
+    audio_file.write_bytes(b"WAV")
+    cand = repo.upsert_candidate(audio_file, "var_clip.wav", "var_clip.wav", 3)
+    assert cand.id is not None
+
+    prior_saved = repo.add_match(
+        candidate_id=cand.id,
+        matched_track="Prior Quick Scan Hit",
+        matched_database="prior.pklz",
+        engine="audfprint",
+        aligned_hashes=8,
+        raw_hashes=20,
+        offset_seconds=1.5,
+        confidence=0.267,
+    )
+
+    db_path = tmp_path / "target.pklz"
+    db_path.write_bytes(b"PKLZ")
+    service = LocalMatcherService(candidate_repo=repo)
+
+    with (
+        patch("audfprint_analyze.Analyzer") as mock_analyzer_cls,
+        patch("hash_table.HashTable") as mock_ht_cls,
+        patch("audfprint_match.Matcher") as mock_matcher_cls,
+    ):
+        mock_analyzer = MagicMock()
+        mock_analyzer.wavfile2hashes.return_value = [[10, 111], [20, 222]]
+        mock_analyzer.n_hop = 256
+        mock_analyzer.target_sr = 11025
+        mock_analyzer_cls.return_value = mock_analyzer
+
+        mock_ht = MagicMock()
+        mock_ht.names = ["Variation Track Match"]
+        mock_ht_cls.return_value = mock_ht
+
+        mock_matcher = MagicMock()
+        mock_matcher.match_hashes.return_value = [[0, 12, 43.0, 20]]
+        mock_matcher_cls.return_value = mock_matcher
+
+        res = service.match_single_candidate(
+            candidate=cand,
+            target_databases=[db_path],
+            options=MatchOptions(target_databases=(db_path,), stop_on_first_match=False),
+            persist=False,
+        )
+
+    assert len(res.matches) == 1
+    assert res.matches[0].matched_track == "Variation Track Match"
+    assert res.matches[0].id is None
+
+    # Existing SQLite matches and quick_scanned_at must remain completely untouched
+    stored = repo.get_matches_for_candidate(cand.id)
+    assert [m.id for m in stored] == [prior_saved.id]
+    assert stored[0].matched_track == "Prior Quick Scan Hit"
+    refreshed_cand = repo.get_candidate_by_id(cand.id)
+    assert refreshed_cand is not None
+    assert refreshed_cand.quick_scanned_at is None

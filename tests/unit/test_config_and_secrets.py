@@ -426,10 +426,12 @@ def test_app_settings_long_scan_configuration(tmp_path: Path) -> None:
 
     # Invalid types raise ConfigurationError
     with pytest.raises(ConfigurationError, match="Invalid long_scan_semitones"):
-        AppSettings(paths=settings.paths, long_scan_semitones=["invalid_num"])  # type: ignore[arg-type]
+        AppSettings(paths=settings.paths, long_scan_semitones=[
+                    "invalid_num"])  # type: ignore[arg-type]
 
     with pytest.raises(ConfigurationError, match="Invalid long_scan_speed_drifts"):
-        AppSettings(paths=settings.paths, long_scan_speed_drifts=["invalid_num"])  # type: ignore[arg-type]
+        AppSettings(paths=settings.paths, long_scan_speed_drifts=[
+                    "invalid_num"])  # type: ignore[arg-type]
 
 
 def test_match_options_long_scan_fields() -> None:
@@ -484,7 +486,8 @@ def test_secrets_store_error_paths_and_atomic_cleanup(
     def _fail_read_text(self: Path, *args: object, **kwargs: object) -> str:
         if self == store.path:
             raise OSError("permission denied")
-        return original_read_text(self, *args, **kwargs)  # type: ignore[arg-type]
+        # type: ignore[arg-type]
+        return original_read_text(self, *args, **kwargs)
 
     monkeypatch.setattr(Path, "read_text", _fail_read_text)
     with pytest.raises(ConfigurationError):
@@ -495,10 +498,11 @@ def test_secrets_store_error_paths_and_atomic_cleanup(
     def _fail_replace(src: object, dst: object) -> None:
         raise OSError("disk full")
 
-    monkeypatch.setattr("src.core.config.secrets_store.os.replace", _fail_replace)
+    monkeypatch.setattr(
+        "src.core.config.secrets_store.os.replace", _fail_replace)
     with pytest.raises(ConfigurationError):
-        store.save(SecretCredentials(acoustid_api_key="k", audiotag_api_key="a"))
+        store.save(SecretCredentials(
+            acoustid_api_key="k", audiotag_api_key="a"))
 
     leftover_tmps = list(store_path.parent.glob("*.tmp"))
     assert leftover_tmps == []
-

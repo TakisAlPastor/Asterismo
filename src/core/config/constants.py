@@ -53,6 +53,8 @@ LOCAL_MATCH_MIN_HASH_THRESHOLD: int = 5
 LOCAL_MATCH_EARLY_STOP_THRESHOLD: int = 15
 LOCAL_MATCH_MAX_ALIGNMENTS_PER_ID: int = 1
 LOCAL_MATCH_DOMINANCE_RATIO: float = 0.10
+RAW_AUDIO_VARIATION_LABEL: str = "Raw Audio"
+MATCH_METADATA_VARIATION_KEY: str = "variation"
 AUDIO_EXTENSIONS_SUPPORTED: tuple[str, ...] = (
     ".mp3",
     ".wav",
@@ -66,6 +68,7 @@ AUDIO_EXTENSIONS_SUPPORTED: tuple[str, ...] = (
 
 # Harvester & Web Crawler Constants
 MAX_QUEUE_LINKS: int = 1000
+COMMENT_LINE_PREFIX: str = "#"
 WEB_CRAWLER_MAX_DEPTH: int = 25
 WEB_CRAWLER_MAX_FOLDERS: int = 5000
 WEB_CRAWLER_MAX_PAGE_BYTES: int = 2 * 1024 * \
@@ -147,6 +150,7 @@ AUDFPRINT_MIN_FILES_PER_PART: int = 8
 WIN32_CREATE_NO_WINDOW: int = 0x08000000
 WIN32_SW_HIDE: int = 0
 DEFAULT_SUBPROCESS_TIMEOUT_SEC: float = 60.0
+STREAM_POLL_INTERVAL_SECONDS: float = 0.05
 UTF8_ENCODING: str = "utf-8"
 ENCODING_ERROR_POLICY: str = "replace"
 
@@ -190,6 +194,8 @@ AUDFPRINT_INTEGRITY_MARKERS: dict[str, str] = {
     "audio_read.py": "-vn",
     "hash_table.py": "_NumpyCoreCompatUnpickler",
 }
+NUMPY_CORE_LEGACY_PREFIX: str = "numpy.core"
+NUMPY_CORE_MODERN_PREFIX: str = "numpy._core"
 
 # Winget Package IDs for anti-AV provisioning
 WINGET_FFMPEG_PACKAGE_ID: str = "Gyan.FFmpeg"

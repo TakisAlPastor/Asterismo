@@ -15,6 +15,8 @@ from src.core.config.constants import (
     ENGINE_NAME_AUDIOTAG,
     ENGINE_NAME_AUDFPRINT,
     ENGINE_NAME_SHAZAM,
+    MATCH_METADATA_VARIATION_KEY,
+    RAW_AUDIO_VARIATION_LABEL,
 )
 from src.core.config.models import (
     ConfigurationError,
@@ -25,6 +27,7 @@ from src.core.config.models import (
 )
 from src.core.database.candidate_repository import CandidateRepository
 from src.core.matcher.adapters.base import (
+    CloudMatchResult,
     RecognitionEngine,
     RecognitionEngineCancelledError,
     RecognitionEngineError,
@@ -86,6 +89,66 @@ class MultiEngineMatcherService:
     def synthesizer(self) -> VariationSynthesizerService:
         """Return the configured variation synthesizer service."""
         return self._synthesizer
+
+    def _build_details_with_variation(
+        self, details_json: str, variation_label: str
+    ) -> str:
+        """Merge variation provenance metadata into a match's JSON payload for non-raw scans."""
+        details_dict: dict[str, object] = {}
+        if details_json:
+            try:
+                parsed = json.loads(details_json)
+                if isinstance(parsed, dict):
+                    details_dict = parsed
+                else:
+                    details_dict = {"raw": parsed}
+            except (ValueError, TypeError):
+                details_dict = {"raw": details_json}
+
+        if variation_label != RAW_AUDIO_VARIATION_LABEL:
+            details_dict[MATCH_METADATA_VARIATION_KEY] = variation_label
+        return json.dumps(details_dict)
+
+    def _persist_target_hits(
+        self,
+        candidate: ScanCandidateRecord,
+        hits: Sequence[ScanMatchRecord | CloudMatchResult],
+        variation_label: str,
+    ) -> list[ScanMatchRecord]:
+        """Persist local or cloud hits uniformly under MultiEngineMatcherService ownership."""
+        persisted_hits: list[ScanMatchRecord] = []
+        for hit in hits:
+            details_str = self._build_details_with_variation(
+                hit.details_json, variation_label
+            )
+            if candidate.id is not None:
+                saved_match = self._repo.add_match(
+                    candidate_id=candidate.id,
+                    matched_track=hit.matched_track,
+                    matched_database=hit.matched_database,
+                    engine=hit.engine,
+                    aligned_hashes=hit.aligned_hashes,
+                    raw_hashes=hit.raw_hashes,
+                    offset_seconds=hit.offset_seconds,
+                    confidence=hit.confidence,
+                    details_json=details_str,
+                )
+                persisted_hits.append(saved_match)
+            else:
+                persisted_hits.append(
+                    ScanMatchRecord(
+                        candidate_id=1,
+                        matched_track=hit.matched_track,
+                        matched_database=hit.matched_database,
+                        engine=hit.engine,
+                        aligned_hashes=hit.aligned_hashes,
+                        raw_hashes=hit.raw_hashes,
+                        offset_seconds=hit.offset_seconds,
+                        confidence=hit.confidence,
+                        details_json=details_str,
+                    )
+                )
+        return persisted_hits
 
     async def match_candidate(
         self,
@@ -159,16 +222,21 @@ class MultiEngineMatcherService:
                     target_databases=options.target_databases,
                     options=options,
                     cancel_event=cancel_token,
+                    persist=False,
                 )
 
-                target_matches.extend(local_res.matches)
-                if on_engine_finished is not None and local_res.matches:
-                    on_engine_finished(
-                        ENGINE_NAME_AUDFPRINT, local_res.matches)
+                local_matches = self._persist_target_hits(
+                    candidate=candidate,
+                    hits=local_res.matches,
+                    variation_label=variation_label,
+                )
+                target_matches.extend(local_matches)
+                if on_engine_finished is not None and local_matches:
+                    on_engine_finished(ENGINE_NAME_AUDFPRINT, local_matches)
 
-                if options.stop_on_first_match and local_res.matches:
+                if options.stop_on_first_match and local_matches:
                     top_hit = max(
-                        (m.aligned_hashes for m in local_res.matches), default=0
+                        (m.aligned_hashes for m in local_matches), default=0
                     )
                     if top_hit >= options.early_stop_threshold:
                         return target_matches, True
@@ -215,45 +283,11 @@ class MultiEngineMatcherService:
                         if on_engine_error is not None:
                             on_engine_error(engine_name, str(exc))
 
-                    engine_matches: list[ScanMatchRecord] = []
-                    for hit in cloud_hits:
-                        details_dict = {}
-                        if hit.details_json:
-                            try:
-                                details_dict = json.loads(hit.details_json)
-                            except (ValueError, TypeError):
-                                details_dict = {"raw": hit.details_json}
-                        if variation_label != "Raw Audio":
-                            details_dict["variation"] = variation_label
-                        details_str = json.dumps(details_dict)
-
-                        if candidate.id is not None:
-                            saved_match = self._repo.add_match(
-                                candidate_id=candidate.id,
-                                matched_track=hit.matched_track,
-                                matched_database=hit.matched_database,
-                                engine=hit.engine,
-                                aligned_hashes=hit.aligned_hashes,
-                                raw_hashes=hit.raw_hashes,
-                                offset_seconds=hit.offset_seconds,
-                                confidence=hit.confidence,
-                                details_json=details_str,
-                            )
-                            engine_matches.append(saved_match)
-                        else:
-                            engine_matches.append(
-                                ScanMatchRecord(
-                                    candidate_id=1,
-                                    matched_track=hit.matched_track,
-                                    matched_database=hit.matched_database,
-                                    engine=hit.engine,
-                                    aligned_hashes=hit.aligned_hashes,
-                                    raw_hashes=hit.raw_hashes,
-                                    offset_seconds=hit.offset_seconds,
-                                    confidence=hit.confidence,
-                                    details_json=details_str,
-                                )
-                            )
+                    engine_matches = self._persist_target_hits(
+                        candidate=candidate,
+                        hits=cloud_hits,
+                        variation_label=variation_label,
+                    )
 
                     target_matches.extend(engine_matches)
                     if on_engine_finished is not None and engine_matches:
@@ -273,7 +307,7 @@ class MultiEngineMatcherService:
         if scan_mode in (ScanMode.QUICK, ScanMode.BOTH):
             quick_hits, early_stopped = await _scan_target(
                 candidate.file_path,
-                variation_label="Raw Audio",
+                variation_label=RAW_AUDIO_VARIATION_LABEL,
                 allow_cloud=True,
             )
             all_matches.extend(quick_hits)

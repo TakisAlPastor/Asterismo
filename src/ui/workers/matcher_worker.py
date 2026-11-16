@@ -10,6 +10,7 @@ import threading
 from typing import Sequence
 from PySide6.QtCore import QObject, Signal, Slot
 
+from src.core.config.constants import RAW_AUDIO_VARIATION_LABEL
 from src.core.config.models import (
     MatchOptions,
     ScanCandidateRecord,
@@ -162,7 +163,7 @@ class MatcherWorker(QObject):
                 )
                 self.progress_updated.emit(idx, total, candidate.file_name)
 
-                current_variation = "Raw Audio"
+                current_variation = RAW_AUDIO_VARIATION_LABEL
 
                 def _on_variation_started(var_label: str) -> None:
                     nonlocal current_variation
