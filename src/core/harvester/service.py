@@ -15,6 +15,7 @@ from src.core.config.constants import (
     BACKOFF_INITIAL_SECONDS,
     BACKOFF_MAX_SECONDS,
     BACKOFF_MULTIPLIER,
+    COMMENT_LINE_PREFIX,
     DEFAULT_BATCH_SIZE,
     MAX_QUEUE_LINKS,
     SUPPORTED_AUDIO_EXTENSIONS,
@@ -159,18 +160,27 @@ class HarvesterService:
         """Fetch all tasks in the queue ordered chronologically."""
         return self._harvest_repo.list_tasks()
 
+    @staticmethod
+    def _parse_link_tokens(raw_inputs: Sequence[str]) -> list[str]:
+        """Extract candidate URL tokens while discarding full-line and trailing inline comments."""
+        tokens: list[str] = []
+        for raw_entry in raw_inputs:
+            for raw_line in raw_entry.splitlines():
+                stripped = raw_line.strip()
+                if not stripped or stripped.startswith(COMMENT_LINE_PREFIX):
+                    continue
+                for token in stripped.split():
+                    if token.startswith(COMMENT_LINE_PREFIX):
+                        break
+                    tokens.append(token)
+        return tokens
+
     def add_links(self, raw_inputs: Sequence[str]) -> list[HarvestTask]:
         """Normalize, deduplicate, and enqueue links into the harvest queue."""
         added_tasks: list[HarvestTask] = []
         current_queue = self._harvest_repo.list_tasks()
         remaining_capacity = max(0, MAX_QUEUE_LINKS - len(current_queue))
-
-        tokens: list[str] = []
-        for line in raw_inputs:
-            for item in line.strip().split():
-                clean_item = item.strip()
-                if clean_item and not clean_item.startswith("#"):
-                    tokens.append(clean_item)
+        tokens = self._parse_link_tokens(raw_inputs)
 
         for raw_url in tokens[:remaining_capacity]:
             norm_url = normalize_url(raw_url)

@@ -167,13 +167,15 @@ def test_harvester_queue_crud_import_export_and_limit(
     # Import new link via file (and skip missing file gracefully)
     assert service.import_links_from_file(tmp_path / "missing.txt") == []
     import_file = tmp_path / "import.txt"
-    import_file.write_text("#header\nhttps://example.com/audio/\n", encoding="utf-8")
+    import_file.write_text(
+        "#header\nhttps://example.com/audio/\n", encoding="utf-8")
     imported = service.import_links_from_file(import_file)
     assert len(imported) == 1
 
     # Mark first task completed, second failed, reset second to pending, clear completed
     harvest_repo.update_task_status(added[0].id, HarvestTaskStatus.COMPLETED)
-    harvest_repo.update_task_status(added[1].id, HarvestTaskStatus.FAILED, error_message="err")
+    harvest_repo.update_task_status(
+        added[1].id, HarvestTaskStatus.FAILED, error_message="err")
     service.reset_task_to_pending(added[1].id)
 
     cleared = service.clear_completed_tasks()
@@ -181,13 +183,15 @@ def test_harvester_queue_crud_import_export_and_limit(
     remaining = service.list_queue()
     assert len(remaining) == 2
     assert {t.id for t in remaining} == {added[1].id, imported[0].id}
-    assert next(t for t in remaining if t.id == added[1].id).status == HarvestTaskStatus.PENDING
+    assert next(t for t in remaining if t.id ==
+                added[1].id).status == HarvestTaskStatus.PENDING
 
     assert service.remove_task(imported[0].id) is True
     assert service.remove_task(999999) is False
 
     # Verify MAX_QUEUE_LINKS cap enforcement
-    excess_links = [f"https://example.com/dir_{i}/song.mp3" for i in range(MAX_QUEUE_LINKS + 5)]
+    excess_links = [
+        f"https://example.com/dir_{i}/song.mp3" for i in range(MAX_QUEUE_LINKS + 5)]
     capped = service.add_links(excess_links)
     assert len(service.list_queue()) == MAX_QUEUE_LINKS
     assert len(capped) == MAX_QUEUE_LINKS - 1
@@ -220,7 +224,8 @@ def test_run_queue_ytdlp_vertical_slice_and_item_dedup(
     mock_ytdlp.extract_info.return_value = {
         "title": "Sample Broadcast",
         "entries": [
-            {"id": "track_1", "title": "Track One", "webpage_url": "https://www.youtube.com/watch?v=track_1", "duration": 95},
+            {"id": "track_1", "title": "Track One",
+                "webpage_url": "https://www.youtube.com/watch?v=track_1", "duration": 95},
         ],
     }
 
@@ -243,7 +248,8 @@ def test_run_queue_ytdlp_vertical_slice_and_item_dedup(
 
     mock_splitter.process_directory.side_effect = _fake_split
     expected_pklz = settings.paths.db_dir / "sample_broadcast_01.pklz"
-    mock_builder.build_batches.return_value = [_make_batch_result(expected_pklz)]
+    mock_builder.build_batches.return_value = [
+        _make_batch_result(expected_pklz)]
 
     logs: list[str] = []
     statuses: list[str] = []
@@ -269,7 +275,8 @@ def test_run_queue_ytdlp_vertical_slice_and_item_dedup(
     assert refreshed.status == HarvestTaskStatus.COMPLETED
     assert refreshed.id in task_updates
     assert any("Created sample_broadcast_01.pklz" in m for m in logs)
-    assert not any(p.name.startswith(".staging_task_") for p in settings.paths.input_dir.iterdir())
+    assert not any(p.name.startswith(".staging_task_")
+                   for p in settings.paths.input_dir.iterdir())
 
     # Second enqueue of another URL containing the SAME track_1 item key should skip re-download
     mock_ytdlp.download_track.reset_mock()
@@ -347,7 +354,8 @@ def test_run_queue_ytdlp_fallback_to_web_crawler_and_rate_limit_backoff(
 
     service.add_links(["https://files.example.org/vault/page"])
     mock_ytdlp.extract_info.side_effect = YtDlpError("Unsupported URL")
-    mock_crawler.crawl.return_value = [("https://files.example.org/vault/track.mp3", "20250101")]
+    mock_crawler.crawl.return_value = [
+        ("https://files.example.org/vault/track.mp3", "20250101")]
 
     attempts = {"count": 0}
 
@@ -372,7 +380,8 @@ def test_run_queue_ytdlp_fallback_to_web_crawler_and_rate_limit_backoff(
     ]
 
     backoff_events: list[tuple[float, str]] = []
-    callbacks = HarvesterCallbacks(on_backoff=lambda secs, msg: backoff_events.append((secs, msg)))
+    callbacks = HarvesterCallbacks(
+        on_backoff=lambda secs, msg: backoff_events.append((secs, msg)))
 
     clock = {"now": 100.0}
 
@@ -384,8 +393,10 @@ def test_run_queue_ytdlp_fallback_to_web_crawler_and_rate_limit_backoff(
         clock["now"] += secs + 1.0
 
     with (
-        patch("src.core.harvester.service.time.monotonic", side_effect=_advancing_monotonic),
-        patch("src.core.harvester.service.time.sleep", side_effect=_instant_sleep),
+        patch("src.core.harvester.service.time.monotonic",
+              side_effect=_advancing_monotonic),
+        patch("src.core.harvester.service.time.sleep",
+              side_effect=_instant_sleep),
     ):
         summary = service.run_queue(callbacks=callbacks)
 
@@ -479,7 +490,8 @@ def test_run_local_disk_folder_builds_and_handles_empty_folder(
         unreadable_files=0,
         resulting_files=(audio_file,),
     )
-    expected_batch = _make_batch_result(settings.paths.db_dir / "custom_label_01.pklz")
+    expected_batch = _make_batch_result(
+        settings.paths.db_dir / "custom_label_01.pklz")
     mock_builder.build_batches.return_value = [expected_batch]
 
     results = service.run_local_disk_folder(
@@ -492,3 +504,52 @@ def test_run_local_disk_folder_builds_and_handles_empty_folder(
     assert results[0].pklz_path == expected_batch.pklz_path
     assert mock_splitter.process_directory.call_args.kwargs["split_enabled"] is False
     assert mock_builder.build_batches.call_args.kwargs["archive_prefix"] == "Custom_Label"
+
+
+def test_harvester_add_links_strips_comments_preserves_fragments_and_enforces_cap(
+    memory_db: DatabaseManager, tmp_path: Path
+) -> None:
+    """Verify full-line and space-delimited inline # comments are ignored while #fragments and capacity hold."""
+    service, harvest_repo, _, _ = _make_harvester_service(memory_db, tmp_path)
+
+    links_file = tmp_path / "batch_links.txt"
+    links_file.write_text(
+        "\n".join([
+            "   # full line multi word comment should never enqueue",
+            "https://archive.org/details/sample # inline comment ignored words",
+            "https://example.com/files/#track-list",
+            "",
+        ]),
+        encoding="utf-8",
+    )
+
+    imported = service.import_links_from_file(links_file)
+    assert [t.raw_url for t in imported] == [
+        "https://archive.org/details/sample",
+        "https://example.com/files/#track-list",
+    ]
+
+    # Multiline raw_inputs string containing inline & leading comments
+    direct = service.add_links([
+        "# multiline comment header\nhttps://example.org/a.mp3 # trailing note ignored"
+    ])
+    assert [t.raw_url for t in direct] == ["https://example.org/a.mp3"]
+
+    # Fill queue up to MAX_QUEUE_LINKS - 1 and verify comments do not consume remaining capacity
+    current_count = len(harvest_repo.list_tasks())
+    for idx in range(MAX_QUEUE_LINKS - 1 - current_count):
+        harvest_repo.enqueue_task(
+            raw_url=f"https://fill.example/{idx}",
+            normalized_url=f"https://fill.example/{idx}",
+            source_type=HarvestSourceType.WEB_DIRECTORY,
+            prefix_label=f"fill_{idx}",
+            title=f"fill_{idx}",
+        )
+
+    capped = service.add_links([
+        "# comment must not use slot",
+        "https://keep-me.example/one # trailing comment",
+        "https://overflow.example/two",
+    ])
+    assert [t.raw_url for t in capped] == ["https://keep-me.example/one"]
+    assert len(service.list_queue()) == MAX_QUEUE_LINKS
