@@ -3,14 +3,6 @@
 Enforces WAL mode, foreign keys, and secure transactional boundaries.
 """
 from __future__ import annotations
-
-from contextlib import contextmanager
-import os
-from pathlib import Path
-import sqlite3
-import threading
-from typing import Iterator, Sequence
-
 from src.core.config.constants import (
     MEMORY_DB_TARGET,
     SQLITE_BUSY_TIMEOUT_MS,
@@ -20,6 +12,16 @@ from src.core.config.constants import (
     SQLITE_SYNCHRONOUS,
     SQLITE_TEMP_STORE,
 )
+
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager, nullcontext
+import os
+from pathlib import Path
+import sqlite3
+import threading
+from typing import TypeVar
+
+_T = TypeVar("_T")
 
 
 class DatabaseError(RuntimeError):
@@ -40,6 +42,8 @@ class DatabaseManager:
         self._lock = threading.RLock()
         self._open_connections: set[sqlite3.Connection] = set()
         self._memory_conn: sqlite3.Connection | None = None
+        self._memory_tx_depth: int = 0
+        self._memory_tx_aborted: bool = False
 
     @property
     def target(self) -> Path | str:
@@ -116,29 +120,59 @@ class DatabaseManager:
             return conn
 
     @contextmanager
-    def transaction(self) -> Iterator[sqlite3.Connection]:
-        """Provide atomic transaction scope committing on success or rolling back on error."""
+    def _connection_scope(self) -> Iterator[sqlite3.Connection]:
+        """Yield the active connection while serializing shared in-memory access."""
+        lock_ctx = self._lock if self._is_memory else nullcontext()
+        with lock_ctx:
+            yield self.connect()
+
+    def _get_tx_state(self) -> tuple[int, bool]:
+        """Return current (nesting_depth, aborted) for the active connection."""
         if self._is_memory:
-            with self._lock:
-                conn = self.connect()
-                try:
-                    yield conn
-                    conn.commit()
-                except Exception as err:
-                    conn.rollback()
-                    if isinstance(err, DatabaseError):
-                        raise
-                    raise DatabaseError(f"Transaction failed: {err}") from err
+            return self._memory_tx_depth, self._memory_tx_aborted
+        return (
+            int(getattr(self._local, "tx_depth", 0)),
+            bool(getattr(self._local, "tx_aborted", False)),
+        )
+
+    def _set_tx_state(self, depth: int, aborted: bool) -> None:
+        """Store (nesting_depth, aborted) on the active connection state."""
+        if self._is_memory:
+            self._memory_tx_depth = depth
+            self._memory_tx_aborted = aborted
         else:
-            conn = self.connect()
+            self._local.tx_depth = depth
+            self._local.tx_aborted = aborted
+
+    @contextmanager
+    def transaction(self) -> Iterator[sqlite3.Connection]:
+        """Provide re-entrant atomic transaction scope committing on outer exit or rolling back on error."""
+        with self._connection_scope() as conn:
+            depth, aborted = self._get_tx_state()
+            is_outer = depth == 0
+            self._set_tx_state(depth + 1, False if is_outer else aborted)
             try:
                 yield conn
-                conn.commit()
+                if is_outer:
+                    _, current_aborted = self._get_tx_state()
+                    if current_aborted:
+                        conn.rollback()
+                    else:
+                        conn.commit()
             except Exception as err:
-                conn.rollback()
+                if is_outer:
+                    conn.rollback()
+                else:
+                    cur_depth, _ = self._get_tx_state()
+                    self._set_tx_state(cur_depth, True)
                 if isinstance(err, DatabaseError):
                     raise
                 raise DatabaseError(f"Transaction failed: {err}") from err
+            finally:
+                cur_depth, cur_aborted = self._get_tx_state()
+                next_depth = max(0, cur_depth - 1)
+                self._set_tx_state(
+                    next_depth, False if next_depth == 0 else cur_aborted)
 
     def execute(self, sql: str, params: Sequence[object] = ()) -> sqlite3.Cursor:
         """Execute a parameterized query inside an immediate transaction."""
@@ -149,55 +183,33 @@ class DatabaseManager:
                 raise DatabaseError(
                     f"Database execution error: {err}") from err
 
-    def query_one(self, sql: str, params: Sequence[object] = ()) -> sqlite3.Row | None:
-        """Query a single row using parameterized values."""
-        if self._is_memory:
-            with self._lock:
-                conn = self.connect()
-                try:
-                    cursor = conn.execute(sql, params)
-                    row = cursor.fetchone()
-                    conn.commit()
-                    return row
-                except sqlite3.Error as err:
-                    conn.rollback()
-                    raise DatabaseError(
-                        f"Database query error: {err}") from err
-        else:
-            conn = self.connect()
+    def _run_query(
+        self,
+        sql: str,
+        params: Sequence[object],
+        reader: Callable[[sqlite3.Cursor], _T],
+    ) -> _T:
+        """Run a parameterized read query, committing only when outside an active transaction."""
+        with self._connection_scope() as conn:
+            depth, _ = self._get_tx_state()
             try:
                 cursor = conn.execute(sql, params)
-                row = cursor.fetchone()
-                conn.commit()
-                return row
+                result = reader(cursor)
+                if depth == 0:
+                    conn.commit()
+                return result
             except sqlite3.Error as err:
-                conn.rollback()
+                if depth == 0:
+                    conn.rollback()
                 raise DatabaseError(f"Database query error: {err}") from err
+
+    def query_one(self, sql: str, params: Sequence[object] = ()) -> sqlite3.Row | None:
+        """Query a single row using parameterized values."""
+        return self._run_query(sql, params, lambda cursor: cursor.fetchone())
 
     def query_all(self, sql: str, params: Sequence[object] = ()) -> list[sqlite3.Row]:
         """Query multiple rows using parameterized values."""
-        if self._is_memory:
-            with self._lock:
-                conn = self.connect()
-                try:
-                    cursor = conn.execute(sql, params)
-                    rows = cursor.fetchall()
-                    conn.commit()
-                    return rows
-                except sqlite3.Error as err:
-                    conn.rollback()
-                    raise DatabaseError(
-                        f"Database query error: {err}") from err
-        else:
-            conn = self.connect()
-            try:
-                cursor = conn.execute(sql, params)
-                rows = cursor.fetchall()
-                conn.commit()
-                return rows
-            except sqlite3.Error as err:
-                conn.rollback()
-                raise DatabaseError(f"Database query error: {err}") from err
+        return self._run_query(sql, params, lambda cursor: cursor.fetchall())
 
     def close(self) -> None:
         """Close connection if open."""
@@ -209,4 +221,6 @@ class DatabaseManager:
                     pass
             self._open_connections.clear()
             self._memory_conn = None
+            self._memory_tx_depth = 0
+            self._memory_tx_aborted = False
             self._local = threading.local()

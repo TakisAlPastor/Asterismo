@@ -306,12 +306,14 @@ def test_database_manager_transaction_rollback_and_sql_error_wrapping(tmp_path: 
     db_path = tmp_path / "tx_test.db"
     db = DatabaseManager(db_path)
     try:
-        db.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL);")
+        db.execute(
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL);")
 
         # Generic exception rolls back and wraps into DatabaseError("Transaction failed: ...")
         with pytest.raises(DatabaseError, match="Transaction failed"):
             with db.transaction() as conn:
-                conn.execute("INSERT INTO items (name) VALUES (?);", ("rolled_back",))
+                conn.execute(
+                    "INSERT INTO items (name) VALUES (?);", ("rolled_back",))
                 raise RuntimeError("boom inside transaction")
 
         assert db.query_all("SELECT name FROM items;") == []
@@ -319,7 +321,8 @@ def test_database_manager_transaction_rollback_and_sql_error_wrapping(tmp_path: 
         # Existing DatabaseError inside transaction also rolls back and preserves exact message
         with pytest.raises(DatabaseError, match="already database error"):
             with db.transaction() as conn:
-                conn.execute("INSERT INTO items (name) VALUES (?);", ("also_rolled_back",))
+                conn.execute("INSERT INTO items (name) VALUES (?);",
+                             ("also_rolled_back",))
                 raise DatabaseError("already database error")
 
         assert db.query_all("SELECT name FROM items;") == []
@@ -331,5 +334,81 @@ def test_database_manager_transaction_rollback_and_sql_error_wrapping(tmp_path: 
             db.query_one("SELECT * FROM nonexistent_table;")
         with pytest.raises(DatabaseError):
             db.query_all("SELECT * FROM nonexistent_table;")
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("use_memory", [False, True], ids=["file_wal", "memory"])
+def test_database_manager_nested_transactions_roll_back_atomically(
+    tmp_path: Path, use_memory: bool
+) -> None:
+    """Verify nested transaction/execute/query calls commit only at outer scope and never deadlock."""
+    target: Path | str = MEMORY_DB_TARGET if use_memory else tmp_path / "nested_tx.db"
+    db = DatabaseManager(target)
+    try:
+        db.execute(
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL);")
+
+        # 1. Nested execute/query_one/transaction inside outer transaction must not commit early
+        with pytest.raises(DatabaseError, match="nested failure"):
+            with db.transaction():
+                db.execute("INSERT INTO items (name) VALUES (?);", ("first",))
+                mid_row = db.query_one("SELECT COUNT(*) AS cnt FROM items;")
+                assert mid_row is not None and mid_row["cnt"] == 1
+                with db.transaction():
+                    db.execute(
+                        "INSERT INTO items (name) VALUES (?);", ("second",))
+                raise RuntimeError("nested failure")
+
+        assert db.query_all("SELECT name FROM items;") == []
+
+        # 2. Inner SQL error inside nested execute rolls back prior uncommitted work cleanly
+        with pytest.raises(DatabaseError):
+            with db.transaction():
+                db.execute("INSERT INTO items (name) VALUES (?);",
+                           ("before_sql_err",))
+                db.execute("INSERT INTO nonexistent_table VALUES (1);")
+
+        assert db.query_all("SELECT name FROM items;") == []
+
+        # Caught inner failure marks outer scope aborted so partial work never commits
+        with db.transaction():
+            db.execute("INSERT INTO items (name) VALUES (?);",
+                       ("poisoned_partial",))
+            try:
+                db.execute("INSERT INTO nonexistent_table VALUES (1);")
+            except DatabaseError:
+                pass
+
+        assert db.query_all("SELECT name FROM items;") == []
+
+        # 3. Locks are released on failure so another thread can immediately use the manager
+        thread_errors: list[Exception] = []
+
+        def worker() -> None:
+            try:
+                assert db.query_all("SELECT name FROM items;") == []
+                db.execute("INSERT INTO items (name) VALUES (?);",
+                           ("from_worker",))
+            except Exception as exc:  # pragma: no cover - asserted empty below
+                thread_errors.append(exc)
+
+        worker_thread = threading.Thread(target=worker)
+        worker_thread.start()
+        worker_thread.join(timeout=2.0)
+        assert not worker_thread.is_alive()
+        assert not thread_errors
+
+        # 4. Outermost clean exit commits all nested work atomically
+        with db.transaction():
+            db.execute("INSERT INTO items (name) VALUES (?);",
+                       ("committed_1",))
+            with db.transaction():
+                db.execute("INSERT INTO items (name) VALUES (?);",
+                           ("committed_2",))
+
+        rows = db.query_all("SELECT name FROM items ORDER BY id;")
+        assert [row["name"] for row in rows] == [
+            "from_worker", "committed_1", "committed_2"]
     finally:
         db.close()
