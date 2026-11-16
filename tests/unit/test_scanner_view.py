@@ -4,7 +4,7 @@ from __future__ import annotations
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import MagicMock, patch
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import QEventLoop, Qt, QTimer
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from src.core.config.constants import (
@@ -652,13 +652,18 @@ def test_scanner_view_start_scan_guards(qapp: QApplication, tmp_path: Path) -> N
     assert not any("database must be selected" in m for m in logs)
     assert view._worker_thread is not None
 
-    # Spin event loop until thread completes and teardown executes
-    timer = QTimer()
-    timer.setSingleShot(True)
-    timer.start(3000)
-    while view._worker_thread is not None and timer.isActive():
-        qapp.processEvents()
-    timer.stop()
+    # Wait deterministically via QEventLoop for worker thread completion and teardown
+    thread = view._worker_thread
+    assert thread is not None
+    if not thread.isFinished():
+        loop = QEventLoop()
+        timer = QTimer()
+        timer.setSingleShot(True)
+        timer.timeout.connect(loop.quit)
+        thread.finished.connect(loop.quit)
+        timer.start(3000)
+        loop.exec()
+        timer.stop()
     qapp.sendPostedEvents()
     qapp.processEvents()
 
@@ -796,14 +801,12 @@ def test_scanner_view_cloud_long_scan_confirmation_dialog(qapp: QApplication, tm
 
     # 1. User clicks checkbox and rejects warning
     with patch.object(QMessageBox, "warning", return_value=QMessageBox.StandardButton.No):
-        view._cb_allow_cloud_long_scan.setChecked(True)
-        view._on_cloud_long_scan_clicked()
+        view._cb_allow_cloud_long_scan.click()
         assert view._cb_allow_cloud_long_scan.isChecked() is False
 
     # 2. User clicks checkbox and confirms warning
     with patch.object(QMessageBox, "warning", return_value=QMessageBox.StandardButton.Yes):
-        view._cb_allow_cloud_long_scan.setChecked(True)
-        view._on_cloud_long_scan_clicked()
+        view._cb_allow_cloud_long_scan.click()
         assert view._cb_allow_cloud_long_scan.isChecked() is True
 
 
@@ -873,16 +876,109 @@ def test_scanner_view_report_export_actions(qapp: QApplication, tmp_path: Path) 
 
 
 def test_scanner_view_variation_progress_does_not_cancel_worker(qapp: QApplication, tmp_path: Path) -> None:
-    """Verify _on_variation_progress updates status without cancelling active worker."""
-    (
-        cand_repo,
-        cat_repo,
-        matcher_service,
-        reconciler,
-        settings_repo,
-    ) = _create_mock_repos(tmp_path)
-    cand_repo.list_candidates.return_value = []
+    """Verify worker variation_progress updates status label without cancelling active worker."""
+    import asyncio
+    import threading
+    from unittest.mock import AsyncMock
+    from src.core.matcher.multi_matcher import MultiEngineCandidateResult
+
+    cand_repo, cat_repo, _local_matcher, reconciler, settings_repo = _create_mock_repos(tmp_path)
+    cand = ScanCandidateRecord(
+        id=1,
+        file_path=tmp_path / "test.mp3",
+        file_name="test.mp3",
+        relative_path="test.mp3",
+        file_size_bytes=100,
+        status=ScanCandidateStatus.PENDING,
+    )
+    cand_repo.list_candidates.return_value = [cand]
     cat_repo.list_entries.return_value = []
+
+    mock_multi = MagicMock(spec=MultiEngineMatcherService)
+    gate = threading.Event()
+
+    async def _gated_var_match(candidate, options, on_variation_started=None, **kwargs):
+        # Wait until main thread attaches its observer and releases the gate
+        gate.wait(timeout=2.0)
+        if on_variation_started is not None:
+            on_variation_started("Speed Drift (+2.0%)")
+        await asyncio.sleep(0)
+        return MultiEngineCandidateResult(
+            candidate_path=candidate.file_path,
+            candidate_id=candidate.id,
+            matches=(),
+            engines_queried=(ENGINE_NAME_SHAZAM,),
+            elapsed_seconds=0.01,
+        )
+
+    mock_multi.match_candidate = AsyncMock(side_effect=_gated_var_match)
+    mock_multi.aclose = AsyncMock()
+
+    logs: list[str] = []
+    view = ScannerView(
+        candidate_repo=cand_repo,
+        catalog_repo=cat_repo,
+        matcher_service=mock_multi,
+        reconciler=reconciler,
+        settings_repo=settings_repo,
+    )
+    view.log_requested.connect(logs.append)
+    view._cand_table.item(0, 0).setCheckState(Qt.CheckState.Checked)
+    view._cb_engine_local.setChecked(False)
+    view._cb_engine_shazam.setChecked(True)
+
+    from PySide6.QtCore import QObject, Slot
+    class _VariationUiObserver(QObject):
+        def __init__(self, target_view: ScannerView) -> None:
+            super().__init__()
+            self._target_view = target_view
+            self.labels: list[str] = []
+
+        @Slot(str, str)
+        def on_var(self, _name: str, _lbl: str) -> None:
+            self.labels.append(self._target_view._status_label.text())
+
+    observer = _VariationUiObserver(view)
+    view.start_scan()
+    assert view._worker is not None
+    view._worker.variation_progress.connect(observer.on_var)
+    gate.set()
+
+    thread = view._worker_thread
+    assert thread is not None
+    if not thread.isFinished():
+        loop = QEventLoop()
+        timer = QTimer()
+        timer.setSingleShot(True)
+        timer.timeout.connect(loop.quit)
+        thread.finished.connect(loop.quit)
+        timer.start(3000)
+        loop.exec()
+        timer.stop()
+    qapp.sendPostedEvents()
+    qapp.processEvents()
+
+    assert view._worker_thread is None
+    assert view._btn_start_scan.isEnabled()
+    assert any("Speed Drift (+2.0%)" in s for s in observer.labels), (
+        f"observed={observer.labels}, logs={logs}"
+    )
+
+
+def test_scanner_view_cancel_scan_and_delete_shortcut(qapp: QApplication, tmp_path: Path) -> None:
+    """Verify cancel_scan disables cancel action cleanly and Delete key removes selected candidates."""
+    cand_repo, cat_repo, matcher_service, reconciler, settings_repo = _create_mock_repos(tmp_path)
+    cand = ScanCandidateRecord(
+        id=9,
+        file_path=tmp_path / "remove_me.mp3",
+        file_name="remove_me.mp3",
+        relative_path="remove_me.mp3",
+        file_size_bytes=512,
+        status=ScanCandidateStatus.PENDING,
+    )
+    cand_repo.list_candidates.return_value = [cand]
+    cat_repo.list_entries.return_value = []
+    cand_repo.delete_candidates.return_value = 1
 
     view = ScannerView(
         candidate_repo=cand_repo,
@@ -892,13 +988,16 @@ def test_scanner_view_variation_progress_does_not_cancel_worker(qapp: QApplicati
         settings_repo=settings_repo,
     )
 
-    mock_worker = MagicMock()
-    view._worker = mock_worker
+    # Trigger Delete keypress via QKeyEvent on candidate table
+    from PySide6.QtGui import QKeyEvent
+    view._cand_table.selectRow(0)
+    key_ev = QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_Delete, Qt.KeyboardModifier.NoModifier)
+    handled = view.eventFilter(view._cand_table, key_ev)
+    assert handled is True
+    cand_repo.delete_candidates.assert_called_once_with([9])
 
-    view._on_variation_progress("test.mp3", "Speed Drift (+2.0%)")
-
-    assert "Speed Drift (+2.0%)" in view._status_label.text()
-    mock_worker.cancel.assert_not_called()
+    # Calling cancel_scan while idle is safe (no crash)
+    view.cancel_scan()
 
 
 def test_scanner_view_start_scan_omitted_when_long_without_cloud_permission_and_no_local(

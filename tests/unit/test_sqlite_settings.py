@@ -299,3 +299,37 @@ def test_database_manager_in_memory_multithreaded() -> None:
     assert total is not None
     assert total["cnt"] == 5
     db.close()
+
+
+def test_database_manager_transaction_rollback_and_sql_error_wrapping(tmp_path: Path) -> None:
+    """Verify transaction rollbacks, DatabaseError pass-through, and sqlite3.Error wrapping."""
+    db_path = tmp_path / "tx_test.db"
+    db = DatabaseManager(db_path)
+    try:
+        db.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL);")
+
+        # Generic exception rolls back and wraps into DatabaseError("Transaction failed: ...")
+        with pytest.raises(DatabaseError, match="Transaction failed"):
+            with db.transaction() as conn:
+                conn.execute("INSERT INTO items (name) VALUES (?);", ("rolled_back",))
+                raise RuntimeError("boom inside transaction")
+
+        assert db.query_all("SELECT name FROM items;") == []
+
+        # Existing DatabaseError inside transaction also rolls back and preserves exact message
+        with pytest.raises(DatabaseError, match="already database error"):
+            with db.transaction() as conn:
+                conn.execute("INSERT INTO items (name) VALUES (?);", ("also_rolled_back",))
+                raise DatabaseError("already database error")
+
+        assert db.query_all("SELECT name FROM items;") == []
+
+        # execute / query_one / query_all wrap sqlite3.Error into DatabaseError
+        with pytest.raises(DatabaseError):
+            db.execute("INSERT INTO nonexistent_table VALUES (1);")
+        with pytest.raises(DatabaseError):
+            db.query_one("SELECT * FROM nonexistent_table;")
+        with pytest.raises(DatabaseError):
+            db.query_all("SELECT * FROM nonexistent_table;")
+    finally:
+        db.close()

@@ -282,3 +282,82 @@ class TestDependencyDoctorService:
         assert "Gyan.FFmpeg" in cmd
         assert "--silent" in cmd
         assert "--accept-source-agreements" in cmd
+
+    def test_check_binary_ok_and_exception_paths(self, tmp_path: Path) -> None:
+        # Arrange
+        runner = SilentProcessRunner()
+        locator = BinaryLocator()
+        doctor = DependencyDoctorService(binary_locator=locator, process_runner=runner)
+        dummy_exe = tmp_path / "tool.exe"
+        dummy_exe.write_text("exe", encoding="utf-8")
+
+        # OK with version string
+        with patch.object(locator, "locate", return_value=dummy_exe):
+            with patch.object(
+                runner,
+                "run",
+                return_value=ProcessResult(
+                    returncode=0,
+                    stdout="\n  tool v1.2.3\nextra",
+                    stderr="",
+                    command=("tool",),
+                ),
+            ):
+                ok_status = doctor.check_binary("tool", "tool.exe")
+
+        assert ok_status.state == DependencyState.OK
+        assert ok_status.version == "tool v1.2.3"
+        assert ok_status.path == dummy_exe
+
+        # Runner exception -> BROKEN
+        with patch.object(locator, "locate", return_value=dummy_exe):
+            with patch.object(runner, "run", side_effect=OSError("launch failed")):
+                broken_status = doctor.check_binary("tool", "tool.exe")
+
+        assert broken_status.state == DependencyState.BROKEN
+        assert "launch failed" in broken_status.details
+
+    def test_check_audfprint_missing_corrupt_markers_and_probe_failure(self, tmp_path: Path) -> None:
+        runner = SilentProcessRunner()
+        locator = BinaryLocator()
+
+        # 1. Missing directory -> MISSING
+        missing_doctor = DependencyDoctorService(
+            binary_locator=locator,
+            process_runner=runner,
+            audfprint_dir=tmp_path / "does_not_exist",
+        )
+        assert missing_doctor.check_audfprint().state == DependencyState.MISSING
+
+        # 2. Directory present, missing a required file -> MISSING
+        af_dir = tmp_path / "audfprint"
+        af_dir.mkdir()
+        incomplete_doctor = DependencyDoctorService(
+            binary_locator=locator,
+            process_runner=runner,
+            audfprint_dir=af_dir,
+        )
+        assert incomplete_doctor.check_audfprint().state == DependencyState.MISSING
+
+        # 3. All required files present, but missing integrity marker -> BROKEN
+        for req_file in AUDFPRINT_REQUIRED_FILES:
+            (af_dir / req_file).write_text("# empty stub", encoding="utf-8")
+        assert incomplete_doctor.check_audfprint().state == DependencyState.BROKEN
+
+        # 4. Integrity markers present, but `--version` probe fails -> BROKEN
+        for req_file in AUDFPRINT_REQUIRED_FILES:
+            markers = AUDFPRINT_INTEGRITY_MARKERS.get(req_file, ())
+            content = "\n".join(markers) if markers else "# valid"
+            (af_dir / req_file).write_text(content, encoding="utf-8")
+
+        with patch.object(
+            runner,
+            "run",
+            return_value=ProcessResult(returncode=1, stdout="", stderr="ImportError: broken", command=("python",)),
+        ):
+            probe_failed = incomplete_doctor.check_audfprint()
+        assert probe_failed.state == DependencyState.BROKEN
+
+        with patch.object(runner, "run", side_effect=RuntimeError("probe crashed")):
+            probe_crashed = incomplete_doctor.check_audfprint()
+        assert probe_crashed.state == DependencyState.BROKEN

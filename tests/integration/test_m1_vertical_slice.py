@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import os
-import sys
 from pathlib import Path
 from PySide6.QtCore import QEventLoop, QTimer
 from PySide6.QtWidgets import QApplication
@@ -20,16 +18,6 @@ from src.core.process.dependency_doctor import DependencyDoctorService
 from src.core.process.runner import SilentProcessRunner
 from src.main import bootstrap_application
 from src.ui.main_window import MainWindow
-
-
-@pytest.fixture(scope="session")
-def qapp() -> QApplication:
-    """Session-level offscreen QApplication fixture for headless UI testing."""
-    os.environ["QT_QPA_PLATFORM"] = "offscreen"
-    app = QApplication.instance()
-    if app is None:
-        app = QApplication([])
-    return app
 
 
 class TestMilestone1VerticalSlice:

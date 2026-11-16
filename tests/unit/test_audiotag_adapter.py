@@ -228,3 +228,112 @@ def test_audiotag_adapter_cancelled(dummy_audio_file: Path) -> None:
             await adapter.identify(dummy_audio_file, cancel_token=cancel_token)
 
     asyncio.run(_run())
+
+
+def test_audiotag_adapter_trim_ffmpeg_fallback_and_temp_cleanup(dummy_audio_file: Path) -> None:
+    """Verify ffmpeg Duration fallback probes length, trims long clips, parses tuple hits, and cleans temp file."""
+    from src.core.process.binary_locator import BinaryLocator
+    from src.core.process.runner import SilentProcessRunner
+
+    async def _run() -> None:
+        mock_locator = MagicMock(spec=BinaryLocator)
+        # ffprobe absent so _probe_duration falls back to ffmpeg stderr parsing
+        mock_locator.locate.side_effect = (
+            lambda name: None if "ffprobe" in name else Path("/bin/ffmpeg")
+        )
+
+        created_temps: list[Path] = []
+
+        def _runner_side_effect(cmd, timeout=None):
+            if "-f" in cmd and "null" in cmd:
+                return ProcessResult(
+                    returncode=1,
+                    stdout="",
+                    stderr="  Duration: 00:02:00.00, start: 0.000000, bitrate: 128 kb/s\n",
+                    command=tuple(cmd),
+                )
+            out_file = Path(cmd[-1])
+            out_file.write_bytes(b"TRIMMED_MP3")
+            created_temps.append(out_file)
+            return ProcessResult(returncode=0, stdout="", stderr="", command=tuple(cmd))
+
+        mock_runner = MagicMock(spec=SilentProcessRunner)
+        mock_runner.run.side_effect = _runner_side_effect
+
+        mock_http = MagicMock()
+        mock_resp = MagicMock()
+        mock_resp.json.return_value = {
+            "success": True,
+            "job_status": "found",
+            "data": [
+                {
+                    "confidence": 87,
+                    "tracks": [["Rare Signal", "Unknown Artist", "Archive Tape", "1998"]],
+                }
+            ],
+        }
+        mock_http.post = AsyncMock(return_value=mock_resp)
+
+        adapter = AudioTagAdapter(
+            api_key="key",
+            locator=mock_locator,
+            runner=mock_runner,
+            http_client=mock_http,
+            cooldown_min=0.0,
+            cooldown_max=0.0,
+            max_upload_duration=45.0,
+        )
+
+        results = await adapter.identify(dummy_audio_file)
+        assert len(results) == 1
+        assert results[0].matched_track == "Rare Signal"
+        assert results[0].confidence == pytest.approx(0.87)
+        assert len(created_temps) == 1
+        assert not created_temps[0].exists()
+
+    asyncio.run(_run())
+
+
+def test_audiotag_adapter_polling_timeout_and_expired_key_breaker(dummy_audio_file: Path) -> None:
+    """Verify polling timeout after max_poll_attempts and API key expiration tripping circuit breaker."""
+    from src.core.process.binary_locator import BinaryLocator
+
+    async def _run() -> None:
+        mock_locator = MagicMock(spec=BinaryLocator)
+        mock_locator.locate.return_value = None
+
+        # 1. Polling timeout when WAIT repeats past max_poll_attempts
+        mock_http = MagicMock()
+        wait_resp = MagicMock()
+        wait_resp.json.return_value = {"success": True, "job_status": "wait", "token": "tok-1"}
+        still_waiting = MagicMock()
+        still_waiting.json.return_value = {"success": True, "result": "wait"}
+        mock_http.post = AsyncMock(side_effect=[wait_resp, still_waiting, still_waiting])
+
+        adapter = AudioTagAdapter(
+            api_key="key",
+            locator=mock_locator,
+            http_client=mock_http,
+            cooldown_min=0.0,
+            cooldown_max=0.0,
+            poll_interval=0.0,
+            max_poll_attempts=2,
+        )
+        with pytest.raises(RecognitionEngineError, match="timed out"):
+            await adapter.identify(dummy_audio_file)
+
+        # 2. Invalid/expired API key error trips quota circuit breaker
+        expired_resp = MagicMock()
+        expired_resp.json.return_value = {"success": False, "error": "API key expired"}
+        mock_http.post = AsyncMock(return_value=expired_resp)
+        with pytest.raises(RecognitionQuotaExhaustedError, match="invalid or expired"):
+            await adapter.identify(dummy_audio_file)
+        assert adapter.is_quota_exhausted is True
+        assert adapter.is_available is False
+
+        # 3. Missing API key raises RecognitionEngineError
+        unconfigured = AudioTagAdapter(api_key="", locator=mock_locator)
+        with pytest.raises(RecognitionEngineError, match="not configured"):
+            await unconfigured.identify(dummy_audio_file)
+
+    asyncio.run(_run())

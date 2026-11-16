@@ -92,8 +92,8 @@ def test_match_hashes_against_database_hits(memory_db: DatabaseManager, tmp_path
         assert m.matched_track == "Artist - Track Title"
         assert m.matched_database == "test.pklz"
         assert m.aligned_hashes == 18
-        assert m.offset_seconds == round(50.0 * (256 / 11025), 2)
-        assert m.confidence == round(min(1.0, 18 / 30.0), 3)
+        assert m.offset_seconds == 1.16
+        assert m.confidence == 0.6
 
 
 def test_match_hashes_deduplication_and_dominance_ratio(memory_db: DatabaseManager, tmp_path: Path) -> None:
@@ -167,19 +167,24 @@ def test_match_single_candidate_early_stopping(memory_db: DatabaseManager, tmp_p
     service = LocalMatcherService(candidate_repo=repo)
 
     with (
-        patch.object(service, "extract_hashes", return_value=np.array([[1, 2]])),
-        patch.object(service, "match_hashes_against_database") as mock_match,
+        patch("audfprint_analyze.Analyzer") as mock_analyzer_cls,
+        patch("hash_table.HashTable") as mock_ht_cls,
+        patch("audfprint_match.Matcher") as mock_matcher_cls,
     ):
-        from src.core.config.models import ScanMatchRecord
+        mock_analyzer = MagicMock()
+        mock_analyzer.wavfile2hashes.return_value = [[1, 2]]
+        mock_analyzer.n_hop = 256
+        mock_analyzer.samplerate = 11025
+        mock_analyzer_cls.return_value = mock_analyzer
+
+        mock_ht = MagicMock()
+        mock_ht.names = ["Hit Track"]
+        mock_ht_cls.return_value = mock_ht
 
         # First database returns 20 aligned hashes (>= 15 early stop threshold)
-        hit = ScanMatchRecord(
-            candidate_id=cand_rec.id,
-            matched_track="Hit Track",
-            matched_database="db1.pklz",
-            aligned_hashes=20,
-        )
-        mock_match.return_value = [hit]
+        mock_matcher = MagicMock()
+        mock_matcher.match_hashes.return_value = [[0, 20, 10.0, 22]]
+        mock_matcher_cls.return_value = mock_matcher
 
         options = MatchOptions(
             target_databases=(db1, db2),
@@ -196,8 +201,10 @@ def test_match_single_candidate_early_stopping(memory_db: DatabaseManager, tmp_p
         assert result.early_stopped is True
         assert result.databases_searched == 1
         assert len(result.matches) == 1
+        assert result.matches[0].matched_track == "Hit Track"
+        assert result.matches[0].matched_database == "db1.pklz"
         # db2 should not have been called
-        assert mock_match.call_count == 1
+        assert mock_matcher.match_hashes.call_count == 1
 
         # Check DB was updated with quick scan timestamp
         updated_cand = repo.get_candidate_by_id(cand_rec.id)
@@ -224,15 +231,28 @@ def test_match_single_candidate_exhaustive_without_early_stop(
     service = LocalMatcherService(candidate_repo=repo)
 
     with (
-        patch.object(service, "extract_hashes", return_value=np.array([[1, 2]])),
-        patch.object(service, "match_hashes_against_database") as mock_match,
+        patch("audfprint_analyze.Analyzer") as mock_analyzer_cls,
+        patch("hash_table.HashTable") as mock_ht_cls,
+        patch("audfprint_match.Matcher") as mock_matcher_cls,
     ):
-        from src.core.config.models import ScanMatchRecord
+        mock_analyzer = MagicMock()
+        mock_analyzer.wavfile2hashes.return_value = [[1, 2]]
+        mock_analyzer.n_hop = 256
+        mock_analyzer.samplerate = 11025
+        mock_analyzer_cls.return_value = mock_analyzer
 
-        mock_match.side_effect = [
-            [ScanMatchRecord(candidate_id=cand_rec.id, matched_track="Track 1", matched_database="db1.pklz", aligned_hashes=25)],
-            [ScanMatchRecord(candidate_id=cand_rec.id, matched_track="Track 2", matched_database="db2.pklz", aligned_hashes=12)],
+        ht1 = MagicMock()
+        ht1.names = ["Track 1"]
+        ht2 = MagicMock()
+        ht2.names = ["Track 2"]
+        mock_ht_cls.side_effect = [ht1, ht2]
+
+        mock_matcher = MagicMock()
+        mock_matcher.match_hashes.side_effect = [
+            [[0, 25, 0.0, 25]],
+            [[0, 12, 0.0, 12]],
         ]
+        mock_matcher_cls.return_value = mock_matcher
 
         options = MatchOptions(stop_on_first_match=False)
         result = service.match_single_candidate(
@@ -244,7 +264,7 @@ def test_match_single_candidate_exhaustive_without_early_stop(
         assert result.early_stopped is False
         assert result.databases_searched == 2
         assert len(result.matches) == 2
-        assert mock_match.call_count == 2
+        assert mock_matcher.match_hashes.call_count == 2
 
 
 def test_batch_match_and_cancellation(memory_db: DatabaseManager, tmp_path: Path) -> None:
@@ -268,9 +288,18 @@ def test_batch_match_and_cancellation(memory_db: DatabaseManager, tmp_path: Path
         progress_records.append((cur, tot, cand.file_name))
 
     with (
-        patch.object(service, "extract_hashes", return_value=np.array([[1, 2]])),
-        patch.object(service, "match_hashes_against_database", return_value=[]),
+        patch("audfprint_analyze.Analyzer") as mock_analyzer_cls,
+        patch("hash_table.HashTable") as mock_ht_cls,
+        patch("audfprint_match.Matcher") as mock_matcher_cls,
     ):
+        mock_analyzer = MagicMock()
+        mock_analyzer.wavfile2hashes.return_value = [[1, 2]]
+        mock_analyzer_cls.return_value = mock_analyzer
+        mock_ht_cls.return_value = MagicMock(names=[])
+        mock_matcher = MagicMock()
+        mock_matcher.match_hashes.return_value = []
+        mock_matcher_cls.return_value = mock_matcher
+
         results = service.batch_match(
             candidates=[c1, c2],
             target_databases=[db],
@@ -312,9 +341,18 @@ def test_match_single_candidate_skips_missing_database(memory_db: DatabaseManage
         checked_dbs.append(path)
 
     with (
-        patch.object(service, "extract_hashes", return_value=np.array([[10, 20]])),
-        patch.object(service, "match_hashes_against_database", return_value=[]),
+        patch("audfprint_analyze.Analyzer") as mock_analyzer_cls,
+        patch("hash_table.HashTable") as mock_ht_cls,
+        patch("audfprint_match.Matcher") as mock_matcher_cls,
     ):
+        mock_analyzer = MagicMock()
+        mock_analyzer.wavfile2hashes.return_value = [[10, 20]]
+        mock_analyzer_cls.return_value = mock_analyzer
+        mock_ht_cls.return_value = MagicMock(names=[])
+        mock_matcher = MagicMock()
+        mock_matcher.match_hashes.return_value = []
+        mock_matcher_cls.return_value = mock_matcher
+
         result = service.match_single_candidate(
             candidate=cand,
             target_databases=[missing_db, valid_db],
@@ -326,3 +364,60 @@ def test_match_single_candidate_skips_missing_database(memory_db: DatabaseManage
         assert len(checked_dbs) == 2  # Both callbacks fired
         assert checked_dbs[0] == missing_db
         assert checked_dbs[1] == valid_db
+
+
+def test_local_matcher_error_and_empty_hash_paths(
+    memory_db: DatabaseManager, tmp_path: Path
+) -> None:
+    """Verify LocalMatcherError on missing inputs and empty-hash short-circuit persistence."""
+    repo = CandidateRepository(memory_db)
+    service = LocalMatcherService(candidate_repo=repo)
+
+    missing_audio = tmp_path / "does_not_exist.mp3"
+    with pytest.raises(LocalMatcherError, match="not found"):
+        service.extract_hashes(missing_audio)
+
+    with pytest.raises(LocalMatcherError, match="Target database file not found"):
+        service.match_hashes_against_database(
+            query_hashes=np.array([[1, 2]]),
+            database_path=tmp_path / "missing.pklz",
+        )
+
+    existing_db = tmp_path / "exists.pklz"
+    existing_db.write_bytes(b"PKLZ")
+    assert service.match_hashes_against_database(np.empty((0, 2), dtype=np.int32), existing_db) == []
+
+    # Missing candidate file triggers LocalMatcherError during hash extraction
+    unsaved_missing = ScanCandidateRecord(
+        id=None,
+        file_path=missing_audio,
+        file_name="does_not_exist.mp3",
+        relative_path="does_not_exist.mp3",
+        file_size_bytes=10,
+    )
+    with pytest.raises(LocalMatcherError, match="Candidate audio file not found"):
+        service.match_single_candidate(unsaved_missing, [existing_db])
+
+    # Empty extracted hashes should skip database matching but record Quick Scan in SQLite
+    empty_audio = tmp_path / "silent.mp3"
+    empty_audio.write_bytes(b"SILENCE")
+    silent_cand = repo.upsert_candidate(empty_audio, "silent.mp3", "silent.mp3", 7)
+
+    with (
+        patch("audfprint_analyze.Analyzer") as mock_analyzer_cls,
+        patch("hash_table.HashTable") as mock_ht_cls,
+    ):
+        mock_analyzer = MagicMock()
+        mock_analyzer.wavfile2hashes.return_value = []
+        mock_analyzer_cls.return_value = mock_analyzer
+
+        res = service.match_single_candidate(silent_cand, [existing_db])
+        mock_ht_cls.assert_not_called()
+        assert res.databases_searched == 1
+        assert res.matches == ()
+        assert res.early_stopped is False
+
+    persisted = repo.get_candidate_by_id(silent_cand.id)
+    assert persisted is not None
+    assert persisted.status == ScanCandidateStatus.SCANNED
+    assert persisted.quick_scanned_at is not None

@@ -140,35 +140,52 @@ def test_shazam_adapter_client_error(dummy_audio_file: Path) -> None:
     asyncio.run(_run())
 
 
-def test_shazam_adapter_aclose_lifecycle() -> None:
-    """Verify aclose cleanly closes underlying client and resets state to None."""
+def test_shazam_adapter_aclose_lifecycle(dummy_audio_file: Path) -> None:
+    """Verify aclose closes active client once, is idempotent, and resets for future calls."""
     async def _run() -> None:
         mock_shazam = MagicMock()
         mock_shazam.close = AsyncMock()
 
-        adapter = ShazamAdapter(shazam_client=mock_shazam)
-        assert adapter._client is mock_shazam
+        adapter = ShazamAdapter(shazam_client=mock_shazam, pacing_delay=0.0)
 
         await adapter.aclose()
         mock_shazam.close.assert_awaited_once()
-        assert adapter._client is None
 
         # Idempotency check: second close call should be a no-op
         await adapter.aclose()
         assert mock_shazam.close.await_count == 1
 
+        # Subsequent identify must lazily create a fresh client instead of reusing closed one
+        fresh_client = MagicMock()
+        fresh_client.recognize = AsyncMock(return_value={"matches": []})
+        with patch("shazamio.Shazam", return_value=fresh_client) as mock_shazam_cls:
+            matches = await adapter.identify(dummy_audio_file)
+
+        assert matches == ()
+        mock_shazam_cls.assert_called_once()
+        fresh_client.recognize.assert_awaited_once()
+        mock_shazam.recognize.assert_not_called()
+
     asyncio.run(_run())
 
 
-def test_shazam_adapter_aclose_handles_exception() -> None:
-    """Verify aclose suppresses client teardown errors and ensures client state reset."""
+def test_shazam_adapter_aclose_handles_exception(dummy_audio_file: Path) -> None:
+    """Verify aclose suppresses client teardown errors and forces lazy re-initialization."""
     async def _run() -> None:
         mock_shazam = MagicMock()
         mock_shazam.close = AsyncMock(
             side_effect=RuntimeError("Teardown failed"))
 
-        adapter = ShazamAdapter(shazam_client=mock_shazam)
+        adapter = ShazamAdapter(shazam_client=mock_shazam, pacing_delay=0.0)
         await adapter.aclose()
-        assert adapter._client is None
+        mock_shazam.close.assert_awaited_once()
+
+        # Subsequent call should re-initialize cleanly rather than reusing the broken client
+        fresh_client = MagicMock()
+        fresh_client.recognize = AsyncMock(return_value={"matches": []})
+        with patch("shazamio.Shazam", return_value=fresh_client) as mock_shazam_cls:
+            await adapter.identify(dummy_audio_file)
+
+        mock_shazam_cls.assert_called_once()
 
     asyncio.run(_run())

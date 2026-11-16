@@ -280,21 +280,87 @@ def test_web_crawler_download_cancellation(tmp_path: Path) -> None:
 # ==============================================================================
 
 
-def test_ytdlp_adapter_build_opts() -> None:
+def test_ytdlp_adapter_passes_configured_opts_to_youtubedl() -> None:
+    """Verify cookies, impersonation, and extra options are forwarded through extract_info."""
     adapter = YtDlpAdapter(
         cookie_source=BrowserCookieSource.FIREFOX,
         impersonate_target="chrome",
         extra_opts={"test_flag": True},
     )
-    opts = adapter._build_opts(outtmpl="%(id)s.%(ext)s", flat_playlist=True)
+    captured_opts: dict = {}
 
-    assert opts["format"] == YTDLP_BEST_AUDIO_FORMAT
-    assert opts["windowsfilenames"] is True
-    assert opts["noplaylist"] is False
-    assert opts["extract_flat"] == "in_playlist"
-    assert opts["cookiesfrombrowser"] == ("firefox",)
-    assert "impersonate" in opts
-    assert opts["test_flag"] is True
+    def _fake_init(opts: dict) -> MagicMock:
+        captured_opts.update(opts)
+        mock_ydl = MagicMock()
+        mock_ydl.__enter__.return_value = mock_ydl
+        mock_ydl.extract_info.return_value = {"id": "v1", "title": "Single"}
+        return mock_ydl
+
+    with patch("yt_dlp.YoutubeDL", side_effect=_fake_init):
+        info = adapter.extract_info("https://example.com/audio.mp3")
+
+    assert info["id"] == "v1"
+    assert captured_opts["format"] == YTDLP_BEST_AUDIO_FORMAT
+    assert captured_opts["windowsfilenames"] is True
+    assert captured_opts["noplaylist"] is False
+    assert captured_opts["extract_flat"] == "in_playlist"
+    assert captured_opts["cookiesfrombrowser"] == ("firefox",)
+    assert "impersonate" in captured_opts
+    assert captured_opts["test_flag"] is True
+
+
+def test_ytdlp_adapter_extract_and_download_error_wrapping(tmp_path: Path) -> None:
+    """Verify YtDlpAdapter wraps library errors and invalid payloads in YtDlpError."""
+    adapter = YtDlpAdapter()
+
+    with patch("yt_dlp.YoutubeDL") as mock_ydl_cls:
+        mock_ydl = MagicMock()
+        mock_ydl.__enter__.return_value = mock_ydl
+        mock_ydl.extract_info.return_value = None
+        mock_ydl_cls.return_value = mock_ydl
+
+        with pytest.raises(YtDlpError, match="Expected dict info metadata"):
+            adapter.extract_info("https://example.com/playlist")
+
+        mock_ydl.extract_info.side_effect = RuntimeError("network reset")
+        with pytest.raises(YtDlpError, match="Failed to extract info"):
+            adapter.extract_info("https://example.com/playlist")
+
+    # Download produces no file on disk -> YtDlpError
+    with patch("yt_dlp.YoutubeDL") as mock_ydl_cls:
+        mock_ydl = MagicMock()
+        mock_ydl.__enter__.return_value = mock_ydl
+        mock_ydl.download.return_value = 0
+        mock_ydl_cls.return_value = mock_ydl
+
+        with pytest.raises(YtDlpError, match="File was not found"):
+            adapter.download_track("https://example.com/track", tmp_path)
+
+    # Download succeeds via finished hook -> returns existing file Path
+    downloaded = tmp_path / "Audio Track.mp3"
+    downloaded.write_bytes(b"MP3")
+
+    def _fake_download_init(opts: dict) -> MagicMock:
+        mock_ydl = MagicMock()
+        mock_ydl.__enter__.return_value = mock_ydl
+
+        def _do_download(urls: list[str]) -> None:
+            opts["progress_hooks"][0]({"status": "downloading", "downloaded_bytes": 50, "total_bytes": 100})
+            opts["progress_hooks"][0]({"status": "finished", "filename": str(downloaded)})
+
+        mock_ydl.download.side_effect = _do_download
+        return mock_ydl
+
+    progress_updates: list[tuple[int, int]] = []
+    with patch("yt_dlp.YoutubeDL", side_effect=_fake_download_init):
+        result_path = adapter.download_track(
+            "https://example.com/track",
+            tmp_path,
+            progress_callback=lambda dl, tot: progress_updates.append((dl, tot)),
+        )
+
+    assert result_path == downloaded
+    assert progress_updates == [(50, 100)]
 
 
 def test_disambiguate_archive_org_entries() -> None:

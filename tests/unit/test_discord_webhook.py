@@ -167,7 +167,7 @@ def test_concurrent_send_match_alert_serialized_pacing(sample_match: ScanMatchRe
         nonlocal in_flight, max_concurrent
         in_flight += 1
         max_concurrent = max(max_concurrent, in_flight)
-        await asyncio.sleep(0.01)
+        await asyncio.sleep(0)
         in_flight -= 1
         resp = MagicMock(spec=httpx.Response)
         resp.status_code = 204
@@ -193,3 +193,67 @@ def test_concurrent_send_match_alert_serialized_pacing(sample_match: ScanMatchRe
         assert max_concurrent == 1
 
     asyncio.run(_run())
+
+
+def test_send_match_alert_network_and_rate_limit_retry_exhaustion(
+    sample_match: ScanMatchRecord,
+) -> None:
+    """Verify RequestError and header-only 429 retry exhaustion return False cleanly without raising."""
+    async def _run() -> None:
+        # 1. Persistent network error -> returns False after DISCORD_MAX_RETRIES
+        mock_client_net = MagicMock(spec=httpx.AsyncClient)
+        mock_client_net.is_closed = False
+        mock_client_net.post = AsyncMock(side_effect=httpx.ConnectError("connection refused"))
+
+        service_net = DiscordWebhookService(
+            webhook_url="https://discord.com/api/webhooks/123/token",
+            client=mock_client_net,
+        )
+        with patch("src.core.notifications.discord_webhook.asyncio.sleep", new_callable=AsyncMock):
+            ok_net = await service_net.send_match_alert("clip.mp3", sample_match)
+        assert ok_net is False
+        assert mock_client_net.post.call_count >= 2
+
+        # 2. Persistent HTTP 429 with non-JSON body using Retry-After header -> exhausted
+        resp_429 = MagicMock(spec=httpx.Response)
+        resp_429.status_code = 429
+        resp_429.json.side_effect = ValueError("not json")
+        resp_429.headers = {"Retry-After": "1.5"}
+
+        mock_client_429 = MagicMock(spec=httpx.AsyncClient)
+        mock_client_429.is_closed = False
+        mock_client_429.post = AsyncMock(return_value=resp_429)
+
+        service_429 = DiscordWebhookService(
+            webhook_url="https://discord.com/api/webhooks/123/token",
+            client=mock_client_429,
+        )
+        with patch("src.core.notifications.discord_webhook.asyncio.sleep", new_callable=AsyncMock):
+            ok_429 = await service_429.send_match_alert("clip.mp3", sample_match)
+        assert ok_429 is False
+
+    asyncio.run(_run())
+
+
+def test_build_match_embed_medium_confidence_and_zero_offset() -> None:
+    """Verify medium confidence embed color and omission of Time Offset when offset_seconds is zero."""
+    from src.core.config.constants import DISCORD_EMBED_COLOR_MEDIUM_CONFIDENCE
+
+    service = DiscordWebhookService(webhook_url="https://discord.com/api/webhooks/123/abc")
+    medium_match = ScanMatchRecord(
+        candidate_id=2,
+        matched_track="Low Confidence Candidate",
+        matched_database="Shazam",
+        engine="shazam",
+        aligned_hashes=0,
+        offset_seconds=0.0,
+        confidence=0.65,
+    )
+
+    payload = service.build_match_embed("sample.wav", medium_match)
+    embed = payload["embeds"][0]
+    assert embed["color"] == DISCORD_EMBED_COLOR_MEDIUM_CONFIDENCE
+    field_names = [f["name"] for f in embed["fields"]]
+    assert "Time Offset" not in field_names
+    conf_field = next(f for f in embed["fields"] if f["name"] == "Confidence / Hashes")
+    assert conf_field["value"] == "65%"

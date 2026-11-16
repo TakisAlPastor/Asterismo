@@ -42,8 +42,9 @@ def _create_synthetic_wav(path: Path, duration_sec: float, freq_hz: float = 440.
     """Generate a rich pulsed PCM audio .wav file that produces landmark peaks."""
     total_samples = int(duration_sec * sr)
     t = np.linspace(0, duration_sec, total_samples, endpoint=False)
-    # Background noise floor
-    audio = np.random.uniform(-0.05, 0.05, total_samples)
+    # Background noise floor (seeded for deterministic fingerprint peaks)
+    rng = np.random.default_rng(42)
+    audio = rng.uniform(-0.05, 0.05, total_samples)
     # Frequency pulses spaced across time to trigger audfprint onsets
     pulse_interval = 0.25
     pulse_dur = 0.12

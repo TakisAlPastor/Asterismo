@@ -220,3 +220,101 @@ def test_acoustid_adapter_cancelled(dummy_audio_file: Path) -> None:
             await adapter.identify(dummy_audio_file, cancel_token=cancel_token)
 
     asyncio.run(_run())
+
+
+def test_acoustid_adapter_missing_binary_malformed_json_and_http_errors(
+    dummy_audio_file: Path, tmp_path: Path
+) -> None:
+    """Verify availability guard, missing fpcalc, malformed JSON, missing file, and HTTP errors."""
+    from src.core.process.binary_locator import BinaryLocator
+    from src.core.process.runner import SilentProcessRunner
+
+    async def _run() -> None:
+        mock_locator = MagicMock(spec=BinaryLocator)
+        mock_runner = MagicMock(spec=SilentProcessRunner)
+
+        # Missing API key or missing fpcalc -> is_available is False
+        assert AcoustIDAdapter(api_key="", locator=mock_locator).is_available is False
+        mock_locator.locate.return_value = None
+        no_bin = AcoustIDAdapter(api_key="key", locator=mock_locator, runner=mock_runner, rate_limit_delay=0.0)
+        assert no_bin.is_available is False
+
+        with pytest.raises(RecognitionEngineError, match="binary not found"):
+            await no_bin.identify(dummy_audio_file)
+
+        # Missing audio file
+        mock_locator.locate.return_value = Path("/bin/fpcalc.exe")
+        with pytest.raises(RecognitionEngineError, match="does not exist"):
+            await no_bin.identify(tmp_path / "missing.mp3")
+
+        # Malformed JSON from fpcalc
+        mock_runner.run.return_value = ProcessResult(
+            returncode=0, stdout="{not-json", stderr="", command=("fpcalc",)
+        )
+        with pytest.raises(RecognitionEngineError, match="Failed to parse fpcalc JSON"):
+            await no_bin.identify(dummy_audio_file)
+
+        # Empty fingerprint -> parse error
+        mock_runner.run.return_value = ProcessResult(
+            returncode=0, stdout=json.dumps({"duration": 0, "fingerprint": ""}), stderr="", command=("fpcalc",)
+        )
+        with pytest.raises(RecognitionEngineError, match="Failed to parse fpcalc JSON"):
+            await no_bin.identify(dummy_audio_file)
+
+        # HTTP error during POST
+        mock_runner.run.return_value = ProcessResult(
+            returncode=0,
+            stdout=json.dumps({"duration": 30.0, "fingerprint": "FP123"}),
+            stderr="",
+            command=("fpcalc",),
+        )
+        mock_http = MagicMock()
+        mock_http.post = AsyncMock(side_effect=RuntimeError("TLS timeout"))
+        adapter = AcoustIDAdapter(
+            api_key="key",
+            locator=mock_locator,
+            runner=mock_runner,
+            http_client=mock_http,
+            rate_limit_delay=0.0,
+        )
+        with pytest.raises(RecognitionEngineError, match="AcoustID request failed"):
+            await adapter.identify(dummy_audio_file)
+
+    asyncio.run(_run())
+
+
+def test_acoustid_adapter_rate_limiting_sleep(dummy_audio_file: Path) -> None:
+    """Verify consecutive requests within rate_limit_delay invoke asyncio.sleep."""
+    from unittest.mock import patch
+    from src.core.process.binary_locator import BinaryLocator
+    from src.core.process.runner import SilentProcessRunner
+
+    async def _run() -> None:
+        mock_locator = MagicMock(spec=BinaryLocator)
+        mock_locator.locate.return_value = Path("/bin/fpcalc.exe")
+        mock_runner = MagicMock(spec=SilentProcessRunner)
+        mock_runner.run.return_value = ProcessResult(
+            returncode=0,
+            stdout=json.dumps({"duration": 45.0, "fingerprint": "FP_ABC"}),
+            stderr="",
+            command=("fpcalc",),
+        )
+        mock_http = MagicMock()
+        mock_resp = MagicMock()
+        mock_resp.json.return_value = {"status": "ok", "results": []}
+        mock_http.post = AsyncMock(return_value=mock_resp)
+
+        adapter = AcoustIDAdapter(
+            api_key="key",
+            locator=mock_locator,
+            runner=mock_runner,
+            http_client=mock_http,
+            rate_limit_delay=0.5,
+        )
+
+        with patch("asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
+            await adapter.identify(dummy_audio_file)
+            await adapter.identify(dummy_audio_file)
+            mock_sleep.assert_awaited_once()
+
+    asyncio.run(_run())

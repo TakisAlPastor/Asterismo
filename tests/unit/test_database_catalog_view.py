@@ -296,3 +296,66 @@ def test_database_catalog_view_missing_badge_and_clean(qapp: QApplication, tmp_p
     view.clean_missing_entries()
     mock_service.prune_nonexistent.assert_called_once_with(global_prune=True)
     assert len(signal_emitted) == 1
+
+
+def test_catalog_worker_reconciliation_cancel_and_error(qapp: QApplication, tmp_path: Path) -> None:
+    """Verify CatalogWorker emits completion, cancellation status, and error signals properly."""
+    from src.core.fingerprinter.catalog_service import (
+        CatalogServiceCancelledError,
+        ReconciliationResult,
+    )
+    from src.ui.workers.catalog_worker import CatalogWorker
+
+    mock_service = MagicMock(spec=CatalogService)
+    expected_result = ReconciliationResult(
+        discovered_files=2,
+        new_or_updated=2,
+        pruned_entries=0,
+        failed_files=(),
+        total_tracks=10,
+        total_hashes=500,
+        total_size_bytes=4096,
+    )
+
+    def _reconcile_ok(*, progress_callback=None, **kwargs):
+        if progress_callback is not None:
+            progress_callback(1, 2, "lib1.pklz")
+        return expected_result
+
+    mock_service.reconcile_directory.side_effect = _reconcile_ok
+
+    worker = CatalogWorker(catalog_service=mock_service, root_dir=tmp_path)
+    progress: list[tuple[int, int, str]] = []
+    statuses: list[str] = []
+    completed: list[object] = []
+    errors: list[str] = []
+    finished: list[bool] = []
+
+    worker.progress_updated.connect(lambda c, t, m: progress.append((c, t, m)))
+    worker.status_changed.connect(statuses.append)
+    worker.reconciliation_completed.connect(completed.append)
+    worker.error_occurred.connect(errors.append)
+    worker.finished.connect(lambda: finished.append(True))
+
+    worker.run()
+    assert progress == [(1, 2, "lib1.pklz")]
+    assert completed == [expected_result]
+    assert errors == []
+    assert finished == [True]
+
+    # Cancellation path
+    statuses.clear()
+    finished.clear()
+    mock_service.reconcile_directory.side_effect = CatalogServiceCancelledError("aborted")
+    worker.cancel()
+    worker.run()
+    assert "Reconciliation cancelled." in statuses
+    assert finished == [True]
+
+    # Unexpected error path
+    errors.clear()
+    finished.clear()
+    mock_service.reconcile_directory.side_effect = RuntimeError("disk io error")
+    worker.run()
+    assert errors == ["disk io error"]
+    assert finished == [True]

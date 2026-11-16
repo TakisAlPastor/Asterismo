@@ -119,3 +119,65 @@ class TestSilentProcessRunner:
         # Assert
         mock_proc.terminate.assert_called_once()
         assert len(runner._active_processes) == 0
+
+    def test_run_streaming_captures_lines_and_stderr(self) -> None:
+        """Verify run_streaming streams stdout lines in order while capturing stdout and stderr."""
+        runner = SilentProcessRunner()
+        streamed: list[str] = []
+        cmd = [
+            sys.executable,
+            "-c",
+            "import sys; print('line_one'); print('line_two'); sys.stderr.write('warn_msg\\n')",
+        ]
+
+        result = runner.run_streaming(cmd, on_stdout_line=streamed.append, timeout=10.0)
+
+        assert result.is_success is True
+        assert streamed == ["line_one", "line_two"]
+        assert "line_one" in result.stdout
+        assert "warn_msg" in result.stderr
+
+    def test_run_streaming_cancellation_terminates_process(self) -> None:
+        """Verify setting cancel_event during streaming terminates the subprocess cleanly."""
+        import threading
+
+        runner = SilentProcessRunner()
+        cancel_event = threading.Event()
+        seen: list[str] = []
+
+        def _on_line(line: str) -> None:
+            seen.append(line)
+            cancel_event.set()
+
+        cmd = [
+            sys.executable,
+            "-c",
+            "import time; print('first', flush=True); time.sleep(5); print('second', flush=True)",
+        ]
+
+        result = runner.run_streaming(
+            cmd,
+            on_stdout_line=_on_line,
+            cancel_event=cancel_event,
+            timeout=10.0,
+        )
+
+        assert seen == ["first"]
+        assert "second" not in result.stdout
+
+    def test_run_streaming_wait_timeout_terminates_process(self) -> None:
+        """Verify run_streaming kills process and re-raises TimeoutExpired if proc.wait times out."""
+        runner = SilentProcessRunner()
+        mock_proc = MagicMock()
+        mock_proc.pid = 4321
+        mock_proc.stdout = iter(["partial\n"])
+        mock_proc.stderr = iter([])
+        mock_proc.wait.side_effect = subprocess.TimeoutExpired(cmd="stub", timeout=0.5)
+        mock_proc.poll.return_value = None
+
+        with patch("subprocess.Popen", return_value=mock_proc):
+            with pytest.raises(subprocess.TimeoutExpired):
+                runner.run_streaming(["stub"], timeout=0.5)
+
+        mock_proc.terminate.assert_called_once()
+        assert len(runner._active_processes) == 0

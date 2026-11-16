@@ -25,14 +25,6 @@ from src.core.matcher.multi_matcher import (
 from src.ui.workers.matcher_worker import MatcherWorker
 
 
-@pytest.fixture(scope="session")
-def qapp() -> QApplication:
-    app = QApplication.instance()
-    if app is None:
-        app = QApplication([])
-    return app
-
-
 @pytest.fixture
 def sample_candidate(tmp_path: Path) -> ScanCandidateRecord:
     audio_file = tmp_path / "song.mp3"
@@ -311,7 +303,9 @@ def test_matcher_worker_awaits_slow_webhook_before_teardown(
         is_configured = True
 
         async def send_match_alert(self, candidate_name: str, match: ScanMatchRecord, variation_label: str = "Raw Audio") -> bool:
-            await asyncio.sleep(0.05)
+            # Yield control across multiple event-loop turns to verify pending task draining
+            for _ in range(3):
+                await asyncio.sleep(0)
             completed_alerts.append(f"{candidate_name}:{match.matched_track}:{variation_label}")
             return True
 
@@ -352,3 +346,108 @@ def test_matcher_worker_awaits_slow_webhook_before_teardown(
 
     assert completed_alerts == ["song.mp3:Found Track.mp3:Raw Audio"]
     assert any("Discord alert dispatched" in msg for msg in log_events)
+
+
+def test_matcher_worker_engine_error_notice_and_webhook_failure_resilience(
+    qapp: QApplication, sample_candidate: ScanCandidateRecord
+) -> None:
+    """Verify notice/error logging callbacks and graceful handling when webhook delivery raises."""
+    mock_service = MagicMock(spec=MultiEngineMatcherService)
+
+    class _FailingWebhook:
+        is_configured = True
+
+        async def send_match_alert(self, candidate_name: str, match: ScanMatchRecord, variation_label: str = "Raw Audio") -> bool:
+            raise RuntimeError("webhook socket closed")
+
+    match_record = ScanMatchRecord(
+        candidate_id=1,
+        engine=ENGINE_NAME_SHAZAM,
+        matched_database="Shazam",
+        matched_track="Found Track",
+        confidence=0.9,
+    )
+
+    async def _mock_match(candidate, options, on_engine_error=None, on_engine_finished=None, **kwargs):
+        if on_engine_error:
+            on_engine_error("notice", "Long Scan cloud queries omitted")
+            on_engine_error(ENGINE_NAME_SHAZAM, "Temporary 503")
+        if on_engine_finished:
+            on_engine_finished(ENGINE_NAME_SHAZAM, [match_record])
+        return MultiEngineCandidateResult(
+            candidate_path=candidate.file_path,
+            candidate_id=1,
+            matches=(match_record,),
+            engines_queried=(ENGINE_NAME_SHAZAM,),
+            elapsed_seconds=0.1,
+        )
+
+    mock_service.match_candidate = AsyncMock(side_effect=_mock_match)
+    mock_service.aclose = AsyncMock()
+
+    worker = MatcherWorker(
+        matcher_service=mock_service,
+        candidates=[sample_candidate],
+        webhook_service=_FailingWebhook(),  # type: ignore[arg-type]
+    )
+
+    logs: list[str] = []
+    finished: list[bool] = []
+    completed: list[list] = []
+    worker.log_emitted.connect(logs.append)
+    worker.scan_completed.connect(completed.append)
+    worker.finished.connect(lambda: finished.append(True))
+
+    worker.run()
+
+    assert finished == [True]
+    assert len(completed) == 1
+    assert any("[!] Long Scan cloud queries omitted" in m for m in logs)
+    assert any("[ERROR - SHAZAM]" in m for m in logs)
+    assert any("Discord alert error" in m for m in logs)
+
+
+def test_matcher_worker_cancels_mid_batch(
+    qapp: QApplication, tmp_path: Path, sample_candidate: ScanCandidateRecord
+) -> None:
+    """Verify worker cancellation after candidate #1 aborts candidate #2 cleanly."""
+    second_file = tmp_path / "second.mp3"
+    second_file.write_bytes(b"\xFF\xFB\x90\x00" * 10)
+    second_cand = ScanCandidateRecord(
+        file_path=second_file,
+        file_name="second.mp3",
+        relative_path="second.mp3",
+        file_size_bytes=second_file.stat().st_size,
+        duration_seconds=10.0,
+    )
+
+    mock_service = MagicMock(spec=MultiEngineMatcherService)
+
+    async def _first_ok(*args, **kwargs):
+        worker.cancel()
+        return MultiEngineCandidateResult(
+            candidate_path=sample_candidate.file_path,
+            candidate_id=1,
+            matches=(),
+            engines_queried=(ENGINE_NAME_SHAZAM,),
+            elapsed_seconds=0.05,
+        )
+
+    mock_service.match_candidate = AsyncMock(side_effect=_first_ok)
+    mock_service.aclose = AsyncMock()
+
+    worker = MatcherWorker(
+        matcher_service=mock_service,
+        candidates=[sample_candidate, second_cand],
+    )
+
+    statuses: list[str] = []
+    finished: list[bool] = []
+    worker.status_changed.connect(statuses.append)
+    worker.finished.connect(lambda: finished.append(True))
+
+    worker.run()
+
+    assert mock_service.match_candidate.call_count == 1
+    assert "Scan cancelled." in statuses
+    assert finished == [True]

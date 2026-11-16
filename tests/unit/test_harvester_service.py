@@ -1,0 +1,494 @@
+"""Unit tests for HarvesterService queue management, crawling, backoff, and disk compilation."""
+from __future__ import annotations
+
+from dataclasses import replace
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+from src.core.config.constants import MAX_QUEUE_LINKS
+from src.core.config.models import (
+    AppSettings,
+    BrowserCookieSource,
+    HarvestSourceType,
+    HarvestTaskStatus,
+    PklzCatalogEntry,
+    WorkspacePaths,
+)
+from src.core.database.catalog_repository import CatalogRepository
+from src.core.database.connection import DatabaseManager
+from src.core.database.harvest_repository import HarvestRepository
+from src.core.database.settings_repository import SettingsRepository
+from src.core.fingerprinter.builder import (
+    FingerprintBatchResult,
+    FingerprintBuilderService,
+    PklzInspectionStats,
+)
+from src.core.harvester.audio_splitter import (
+    AudioSplitDirectorySummary,
+    AudioSplitterService,
+)
+from src.core.harvester.service import (
+    HarvesterCallbacks,
+    HarvesterService,
+    HarvestRunSummary,
+)
+from src.core.harvester.web_crawler import WebDirectoryCrawler
+from src.core.harvester.ytdlp_adapter import YtDlpAdapter, YtDlpError
+
+
+def _make_harvester_service(
+    memory_db: DatabaseManager,
+    tmp_path: Path,
+    *,
+    splitter: MagicMock | None = None,
+    builder: MagicMock | None = None,
+    crawler: MagicMock | None = None,
+    ytdlp_adapter: MagicMock | None = None,
+    keep_downloaded_audio: bool = False,
+    split_long_audio: bool = True,
+) -> tuple[HarvesterService, HarvestRepository, SettingsRepository, AppSettings]:
+    harvest_repo = HarvestRepository(memory_db)
+    catalog_repo = CatalogRepository(memory_db)
+    settings_repo = SettingsRepository(memory_db, base_dir=tmp_path)
+
+    paths = WorkspacePaths.default(tmp_path)
+    paths.ensure_directories()
+    settings = AppSettings(
+        paths=paths,
+        keep_downloaded_audio=keep_downloaded_audio,
+        split_long_audio=split_long_audio,
+        max_concurrent_downloads=1,
+    )
+    settings_repo.save(settings)
+
+    mock_splitter = splitter or MagicMock(spec=AudioSplitterService)
+    mock_builder = builder or MagicMock(spec=FingerprintBuilderService)
+    mock_crawler = crawler or MagicMock(spec=WebDirectoryCrawler)
+    mock_ytdlp = ytdlp_adapter or MagicMock(spec=YtDlpAdapter)
+
+    service = HarvesterService(
+        harvest_repo=harvest_repo,
+        catalog_repo=catalog_repo,
+        settings_repo=settings_repo,
+        splitter=mock_splitter,
+        builder=mock_builder,
+        crawler=mock_crawler,
+        ytdlp_factory=lambda _cookies, _imp: mock_ytdlp,
+    )
+    return service, harvest_repo, settings_repo, settings
+
+
+def _make_batch_result(pklz_path: Path, prefix: str = "archive", track_count: int = 1) -> FingerprintBatchResult:
+    pklz_path.parent.mkdir(parents=True, exist_ok=True)
+    pklz_path.write_bytes(b"PKLZ")
+    return FingerprintBatchResult(
+        batch_index=1,
+        pklz_path=pklz_path,
+        stats=PklzInspectionStats(
+            file_path=pklz_path,
+            track_count=track_count,
+            total_hashes=150,
+            stored_hashes=150,
+            dropped_hashes=0,
+            dropped_percent=0.0,
+            sample_rate=11025,
+            hashbits=20,
+            bucketsize=100,
+            maxtime=16384,
+            file_size_bytes=4,
+            sha256_hash="0" * 64,
+        ),
+        catalog_entry=PklzCatalogEntry(
+            file_path=pklz_path,
+            file_name=pklz_path.name,
+            prefix_label=prefix,
+            batch_index=1,
+            track_count=track_count,
+            total_hashes=150,
+            file_size_bytes=4,
+            sha256_hash="0" * 64,
+        ),
+        unreadable_files=(),
+        elapsed_seconds=0.25,
+    )
+
+
+# ==============================================================================
+# Lifecycle & Queue CRUD Tests
+# ==============================================================================
+
+
+def test_harvester_pause_resume_stop_lifecycle(memory_db: DatabaseManager, tmp_path: Path) -> None:
+    """Verify pause/resume/stop controls manage gate state accurately without hanging."""
+    service, _, _, _ = _make_harvester_service(memory_db, tmp_path)
+
+    assert service.is_paused is False
+    assert service.is_running is False
+
+    service.pause()
+    assert service.is_paused is True
+
+    service.resume()
+    assert service.is_paused is False
+    service.wait_if_paused()  # Should return immediately when not paused
+
+    # Calling stop while paused unblocks wait_if_paused cleanly
+    service.pause()
+    service.stop()
+    assert service.is_paused is False
+    service.wait_if_paused()
+
+
+def test_harvester_queue_crud_import_export_and_limit(
+    memory_db: DatabaseManager, tmp_path: Path
+) -> None:
+    """Verify link normalization, deduplication, file import/export, reset, and queue cap."""
+    service, harvest_repo, _, _ = _make_harvester_service(memory_db, tmp_path)
+
+    added = service.add_links([
+        "#comment_token_to_ignore",
+        "  @ChannelOne   https://example.com/archive/track.mp3  ",
+        "@ChannelOne",  # Duplicate after normalization
+        "",
+    ])
+    assert len(added) == 2
+    assert added[0].source_type == HarvestSourceType.YTDLP_URL
+    assert added[1].source_type == HarvestSourceType.WEB_DIRECTORY
+    assert len(service.list_queue()) == 2
+
+    # Export and verify content
+    export_file = tmp_path / "exports" / "queue.txt"
+    exported_count = service.export_links_to_file(export_file)
+    assert exported_count == 2
+    assert "@ChannelOne" in export_file.read_text(encoding="utf-8")
+
+    # Import new link via file (and skip missing file gracefully)
+    assert service.import_links_from_file(tmp_path / "missing.txt") == []
+    import_file = tmp_path / "import.txt"
+    import_file.write_text("#header\nhttps://example.com/audio/\n", encoding="utf-8")
+    imported = service.import_links_from_file(import_file)
+    assert len(imported) == 1
+
+    # Mark first task completed, second failed, reset second to pending, clear completed
+    harvest_repo.update_task_status(added[0].id, HarvestTaskStatus.COMPLETED)
+    harvest_repo.update_task_status(added[1].id, HarvestTaskStatus.FAILED, error_message="err")
+    service.reset_task_to_pending(added[1].id)
+
+    cleared = service.clear_completed_tasks()
+    assert cleared == 1
+    remaining = service.list_queue()
+    assert len(remaining) == 2
+    assert {t.id for t in remaining} == {added[1].id, imported[0].id}
+    assert next(t for t in remaining if t.id == added[1].id).status == HarvestTaskStatus.PENDING
+
+    assert service.remove_task(imported[0].id) is True
+    assert service.remove_task(999999) is False
+
+    # Verify MAX_QUEUE_LINKS cap enforcement
+    excess_links = [f"https://example.com/dir_{i}/song.mp3" for i in range(MAX_QUEUE_LINKS + 5)]
+    capped = service.add_links(excess_links)
+    assert len(service.list_queue()) == MAX_QUEUE_LINKS
+    assert len(capped) == MAX_QUEUE_LINKS - 1
+
+
+# ==============================================================================
+# Queue Pipeline Execution Tests
+# ==============================================================================
+
+
+def test_run_queue_ytdlp_vertical_slice_and_item_dedup(
+    memory_db: DatabaseManager, tmp_path: Path
+) -> None:
+    """Verify full YTDLP task execution, fingerprinting, and re-run item deduplication."""
+    mock_ytdlp = MagicMock(spec=YtDlpAdapter)
+    mock_splitter = MagicMock(spec=AudioSplitterService)
+    mock_builder = MagicMock(spec=FingerprintBuilderService)
+
+    service, harvest_repo, _, settings = _make_harvester_service(
+        memory_db,
+        tmp_path,
+        splitter=mock_splitter,
+        builder=mock_builder,
+        ytdlp_adapter=mock_ytdlp,
+    )
+
+    tasks = service.add_links(["https://www.youtube.com/watch?v=abc123XYZ"])
+    assert len(tasks) == 1
+
+    mock_ytdlp.extract_info.return_value = {
+        "title": "Sample Broadcast",
+        "entries": [
+            {"id": "track_1", "title": "Track One", "webpage_url": "https://www.youtube.com/watch?v=track_1", "duration": 95},
+        ],
+    }
+
+    def _fake_download(url: str, output_dir: Path, **kwargs: object) -> Path:
+        dl = output_dir / "track_1.mp3"
+        dl.write_bytes(b"MP3DATA")
+        return dl
+
+    mock_ytdlp.download_track.side_effect = _fake_download
+
+    def _fake_split(folder: Path, **kwargs: object) -> AudioSplitDirectorySummary:
+        audio_files = tuple(sorted(folder.glob("*.mp3")))
+        return AudioSplitDirectorySummary(
+            total_audio_files=len(audio_files),
+            files_split=0,
+            pieces_created=0,
+            unreadable_files=0,
+            resulting_files=audio_files,
+        )
+
+    mock_splitter.process_directory.side_effect = _fake_split
+    expected_pklz = settings.paths.db_dir / "sample_broadcast_01.pklz"
+    mock_builder.build_batches.return_value = [_make_batch_result(expected_pklz)]
+
+    logs: list[str] = []
+    statuses: list[str] = []
+    progress_calls: list[tuple[int, int, str]] = []
+    task_updates: list[int] = []
+    callbacks = HarvesterCallbacks(
+        on_log=logs.append,
+        on_status=statuses.append,
+        on_progress=lambda c, t, m: progress_calls.append((c, t, m)),
+        on_task_updated=task_updates.append,
+    )
+
+    summary = service.run_queue(callbacks=callbacks)
+
+    assert isinstance(summary, HarvestRunSummary)
+    assert summary.tasks_completed == 1
+    assert summary.tasks_skipped == 0
+    assert summary.tasks_failed == 0
+    assert summary.was_stopped is False
+    assert summary.pklz_files_created == (expected_pklz,)
+
+    refreshed = service.list_queue()[0]
+    assert refreshed.status == HarvestTaskStatus.COMPLETED
+    assert refreshed.id in task_updates
+    assert any("Created sample_broadcast_01.pklz" in m for m in logs)
+    assert not any(p.name.startswith(".staging_task_") for p in settings.paths.input_dir.iterdir())
+
+    # Second enqueue of another URL containing the SAME track_1 item key should skip re-download
+    mock_ytdlp.download_track.reset_mock()
+    service.reset_task_to_pending(refreshed.id)
+    summary_rerun = service.run_queue()
+    assert summary_rerun.tasks_completed == 1
+    mock_ytdlp.download_track.assert_not_called()
+
+
+def test_run_queue_web_directory_direct_file_and_audio_retention(
+    memory_db: DatabaseManager, tmp_path: Path
+) -> None:
+    """Verify WEB_DIRECTORY direct audio download skips crawl and retains originals when configured."""
+    mock_crawler = MagicMock(spec=WebDirectoryCrawler)
+    mock_splitter = MagicMock(spec=AudioSplitterService)
+    mock_builder = MagicMock(spec=FingerprintBuilderService)
+
+    service, _, _, settings = _make_harvester_service(
+        memory_db,
+        tmp_path,
+        splitter=mock_splitter,
+        builder=mock_builder,
+        crawler=mock_crawler,
+        keep_downloaded_audio=True,
+    )
+
+    service.add_links(["https://archive.example.org/radio/show_part1.mp3"])
+
+    def _fake_web_dl(url: str, target_path: Path, **kwargs: object) -> Path:
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        target_path.write_bytes(b"RAW_AUDIO_BYTES")
+        return target_path
+
+    mock_crawler.download_file.side_effect = _fake_web_dl
+    mock_splitter.process_directory.side_effect = lambda folder, **kw: AudioSplitDirectorySummary(
+        total_audio_files=1,
+        files_split=0,
+        pieces_created=0,
+        unreadable_files=0,
+        resulting_files=tuple(folder.glob("*.mp3")),
+    )
+    mock_builder.build_batches.return_value = [
+        _make_batch_result(settings.paths.db_dir / "web_01.pklz")
+    ]
+
+    summary = service.run_queue()
+
+    assert summary.tasks_completed == 1
+    mock_crawler.crawl.assert_not_called()
+    mock_crawler.download_file.assert_called_once()
+
+    # Original file must be copied to archive_dir/<prefix> prior to splitting/staging cleanup
+    archived_files = list(settings.paths.archive_dir.rglob("show_part1.mp3"))
+    assert len(archived_files) == 1
+    assert archived_files[0].read_bytes() == b"RAW_AUDIO_BYTES"
+
+
+def test_run_queue_ytdlp_fallback_to_web_crawler_and_rate_limit_backoff(
+    memory_db: DatabaseManager, tmp_path: Path
+) -> None:
+    """Verify yt-dlp extraction failure falls back to web crawler and 429 triggers backoff recovery."""
+    mock_ytdlp = MagicMock(spec=YtDlpAdapter)
+    mock_crawler = MagicMock(spec=WebDirectoryCrawler)
+    mock_splitter = MagicMock(spec=AudioSplitterService)
+    mock_builder = MagicMock(spec=FingerprintBuilderService)
+
+    service, _, _, settings = _make_harvester_service(
+        memory_db,
+        tmp_path,
+        splitter=mock_splitter,
+        builder=mock_builder,
+        crawler=mock_crawler,
+        ytdlp_adapter=mock_ytdlp,
+    )
+
+    service.add_links(["https://files.example.org/vault/page"])
+    mock_ytdlp.extract_info.side_effect = YtDlpError("Unsupported URL")
+    mock_crawler.crawl.return_value = [("https://files.example.org/vault/track.mp3", "20250101")]
+
+    attempts = {"count": 0}
+
+    def _flaky_download(url: str, target_path: Path, **kwargs: object) -> Path:
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            raise RuntimeError("HTTP 429 Too Many Requests")
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        target_path.write_bytes(b"RECOVERED")
+        return target_path
+
+    mock_crawler.download_file.side_effect = _flaky_download
+    mock_splitter.process_directory.side_effect = lambda folder, **kw: AudioSplitDirectorySummary(
+        total_audio_files=1,
+        files_split=0,
+        pieces_created=0,
+        unreadable_files=0,
+        resulting_files=tuple(folder.glob("*.mp3")),
+    )
+    mock_builder.build_batches.return_value = [
+        _make_batch_result(settings.paths.db_dir / "vault_01.pklz")
+    ]
+
+    backoff_events: list[tuple[float, str]] = []
+    callbacks = HarvesterCallbacks(on_backoff=lambda secs, msg: backoff_events.append((secs, msg)))
+
+    clock = {"now": 100.0}
+
+    def _advancing_monotonic() -> float:
+        clock["now"] += 1.0
+        return clock["now"]
+
+    def _instant_sleep(secs: float) -> None:
+        clock["now"] += secs + 1.0
+
+    with (
+        patch("src.core.harvester.service.time.monotonic", side_effect=_advancing_monotonic),
+        patch("src.core.harvester.service.time.sleep", side_effect=_instant_sleep),
+    ):
+        summary = service.run_queue(callbacks=callbacks)
+
+    assert summary.tasks_completed == 1
+    assert attempts["count"] == 2
+    assert len(backoff_events) == 1
+    assert "429" in backoff_events[0][1]
+
+
+def test_run_queue_skip_stop_and_task_failure_resilience(
+    memory_db: DatabaseManager, tmp_path: Path
+) -> None:
+    """Verify skip_current skips active link cleanly, task errors mark FAILED, and stop aborts loop."""
+    mock_ytdlp = MagicMock(spec=YtDlpAdapter)
+    service, _, _, _ = _make_harvester_service(
+        memory_db, tmp_path, ytdlp_adapter=mock_ytdlp
+    )
+
+    tasks = service.add_links([
+        "https://www.youtube.com/watch?v=skip_me",
+        "https://www.youtube.com/watch?v=fail_me",
+        "https://www.youtube.com/watch?v=stop_me",
+    ])
+    assert len(tasks) == 3
+
+    def _extract_side_effect(url: str, **kwargs: object) -> dict:
+        if "skip_me" in url:
+            service.skip_current()
+            return {"id": "s1", "title": "Skip", "entries": [{"id": "s1", "title": "S"}]}
+        if "fail_me" in url:
+            raise RuntimeError("Fatal extractor failure")
+        service.stop()
+        return {"id": "st1", "title": "Stop", "entries": []}
+
+    mock_ytdlp.extract_info.side_effect = _extract_side_effect
+
+    summary = service.run_queue()
+
+    assert summary.tasks_skipped == 1
+    assert summary.tasks_failed == 1
+    assert summary.was_stopped is True
+
+    by_url = {t.normalized_url: t for t in service.list_queue()}
+    assert by_url["https://www.youtube.com/watch?v=skip_me"].status == HarvestTaskStatus.SKIPPED
+    failed_task = by_url["https://www.youtube.com/watch?v=fail_me"]
+    assert failed_task.status == HarvestTaskStatus.FAILED
+    assert "Fatal extractor failure" in (failed_task.error_message or "")
+
+
+# ==============================================================================
+# Standalone Local Disk Folder ("Audio on Disk") Tests
+# ==============================================================================
+
+
+def test_run_local_disk_folder_builds_and_handles_empty_folder(
+    memory_db: DatabaseManager, tmp_path: Path
+) -> None:
+    """Verify run_local_disk_folder handles empty folders, split_override, and batch compilation."""
+    mock_splitter = MagicMock(spec=AudioSplitterService)
+    mock_builder = MagicMock(spec=FingerprintBuilderService)
+
+    service, _, _, settings = _make_harvester_service(
+        memory_db,
+        tmp_path,
+        splitter=mock_splitter,
+        builder=mock_builder,
+        split_long_audio=True,
+    )
+
+    source_dir = tmp_path / "radio_tapes"
+    source_dir.mkdir()
+
+    # 1. Empty folder returns [] without invoking builder
+    mock_splitter.process_directory.return_value = AudioSplitDirectorySummary(
+        total_audio_files=0,
+        files_split=0,
+        pieces_created=0,
+        unreadable_files=0,
+        resulting_files=(),
+    )
+    assert service.run_local_disk_folder(source_dir) == []
+    mock_builder.build_batches.assert_not_called()
+
+    # 2. Populated folder respects split_override=False and prefix slugification
+    audio_file = source_dir / "tape_01.wav"
+    audio_file.write_bytes(b"RIFF")
+    mock_splitter.process_directory.return_value = AudioSplitDirectorySummary(
+        total_audio_files=1,
+        files_split=0,
+        pieces_created=0,
+        unreadable_files=0,
+        resulting_files=(audio_file,),
+    )
+    expected_batch = _make_batch_result(settings.paths.db_dir / "custom_label_01.pklz")
+    mock_builder.build_batches.return_value = [expected_batch]
+
+    results = service.run_local_disk_folder(
+        source_folder=source_dir,
+        prefix_label="Custom Label!",
+        split_override=False,
+    )
+
+    assert len(results) == 1
+    assert results[0].pklz_path == expected_batch.pklz_path
+    assert mock_splitter.process_directory.call_args.kwargs["split_enabled"] is False
+    assert mock_builder.build_batches.call_args.kwargs["archive_prefix"] == "Custom_Label"

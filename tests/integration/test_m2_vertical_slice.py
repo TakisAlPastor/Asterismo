@@ -9,6 +9,7 @@ from typing import Generator
 from unittest.mock import MagicMock
 
 import pytest
+from PySide6.QtCore import QEventLoop, QTimer
 from PySide6.QtWidgets import QApplication
 
 from src.core.config.constants import (
@@ -309,13 +310,16 @@ def test_m2_harvester_worker_qthread_execution(qapp: QApplication, tmp_path: Pat
     assert worker_thread is not None
     hv._worker.error_occurred.connect(errors.append)
 
-    # 4. Wait for worker thread to complete execution while processing Qt events
-    import time
-    for _ in range(300):
-        qapp.processEvents()
-        if hv._worker_thread is None or worker_thread.isFinished():
-            break
-        time.sleep(0.05)
+    # 4. Wait deterministically for worker thread completion via QEventLoop
+    loop = QEventLoop()
+    timer = QTimer()
+    timer.setSingleShot(True)
+    timer.timeout.connect(loop.quit)
+    worker_thread.finished.connect(loop.quit)
+    timer.start(15000)
+    if hv._worker_thread is not None and not worker_thread.isFinished():
+        loop.exec()
+    timer.stop()
 
     qapp.processEvents()
     assert hv._worker_thread is None or worker_thread.isFinished(), "Worker thread timed out"

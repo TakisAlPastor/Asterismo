@@ -372,9 +372,10 @@ def test_inspect_hashtable_in_memory(tmp_path: Path) -> None:
 
 
 def test_builder_uses_tempfile_work_dir_and_cleans_up(tmp_path: Path) -> None:
-    """Verify default work_dir uses tempfile and leaves no .work directory in output_dir."""
+    """Verify build_batches uses managed tempdir (not output_dir/.work) and records catalog stats."""
     mock_runner = MagicMock(spec=SilentProcessRunner)
     mock_locator = MagicMock(spec=BinaryLocator)
+    mock_locator.locate.return_value = None
     service = FingerprintBuilderService(runner=mock_runner, locator=mock_locator)
 
     output_dir = tmp_path / "databases"
@@ -382,33 +383,33 @@ def test_builder_uses_tempfile_work_dir_and_cleans_up(tmp_path: Path) -> None:
     audio = tmp_path / "track.wav"
     audio.write_bytes(b"RIFF")
 
-    with patch.object(service, "build_batch_inprocess") as mock_inprocess:
-        target_pklz = output_dir / "test-1.pklz"
-        target_pklz.write_bytes(b"PKLZ")
-        mock_inprocess.return_value = (target_pklz, [], None)
+    mock_ht = MagicMock()
+    mock_ht.names = ["track.wav"]
+    mock_ht.counts = [42]
+    mock_ht.depth = 100
+    mock_ht.params = {"samplerate": 11025}
+    mock_ht.hashbits = 20
+    mock_ht.maxtimebits = 14
+    mock_ht.save.side_effect = lambda p: Path(p).write_bytes(b"PKLZ")
 
-        with patch.object(service, "inspect_pklz") as mock_inspect:
-            mock_inspect.return_value = PklzInspectionStats(
-                file_path=target_pklz,
-                track_count=1,
-                total_hashes=10,
-                stored_hashes=10,
-                dropped_hashes=0,
-                dropped_percent=0.0,
-                sample_rate=11025,
-                hashbits=20,
-                bucketsize=100,
-                maxtime=16384,
-                file_size_bytes=4,
-                sha256_hash="abc",
-            )
-            results = service.build_batches(
-                audio_files=[audio],
-                output_dir=output_dir,
-                archive_prefix="test",
-            )
+    with (
+        patch("audfprint_analyze.Analyzer") as mock_analyzer_cls,
+        patch("hash_table.HashTable", return_value=mock_ht),
+    ):
+        mock_analyzer = MagicMock()
+        mock_analyzer.ingest.return_value = (12.0, 42)
+        mock_analyzer_cls.return_value = mock_analyzer
+
+        results = service.build_batches(
+            audio_files=[audio],
+            output_dir=output_dir,
+            archive_prefix="test",
+        )
 
     assert len(results) == 1
+    assert results[0].pklz_path.is_file()
+    assert results[0].stats.track_count == 1
+    assert results[0].stats.total_hashes == 42
     # Verify .work was NOT created in output_dir
     assert not (output_dir / ".work").exists()
 
@@ -444,3 +445,180 @@ def test_builder_track_name_sanitization_inprocess(tmp_path: Path) -> None:
 
         # In-process build must sanitize ht.names[-1] to just the file name
         assert mock_ht.names[-1] == "Wonderless.m4a"
+
+
+def test_builder_subprocess_single_part_and_errors(tmp_path: Path) -> None:
+    """Verify build_batch_subprocess parses unreadable/ingest stdout, sanitizes names, and handles errors."""
+    mock_runner = MagicMock(spec=SilentProcessRunner)
+    mock_locator = MagicMock(spec=BinaryLocator)
+    mock_locator.locate.return_value = tmp_path / "bin" / "ffmpeg.exe"
+    service = FingerprintBuilderService(runner=mock_runner, locator=mock_locator)
+
+    audio1 = tmp_path / "good.mp3"
+    audio2 = tmp_path / "bad.mp3"
+    audio1.write_bytes(b"1")
+    audio2.write_bytes(b"2")
+    work_dir = tmp_path / "work"
+    out_pklz = tmp_path / "out" / "single.pklz"
+
+    def _run_streaming_ok(cmd, on_stdout_line=None, **kwargs):
+        dbase_path = Path(cmd[cmd.index("--dbase") + 1])
+        dbase_path.write_bytes(b"TMP_PKLZ")
+        if on_stdout_line is not None:
+            on_stdout_line(f"ingesting #0: {audio1}")
+            on_stdout_line(f"wavfile2peaks: Error reading {audio2} skipping")
+        return ProcessResult(returncode=0, stdout="", stderr="", command=tuple(cmd))
+
+    mock_runner.run_streaming.side_effect = _run_streaming_ok
+    mock_ht = MagicMock()
+    mock_ht.names = [str(audio1)]
+
+    progress: list[tuple[int, int, str]] = []
+    with patch("hash_table.HashTable", return_value=mock_ht):
+        built_path, unreadable = service.build_batch_subprocess(
+            [audio1, audio2],
+            out_pklz,
+            work_dir=work_dir,
+            parts=1,
+            progress_callback=lambda c, t, n: progress.append((c, t, n)),
+        )
+
+    assert built_path == out_pklz
+    assert out_pklz.is_file()
+    assert unreadable == [audio2]
+    assert progress == [(1, 2, "good.mp3")]
+    assert mock_ht.names == ["good.mp3"]
+    mock_ht.save.assert_called_once()
+
+    # Non-zero exit code raises FingerprintBuilderError
+    mock_runner.run_streaming.side_effect = None
+    mock_runner.run_streaming.return_value = ProcessResult(
+        returncode=2, stdout="", stderr="oom", command=("python",)
+    )
+    with pytest.raises(FingerprintBuilderError, match="audfprint failed with code 2"):
+        service.build_batch_subprocess([audio1], out_pklz, work_dir=work_dir, parts=1)
+
+
+def test_builder_subprocess_multipart_merge_and_failures(tmp_path: Path) -> None:
+    """Verify multi-part subprocess execution invokes newmerge, cleans temp parts, and handles errors."""
+    mock_runner = MagicMock(spec=SilentProcessRunner)
+    mock_locator = MagicMock(spec=BinaryLocator)
+    mock_locator.locate.return_value = None
+    service = FingerprintBuilderService(runner=mock_runner, locator=mock_locator)
+
+    files = [tmp_path / f"t{i}.wav" for i in range(4)]
+    for f in files:
+        f.write_bytes(b"RIFF")
+
+    work_dir = tmp_path / "work"
+    out_pklz = tmp_path / "merged.pklz"
+
+    def _run_streaming_part(cmd, on_stdout_line=None, **kwargs):
+        part_db = Path(cmd[cmd.index("--dbase") + 1])
+        part_db.write_bytes(b"PART")
+        if on_stdout_line is not None:
+            on_stdout_line(f"ingesting #0: {files[0]}")
+        return ProcessResult(returncode=0, stdout="", stderr="", command=tuple(cmd))
+
+    def _run_merge(cmd, **kwargs):
+        merged_tmp = Path(cmd[cmd.index("--dbase") + 1])
+        merged_tmp.write_bytes(b"MERGED")
+        return ProcessResult(returncode=0, stdout="", stderr="", command=tuple(cmd))
+
+    mock_runner.run_streaming.side_effect = _run_streaming_part
+    mock_runner.run.side_effect = _run_merge
+
+    with patch("hash_table.HashTable", return_value=MagicMock(names=["t0.wav"])):
+        built, unreadable = service.build_batch_subprocess(
+            files, out_pklz, work_dir=work_dir, parts=2
+        )
+
+    assert built == out_pklz
+    assert out_pklz.is_file()
+    assert unreadable == []
+    assert mock_runner.run_streaming.call_count == 2
+    assert mock_runner.run.call_count == 1
+    assert list(work_dir.glob("*.part*")) == []
+
+
+def test_builder_inspect_pklz_errors_and_empty_or_cancelled_batches(tmp_path: Path) -> None:
+    """Verify inspect_pklz missing/corrupt errors and build_batches empty/cancelled paths."""
+    service = FingerprintBuilderService(
+        runner=MagicMock(spec=SilentProcessRunner),
+        locator=MagicMock(spec=BinaryLocator),
+    )
+
+    assert service.build_batches([], tmp_path, "empty") == []
+
+    missing_pklz = tmp_path / "missing.pklz"
+    with pytest.raises(FingerprintBuilderError, match="Database file not found"):
+        service.inspect_pklz(missing_pklz)
+
+    corrupt_pklz = tmp_path / "corrupt.pklz"
+    corrupt_pklz.write_bytes(b"NOT_A_PICKLE")
+    with patch("hash_table.HashTable", side_effect=ValueError("bad pickle")):
+        with pytest.raises(FingerprintBuilderError, match="Failed loading"):
+            service.inspect_pklz(corrupt_pklz)
+
+    audio = tmp_path / "a.wav"
+    audio.write_bytes(b"A")
+    cancel_ev = threading.Event()
+    cancel_ev.set()
+    with pytest.raises(FingerprintBuilderCancelledError):
+        service.build_batches([audio], tmp_path, "pref", cancel_event=cancel_ev)
+
+
+def test_splitter_error_cancellation_and_rollback_paths(tmp_path: Path) -> None:
+    """Verify missing binaries, .part cleanup on failed slice, parallel probe cancellation, and rollback."""
+    mock_runner = MagicMock(spec=SilentProcessRunner)
+    mock_locator = MagicMock(spec=BinaryLocator)
+    service = AudioSplitterService(runner=mock_runner, locator=mock_locator)
+
+    # 1. Missing ffprobe raises AudioSplitterError
+    mock_locator.locate.return_value = None
+    audio = tmp_path / "long_show.mp3"
+    audio.write_bytes(b"ORIGIN")
+    with pytest.raises(AudioSplitterError, match="ffprobe binary not found"):
+        service.probe_duration(audio)
+
+    # 2. Failed slice_segment cleans up partial .part file and returns False
+    mock_locator.locate.return_value = tmp_path / "ffmpeg.exe"
+    dst = tmp_path / "out_piece.mp3"
+    part = dst.with_name(dst.name + ".part")
+
+    def _failing_slice(cmd, timeout=None):
+        part.write_bytes(b"PARTIAL")
+        return ProcessResult(returncode=1, stdout="", stderr="mux error", command=tuple(cmd))
+
+    mock_runner.run.side_effect = _failing_slice
+    assert service.slice_segment(audio, 0.0, 400.0, dst) is False
+    assert not part.exists()
+    assert not dst.exists()
+
+    # 3. Partial rollback inside split_file_in_place leaves original untouched when segment #2 fails
+    calls = {"n": 0}
+
+    def _first_ok_second_fails(cmd, timeout=None):
+        calls["n"] += 1
+        part_arg = Path(cmd[-1])
+        if calls["n"] == 1:
+            part_arg.write_bytes(b"SLICE1")
+            return ProcessResult(returncode=0, stdout="", stderr="", command=tuple(cmd))
+        return ProcessResult(returncode=1, stdout="", stderr="fail2", command=tuple(cmd))
+
+    mock_runner.run.side_effect = _first_ok_second_fails
+    res = service.split_file_in_place(
+        audio, threshold_seconds=540, segment_seconds=360, duration=750.0
+    )
+    assert res.was_split is False
+    assert res.piece_paths == (audio,)
+    assert audio.is_file()
+    assert list(tmp_path.glob("*_split_*")) == []
+
+    # 4. Cancelled probe_durations_parallel raises AudioSplitterCancelledError
+    cancel_ev = threading.Event()
+    cancel_ev.set()
+    mock_runner.run.side_effect = None
+    mock_runner.run.return_value = ProcessResult(returncode=0, stdout="10.0\n", stderr="", command=("ffprobe",))
+    with pytest.raises(AudioSplitterCancelledError):
+        service.probe_durations_parallel([audio], cancel_event=cancel_ev)

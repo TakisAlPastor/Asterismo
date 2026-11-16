@@ -458,3 +458,47 @@ def test_match_options_long_scan_fields() -> None:
     with pytest.raises(ConfigurationError, match="Invalid speed_drift_steps"):
         MatchOptions(speed_drift_steps=["bad_value"])  # type: ignore[arg-type]
 
+
+def test_secrets_store_error_paths_and_atomic_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify SecretsStore raises ConfigurationError on malformed/unreadable data and cleans temp files on save failure."""
+    store_path = tmp_path / "nested" / "secrets.json"
+    store = SecretsStore(store_path)
+    assert store.path == store_path.resolve()
+
+    # Corrupt JSON -> ConfigurationError
+    store_path.parent.mkdir(parents=True, exist_ok=True)
+    store_path.write_text("{broken json", encoding="utf-8")
+    with pytest.raises(ConfigurationError):
+        store.load()
+
+    # Non-mapping JSON (list instead of dict) -> ConfigurationError
+    store_path.write_text('["not", "a", "mapping"]', encoding="utf-8")
+    with pytest.raises(ConfigurationError):
+        store.load()
+
+    # Unreadable file OSError -> ConfigurationError
+    original_read_text = Path.read_text
+
+    def _fail_read_text(self: Path, *args: object, **kwargs: object) -> str:
+        if self == store.path:
+            raise OSError("permission denied")
+        return original_read_text(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(Path, "read_text", _fail_read_text)
+    with pytest.raises(ConfigurationError):
+        store.load()
+    monkeypatch.undo()
+
+    # Save failure (os.replace OSError) -> ConfigurationError and no leftover .tmp files
+    def _fail_replace(src: object, dst: object) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr("src.core.config.secrets_store.os.replace", _fail_replace)
+    with pytest.raises(ConfigurationError):
+        store.save(SecretCredentials(acoustid_api_key="k", audiotag_api_key="a"))
+
+    leftover_tmps = list(store_path.parent.glob("*.tmp"))
+    assert leftover_tmps == []
+
