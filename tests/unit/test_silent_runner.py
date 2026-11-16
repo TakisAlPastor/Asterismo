@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -130,7 +132,8 @@ class TestSilentProcessRunner:
             "import sys; print('line_one'); print('line_two'); sys.stderr.write('warn_msg\\n')",
         ]
 
-        result = runner.run_streaming(cmd, on_stdout_line=streamed.append, timeout=10.0)
+        result = runner.run_streaming(
+            cmd, on_stdout_line=streamed.append, timeout=10.0)
 
         assert result.is_success is True
         assert streamed == ["line_one", "line_two"]
@@ -172,7 +175,8 @@ class TestSilentProcessRunner:
         mock_proc.pid = 4321
         mock_proc.stdout = iter(["partial\n"])
         mock_proc.stderr = iter([])
-        mock_proc.wait.side_effect = subprocess.TimeoutExpired(cmd="stub", timeout=0.5)
+        mock_proc.wait.side_effect = subprocess.TimeoutExpired(
+            cmd="stub", timeout=0.5)
         mock_proc.poll.return_value = None
 
         with patch("subprocess.Popen", return_value=mock_proc):
@@ -180,4 +184,37 @@ class TestSilentProcessRunner:
                 runner.run_streaming(["stub"], timeout=0.5)
 
         mock_proc.terminate.assert_called_once()
+        assert len(runner._active_processes) == 0
+
+    def test_run_streaming_enforces_timeout_when_stdout_stays_open_silently(self) -> None:
+        """Verify timeout terminates a silent subprocess that keeps stdout open without newlines."""
+        runner = SilentProcessRunner()
+        cmd = [sys.executable, "-c", "import time; time.sleep(5)"]
+
+        started = time.monotonic()
+        with pytest.raises(subprocess.TimeoutExpired):
+            runner.run_streaming(cmd, timeout=0.3)
+        elapsed = time.monotonic() - started
+
+        assert elapsed < 2.0
+        assert len(runner._active_processes) == 0
+
+    def test_run_streaming_cancel_event_terminates_silent_subprocess_without_newline(self) -> None:
+        """Verify cancel_event terminates a silent subprocess without waiting for stdout newlines or EOF."""
+        runner = SilentProcessRunner()
+        cancel_event = threading.Event()
+        cmd = [sys.executable, "-c", "import time; time.sleep(5)"]
+
+        timer = threading.Timer(0.15, cancel_event.set)
+        timer.start()
+        started = time.monotonic()
+        try:
+            result = runner.run_streaming(
+                cmd, cancel_event=cancel_event, timeout=5.0)
+        finally:
+            timer.cancel()
+        elapsed = time.monotonic() - started
+
+        assert elapsed < 2.0
+        assert result.returncode != 0
         assert len(runner._active_processes) == 0

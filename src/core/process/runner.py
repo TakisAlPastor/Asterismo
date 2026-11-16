@@ -10,19 +10,24 @@ Enforces stealth execution on Windows:
 from __future__ import annotations
 
 import os
+import queue
 import subprocess
 import sys
 import threading
+import time
 from dataclasses import dataclass
 from typing import Callable, Mapping, Sequence
 
 from src.core.config.constants import (
     DEFAULT_SUBPROCESS_TIMEOUT_SEC,
     ENCODING_ERROR_POLICY,
+    STREAM_POLL_INTERVAL_SECONDS,
     UTF8_ENCODING,
     WIN32_CREATE_NO_WINDOW,
     WIN32_SW_HIDE,
 )
+
+_EOF_SENTINEL = object()
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,6 +52,53 @@ class SilentProcessRunner:
         self._active_processes: dict[int, subprocess.Popen[str]] = {}
         self._lock = threading.Lock()
 
+    def _spawn_subprocess(
+        self,
+        cmd_tuple: tuple[str, ...],
+        env: Mapping[str, str] | None,
+        cwd: str | None,
+        bufsize: int = -1,
+    ) -> subprocess.Popen[str]:
+        """Launch subprocess with platform stealth flags and merged environment."""
+        creation_flags = 0
+        startupinfo = None
+
+        if sys.platform == "win32":
+            creation_flags = WIN32_CREATE_NO_WINDOW
+            startupinfo = subprocess.STARTUPINFO()
+            startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            startupinfo.wShowWindow = WIN32_SW_HIDE
+
+        run_env = os.environ.copy()
+        if env:
+            run_env.update(env)
+
+        return subprocess.Popen(
+            list(cmd_tuple),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            creationflags=creation_flags,
+            startupinfo=startupinfo,
+            env=run_env,
+            cwd=cwd,
+            text=True,
+            bufsize=bufsize,
+            encoding=UTF8_ENCODING,
+            errors=ENCODING_ERROR_POLICY,
+        )
+
+    def _terminate_and_drain(
+        self,
+        proc: subprocess.Popen[str],
+        stdout_thread: threading.Thread,
+        stderr_thread: threading.Thread,
+    ) -> None:
+        """Terminate running subprocess and wait briefly for pipe reader threads to unwind."""
+        self._kill_process(proc)
+        stdout_thread.join(timeout=1.0)
+        stderr_thread.join(timeout=1.0)
+
     def run(
         self,
         command: Sequence[str],
@@ -62,32 +114,7 @@ class SilentProcessRunner:
             PermissionError: If execution permissions are denied.
         """
         cmd_tuple = tuple(str(arg) for arg in command)
-        creation_flags = 0
-        startupinfo = None
-
-        if sys.platform == "win32":
-            creation_flags = WIN32_CREATE_NO_WINDOW
-            startupinfo = subprocess.STARTUPINFO()
-            startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-            startupinfo.wShowWindow = WIN32_SW_HIDE
-
-        run_env = os.environ.copy()
-        if env:
-            run_env.update(env)
-
-        proc = subprocess.Popen(
-            list(cmd_tuple),
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            creationflags=creation_flags,
-            startupinfo=startupinfo,
-            env=run_env,
-            cwd=cwd,
-            text=True,
-            encoding=UTF8_ENCODING,
-            errors=ENCODING_ERROR_POLICY,
-        )
+        proc = self._spawn_subprocess(cmd_tuple, env=env, cwd=cwd)
 
         with self._lock:
             self._active_processes[proc.pid] = proc
@@ -131,60 +158,78 @@ class SilentProcessRunner:
             ProcessResult with complete captured stdout and stderr.
         """
         cmd_tuple = tuple(str(arg) for arg in command)
-        creation_flags = 0
-        startupinfo = None
-
-        if sys.platform == "win32":
-            creation_flags = WIN32_CREATE_NO_WINDOW
-            startupinfo = subprocess.STARTUPINFO()
-            startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-            startupinfo.wShowWindow = WIN32_SW_HIDE
-
-        run_env = os.environ.copy()
-        if env:
-            run_env.update(env)
-
-        proc = subprocess.Popen(
-            list(cmd_tuple),
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            creationflags=creation_flags,
-            startupinfo=startupinfo,
-            env=run_env,
-            cwd=cwd,
-            text=True,
-            bufsize=1,
-            encoding=UTF8_ENCODING,
-            errors=ENCODING_ERROR_POLICY,
-        )
+        proc = self._spawn_subprocess(cmd_tuple, env=env, cwd=cwd, bufsize=1)
 
         with self._lock:
             self._active_processes[proc.pid] = proc
 
         stdout_lines: list[str] = []
         stderr_chunks: list[str] = []
+        stdout_queue: queue.Queue[str | object] = queue.Queue()
+
+        def _drain_stdout() -> None:
+            try:
+                if proc.stdout is not None:
+                    for raw_line in proc.stdout:
+                        stdout_queue.put(raw_line.rstrip("\r\n"))
+            finally:
+                stdout_queue.put(_EOF_SENTINEL)
 
         def _drain_stderr() -> None:
             if proc.stderr is not None:
                 for line in proc.stderr:
                     stderr_chunks.append(line)
 
+        stdout_thread = threading.Thread(target=_drain_stdout, daemon=True)
         stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
+        stdout_thread.start()
         stderr_thread.start()
 
-        try:
-            if proc.stdout is not None:
-                for raw_line in proc.stdout:
-                    if cancel_event is not None and cancel_event.is_set():
-                        self._kill_process(proc)
-                        break
-                    line = raw_line.rstrip("\r\n")
-                    stdout_lines.append(line)
-                    if on_stdout_line is not None:
-                        on_stdout_line(line)
+        deadline = time.monotonic() + timeout if timeout is not None else None
+        stdout_eof = proc.stdout is None
 
-            proc.wait(timeout=timeout)
+        try:
+            while not stdout_eof:
+                if cancel_event is not None and cancel_event.is_set():
+                    self._terminate_and_drain(
+                        proc, stdout_thread, stderr_thread)
+                    return ProcessResult(
+                        returncode=proc.returncode if proc.returncode is not None else -1,
+                        stdout="\n".join(stdout_lines),
+                        stderr="".join(stderr_chunks),
+                        command=cmd_tuple,
+                    )
+
+                wait_slice = STREAM_POLL_INTERVAL_SECONDS
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise subprocess.TimeoutExpired(
+                            cmd=list(cmd_tuple), timeout=timeout
+                        )
+                    wait_slice = min(wait_slice, remaining)
+
+                try:
+                    item = stdout_queue.get(timeout=wait_slice)
+                except queue.Empty:
+                    continue
+
+                if item is _EOF_SENTINEL:
+                    stdout_eof = True
+                    continue
+
+                line = str(item)
+                stdout_lines.append(line)
+                if on_stdout_line is not None:
+                    on_stdout_line(line)
+
+            wait_timeout = (
+                max(0.0, deadline - time.monotonic())
+                if deadline is not None
+                else None
+            )
+            proc.wait(timeout=wait_timeout)
+            stdout_thread.join(timeout=1.0)
             stderr_thread.join(timeout=2.0)
             return ProcessResult(
                 returncode=proc.returncode if proc.returncode is not None else -1,
@@ -193,8 +238,7 @@ class SilentProcessRunner:
                 command=cmd_tuple,
             )
         except subprocess.TimeoutExpired as exc:
-            self._kill_process(proc)
-            stderr_thread.join(timeout=1.0)
+            self._terminate_and_drain(proc, stdout_thread, stderr_thread)
             raise exc
         finally:
             with self._lock:
