@@ -455,7 +455,7 @@ class ScannerView(QWidget):
         if self._multi_matcher:
             for adapter in self._multi_matcher.cloud_adapters:
                 if getattr(adapter, "engine_name", None) == ENGINE_NAME_AUDIOTAG:
-                    is_exhausted = getattr(adapter, "quota_exhausted", False)
+                    is_exhausted = bool(getattr(adapter, "is_quota_exhausted", False))
                     break
 
         has_audiotag = bool(

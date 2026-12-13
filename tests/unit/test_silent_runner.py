@@ -95,8 +95,23 @@ class TestSilentProcessRunner:
         mock_proc.returncode = 0
         mock_popen.return_value = mock_proc
 
+        class _FakeStartupInfo:
+            def __init__(self) -> None:
+                self.dwFlags = 0
+                self.wShowWindow = 0
+
+        fake_startf_useshowwindow = 0x00000001
+
         # Act
-        with patch("sys.platform", "win32"):
+        with (
+            patch("sys.platform", "win32"),
+            patch("subprocess.STARTUPINFO", _FakeStartupInfo, create=True),
+            patch(
+                "subprocess.STARTF_USESHOWWINDOW",
+                fake_startf_useshowwindow,
+                create=True,
+            ),
+        ):
             runner.run(["dummy_cmd"], timeout=5.0)
 
         # Assert
@@ -106,7 +121,7 @@ class TestSilentProcessRunner:
         startupinfo = kwargs["startupinfo"]
         assert startupinfo is not None
         assert startupinfo.wShowWindow == WIN32_SW_HIDE
-        assert startupinfo.dwFlags & subprocess.STARTF_USESHOWWINDOW
+        assert startupinfo.dwFlags & fake_startf_useshowwindow
 
     def test_terminate_all_terminates_registered_processes(self) -> None:
         # Arrange

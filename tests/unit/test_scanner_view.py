@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import create_autospec, patch
 from PySide6.QtCore import QEventLoop, Qt, QTimer
 from PySide6.QtWidgets import QApplication, QMessageBox
 
@@ -26,22 +26,27 @@ from src.core.config.models import (
     WorkspacePaths,
 )
 from src.core.config.secrets_store import SecretsStore
+from src.core.matcher.adapters.audiotag_adapter import AudioTagAdapter
+from src.core.matcher.adapters.base import RecognitionQuotaExhaustedError
+from src.core.matcher.adapters.shazam_adapter import ShazamAdapter
 from src.core.matcher.multi_matcher import MultiEngineMatcherService
 from src.core.database.candidate_repository import CandidateRepository
 from src.core.database.catalog_repository import CatalogRepository
 from src.core.database.settings_repository import SettingsRepository
 from src.core.matcher.candidate_reconciler import CandidateReconciler
 from src.core.matcher.local_matcher import LocalMatcherService
+from src.core.process.dependency_doctor import DependencyDoctorService
+from src.core.process.runner import SilentProcessRunner
 from src.ui.views.scanner_view import ScannerView
 from src.ui.workers.matcher_worker import LocalMatcherWorker
 
 
 def _create_mock_repos(tmp_path: Path):
-    mock_candidate_repo = MagicMock(spec=CandidateRepository)
-    mock_catalog_repo = MagicMock(spec=CatalogRepository)
-    mock_matcher_service = MagicMock(spec=LocalMatcherService)
-    mock_reconciler = MagicMock(spec=CandidateReconciler)
-    mock_settings_repo = MagicMock(spec=SettingsRepository)
+    mock_candidate_repo = create_autospec(CandidateRepository, instance=True)
+    mock_catalog_repo = create_autospec(CatalogRepository, instance=True)
+    mock_matcher_service = create_autospec(LocalMatcherService, instance=True)
+    mock_reconciler = create_autospec(CandidateReconciler, instance=True)
+    mock_settings_repo = create_autospec(SettingsRepository, instance=True)
 
     settings = AppSettings(paths=WorkspacePaths.default(tmp_path))
     mock_settings_repo.load.return_value = settings
@@ -283,7 +288,7 @@ def test_scanner_view_match_inspector(qapp: QApplication, tmp_path: Path) -> Non
 
 def test_matcher_worker_lifecycle(tmp_path: Path) -> None:
     """Verify LocalMatcherWorker signals and execution."""
-    mock_service = MagicMock(spec=LocalMatcherService)
+    mock_service = create_autospec(LocalMatcherService, instance=True)
     cand = ScanCandidateRecord(
         id=1,
         file_path=tmp_path / "clip.mp3",
@@ -334,7 +339,7 @@ def test_matcher_worker_lifecycle(tmp_path: Path) -> None:
 
 def test_matcher_worker_cancellation(tmp_path: Path) -> None:
     """Verify LocalMatcherWorker gracefully handles cancellation."""
-    mock_service = MagicMock(spec=LocalMatcherService)
+    mock_service = create_autospec(LocalMatcherService, instance=True)
     cand = ScanCandidateRecord(
         id=1,
         file_path=tmp_path / "clip.mp3",
@@ -382,10 +387,10 @@ def test_main_window_wires_scanner_view(qapp: QApplication, tmp_path: Path) -> N
         settings_repo=settings_repo,
     )
 
-    mock_secrets_store = MagicMock()
+    mock_secrets_store = create_autospec(SecretsStore, instance=True)
     mock_secrets_store.load.return_value = SecretCredentials()
-    mock_doctor_service = MagicMock()
-    mock_runner = MagicMock()
+    mock_doctor_service = create_autospec(DependencyDoctorService, instance=True)
+    mock_runner = create_autospec(SilentProcessRunner, instance=True)
 
     window = MainWindow(
         base_dir=tmp_path,
@@ -462,14 +467,15 @@ def test_scanner_view_missing_databases_and_refresh_button(qapp: QApplication, t
 
 def test_scanner_view_purge_missing_and_delete_selected(qapp: QApplication, tmp_path: Path) -> None:
     """Verify purge_missing_candidates and _delete_selected_candidates call repo and reload table."""
-    cand_repo = MagicMock(spec=CandidateRepository)
-    cat_repo = MagicMock(spec=CatalogRepository)
-    matcher_service = MagicMock(spec=LocalMatcherService)
-    reconciler = MagicMock(spec=CandidateReconciler)
-    settings_repo = MagicMock(spec=SettingsRepository)
+    cand_repo = create_autospec(CandidateRepository, instance=True)
+    cat_repo = create_autospec(CatalogRepository, instance=True)
+    matcher_service = create_autospec(LocalMatcherService, instance=True)
+    reconciler = create_autospec(CandidateReconciler, instance=True)
+    settings_repo = create_autospec(SettingsRepository, instance=True)
 
-    settings = MagicMock()
-    settings.paths.input_dir = tmp_path
+    settings = AppSettings(
+        paths=replace(WorkspacePaths.default(tmp_path), input_dir=tmp_path)
+    )
     settings_repo.load.return_value = settings
 
     cand1 = ScanCandidateRecord(
@@ -523,7 +529,7 @@ def test_scanner_view_engine_checkboxes_and_credential_badges(qapp: QApplication
     cand_repo.list_candidates.return_value = []
     cat_repo.list_entries.return_value = []
 
-    mock_secrets_store = MagicMock(spec=SecretsStore)
+    mock_secrets_store = create_autospec(SecretsStore, instance=True)
 
     # 1. Missing credentials: both AcoustID and AudioTag disabled with Key Missing badge
     mock_secrets_store.load.return_value = SecretCredentials()
@@ -571,18 +577,55 @@ def test_scanner_view_engine_checkboxes_and_credential_badges(qapp: QApplication
         ENGINE_NAME_AUDIOTAG,
     )
 
-    # 3. AudioTag quota exhausted
-    mock_multi = MagicMock(spec=MultiEngineMatcherService)
-    mock_adapter = MagicMock()
-    mock_adapter.engine_name = ENGINE_NAME_AUDIOTAG
-    mock_adapter.quota_exhausted = True
-    mock_multi.cloud_adapters = (mock_adapter,)
+    # 3. Other cloud adapters without AudioTag exhaustion leave AudioTag enabled
+    mock_multi = create_autospec(MultiEngineMatcherService, instance=True)
+    mock_shazam = create_autospec(ShazamAdapter, instance=True)
+    mock_shazam.engine_name = ENGINE_NAME_SHAZAM
+    mock_multi.cloud_adapters = (mock_shazam,)
     view._multi_matcher = mock_multi
+    view.refresh_credential_status()
+    assert view._cb_engine_audiotag.isEnabled() is True
+    assert view._badge_audiotag.text() == "Configured"
+
+    # 4. AudioTag quota exhausted via strict autospec (ensuring typo attribute raises AttributeError)
+    mock_adapter = create_autospec(AudioTagAdapter, instance=True)
+    mock_adapter.engine_name = ENGINE_NAME_AUDIOTAG
+    mock_adapter.is_quota_exhausted = True
+    try:
+        _ = mock_adapter.quota_exhausted
+    except AttributeError:
+        pass
+    else:
+        raise AssertionError("Expected create_autospec(AudioTagAdapter) to reject typo attribute 'quota_exhausted'")
+
+    mock_multi.cloud_adapters = (mock_adapter,)
     view.refresh_credential_status()
 
     assert view._cb_engine_audiotag.isEnabled() is False
     assert view._cb_engine_audiotag.isChecked() is False
     assert view._badge_audiotag.text() == "Quota Exhausted"
+    assert ENGINE_NAME_AUDIOTAG not in view.get_enabled_engines()
+
+    # 5. Concrete AudioTagAdapter whose circuit breaker is tripped
+    real_adapter = AudioTagAdapter(api_key="audiotag-456")
+    assert real_adapter.is_quota_exhausted is False
+    mock_multi.cloud_adapters = (real_adapter,)
+    view.refresh_credential_status()
+    assert view._cb_engine_audiotag.isEnabled() is True
+    assert view._badge_audiotag.text() == "Configured"
+
+    try:
+        real_adapter._classify_error_and_raise("Insufficient credit balance")
+    except RecognitionQuotaExhaustedError:
+        pass
+    assert real_adapter.is_quota_exhausted is True
+
+    view.refresh_credential_status()
+    assert view._cb_engine_audiotag.isEnabled() is False
+    assert view._cb_engine_audiotag.isChecked() is False
+    assert view._badge_audiotag.text() == "Quota Exhausted"
+    assert "exhausted" in view._cb_engine_audiotag.toolTip().lower()
+    assert ENGINE_NAME_AUDIOTAG not in view.get_enabled_engines()
 
 
 def test_scanner_view_start_scan_guards(qapp: QApplication, tmp_path: Path) -> None:
@@ -598,7 +641,7 @@ def test_scanner_view_start_scan_guards(qapp: QApplication, tmp_path: Path) -> N
         settings_repo,
     ) = _create_mock_repos(tmp_path)
 
-    mock_matcher_service = MagicMock(spec=MultiEngineMatcherService)
+    mock_matcher_service = create_autospec(MultiEngineMatcherService, instance=True)
     dummy_res = MultiEngineCandidateResult(
         candidate_path=tmp_path / "song.mp3",
         candidate_id=1,
@@ -894,7 +937,7 @@ def test_scanner_view_variation_progress_does_not_cancel_worker(qapp: QApplicati
     cand_repo.list_candidates.return_value = [cand]
     cat_repo.list_entries.return_value = []
 
-    mock_multi = MagicMock(spec=MultiEngineMatcherService)
+    mock_multi = create_autospec(MultiEngineMatcherService, instance=True)
     gate = threading.Event()
 
     async def _gated_var_match(candidate, options, on_variation_started=None, **kwargs):

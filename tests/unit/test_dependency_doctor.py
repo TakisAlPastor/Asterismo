@@ -50,8 +50,11 @@ class TestBinaryLocator:
         # Arrange
         bin_dir = tmp_path / "bin"
         bin_dir.mkdir()
-        fake_ffmpeg = bin_dir / "ffmpeg.exe"
-        fake_ffmpeg.write_text("fake binary")
+        exe_name = "ffmpeg.exe" if sys.platform == "win32" else "ffmpeg"
+        fake_ffmpeg = bin_dir / exe_name
+        fake_ffmpeg.write_text("#!/bin/sh\necho fake\n", encoding="utf-8")
+        if sys.platform != "win32":
+            fake_ffmpeg.chmod(0o755)
 
         locator = BinaryLocator(bin_dir=bin_dir)
 
@@ -66,15 +69,23 @@ class TestBinaryLocator:
         # Arrange
         bin_dir = tmp_path / "bin"
         bin_dir.mkdir()
+        sys_dir = tmp_path / "sysbin"
+        sys_dir.mkdir()
+        exe_name = "tool.exe" if sys.platform == "win32" else "tool"
+        fake_sys_tool = sys_dir / exe_name
+        fake_sys_tool.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+        if sys.platform != "win32":
+            fake_sys_tool.chmod(0o755)
+
         locator = BinaryLocator(bin_dir=bin_dir)
 
         # Act
-        with patch("shutil.which", return_value=r"C:\Windows\System32\cmd.exe"):
-            found = locator.locate("cmd")
+        with patch("shutil.which", return_value=str(fake_sys_tool)):
+            found = locator.locate("tool")
 
         # Assert
         assert found is not None
-        assert found == Path(r"C:\Windows\System32\cmd.exe").resolve()
+        assert found == fake_sys_tool.resolve()
 
     def test_returns_none_when_binary_not_found(self, tmp_path: Path) -> None:
         # Arrange
@@ -86,6 +97,19 @@ class TestBinaryLocator:
 
         # Assert
         assert found is None
+
+    def test_skip_if_missing_binaries_skips_when_unavailable(self, tmp_path: Path) -> None:
+        from tests.conftest import skip_if_missing_binaries
+
+        locator = BinaryLocator(bin_dir=tmp_path / "bin")
+
+        with patch.object(locator, "locate", return_value=None):
+            with pytest.raises(pytest.skip.Exception, match="ffmpeg"):
+                skip_if_missing_binaries(DEP_KEY_FFMPEG, locator=locator)
+
+        present_path = tmp_path / "ffmpeg"
+        with patch.object(locator, "locate", return_value=present_path):
+            skip_if_missing_binaries(DEP_KEY_FFMPEG, locator=locator)
 
 
 class TestAudfprintIntegrityAndCompatibility:
@@ -426,21 +450,70 @@ class TestDependencyDoctorService:
             (af_dir / req_file).write_text("# empty stub", encoding="utf-8")
         assert incomplete_doctor.check_audfprint().state == DependencyState.BROKEN
 
-        # 4. Integrity markers present, but `--version` probe fails -> BROKEN
+        # 4. Integrity markers present, verify `--version` probe exit codes and exceptions
         for req_file in AUDFPRINT_REQUIRED_FILES:
-            markers = AUDFPRINT_INTEGRITY_MARKERS.get(req_file, ())
-            content = "\n".join(markers) if markers else "# valid"
+            marker = AUDFPRINT_INTEGRITY_MARKERS.get(req_file)
+            content = marker if marker else "# valid"
             (af_dir / req_file).write_text(content, encoding="utf-8")
 
+        # 4a. Zero exit code -> OK with extracted version
         with patch.object(
             runner,
             "run",
             return_value=ProcessResult(
-                returncode=1, stdout="", stderr="ImportError: broken", command=("python",)),
-        ):
-            probe_failed = incomplete_doctor.check_audfprint()
-        assert probe_failed.state == DependencyState.BROKEN
+                returncode=0, stdout="20150406\n", stderr="", command=("python",)
+            ),
+        ) as mock_run_ok:
+            probe_ok = incomplete_doctor.check_audfprint()
+        mock_run_ok.assert_called_once()
+        assert probe_ok.state == DependencyState.OK
+        assert probe_ok.version == "20150406"
 
-        with patch.object(runner, "run", side_effect=RuntimeError("probe crashed")):
+        # 4b. Non-zero exit code with stderr -> BROKEN with code and stderr
+        with patch.object(
+            runner,
+            "run",
+            return_value=ProcessResult(
+                returncode=1, stdout="", stderr="ImportError: broken", command=("python",)
+            ),
+        ) as mock_run_err:
+            probe_failed = incomplete_doctor.check_audfprint()
+        mock_run_err.assert_called_once()
+        assert probe_failed.state == DependencyState.BROKEN
+        assert "1" in probe_failed.details
+        assert "ImportError: broken" in probe_failed.details
+
+        # 4c. Non-zero exit code with empty stderr -> BROKEN with stdout fallback
+        with patch.object(
+            runner,
+            "run",
+            return_value=ProcessResult(
+                returncode=2, stdout="usage error", stderr="", command=("python",)
+            ),
+        ) as mock_run_stdout:
+            probe_stdout_err = incomplete_doctor.check_audfprint()
+        mock_run_stdout.assert_called_once()
+        assert probe_stdout_err.state == DependencyState.BROKEN
+        assert "2" in probe_stdout_err.details
+        assert "usage error" in probe_stdout_err.details
+
+        # 4d. Non-zero exit code with empty stderr and stdout -> BROKEN with non-empty details
+        with patch.object(
+            runner,
+            "run",
+            return_value=ProcessResult(
+                returncode=3, stdout="", stderr="", command=("python",)
+            ),
+        ) as mock_run_empty:
+            probe_empty_err = incomplete_doctor.check_audfprint()
+        mock_run_empty.assert_called_once()
+        assert probe_empty_err.state == DependencyState.BROKEN
+        assert "3" in probe_empty_err.details
+        assert probe_empty_err.details.strip() != ""
+
+        # 4e. Subprocess exception -> BROKEN
+        with patch.object(runner, "run", side_effect=RuntimeError("probe crashed")) as mock_run_exc:
             probe_crashed = incomplete_doctor.check_audfprint()
+        mock_run_exc.assert_called_once()
         assert probe_crashed.state == DependencyState.BROKEN
+        assert "probe crashed" in probe_crashed.details

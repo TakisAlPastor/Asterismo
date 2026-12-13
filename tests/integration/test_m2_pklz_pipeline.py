@@ -60,12 +60,12 @@ def _create_synthetic_wav(path: Path, duration_sec: float, freq_hz: float = 440.
     return path
 
 
-def test_real_audio_splitter_pipeline(tmp_path: Path) -> None:
+def test_real_audio_splitter_pipeline(
+    tmp_path: Path,
+    require_ffmpeg_and_ffprobe: None,
+) -> None:
     """Verify real ffprobe and ffmpeg slicing on synthetic audio."""
     locator = BinaryLocator()
-    if locator.locate(DEP_KEY_FFMPEG) is None or locator.locate(DEP_KEY_FFPROBE) is None:
-        pytest.skip("ffmpeg and/or ffprobe not available in test environment")
-
     runner = SilentProcessRunner()
     splitter = AudioSplitterService(runner=runner, locator=locator)
 
@@ -100,6 +100,7 @@ def test_real_audio_splitter_pipeline(tmp_path: Path) -> None:
 def test_real_fingerprint_builder_inprocess_and_catalog(
     tmp_path: Path,
     test_db_manager: DatabaseManager,
+    require_ffmpeg: None,
 ) -> None:
     """Verify in-process .pklz building, landmark extraction, and SQLite registration."""
     locator = BinaryLocator()
@@ -159,6 +160,7 @@ def test_real_fingerprint_builder_inprocess_and_catalog(
 def test_real_fingerprint_builder_multipart_subprocess(
     tmp_path: Path,
     test_db_manager: DatabaseManager,
+    require_ffmpeg: None,
 ) -> None:
     """Verify multi-part subprocess audfprint execution and newmerge combining."""
     locator = BinaryLocator()

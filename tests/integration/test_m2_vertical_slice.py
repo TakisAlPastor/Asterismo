@@ -142,7 +142,11 @@ def test_m2_harvester_view_queue_crud(qapp: QApplication, tmp_path: Path) -> Non
     assert len(lines) == 2
 
 
-def test_m2_harvester_view_end_to_end_queue_run(qapp: QApplication, tmp_path: Path) -> None:
+def test_m2_harvester_view_end_to_end_queue_run(
+    qapp: QApplication,
+    tmp_path: Path,
+    require_ffmpeg_and_ffprobe: None,
+) -> None:
     """Verify queue run: URL -> discovery -> download -> audio split -> .pklz build -> catalog."""
     # 1. Prepare synthetic audio files
     audio_1 = _generate_synthetic_wav(
@@ -211,7 +215,11 @@ def test_m2_harvester_view_end_to_end_queue_run(qapp: QApplication, tmp_path: Pa
     assert not (settings.paths.input_dir / "Fake_Channel").exists()
 
 
-def test_m2_harvester_view_disk_folder_compilation(qapp: QApplication, tmp_path: Path) -> None:
+def test_m2_harvester_view_disk_folder_compilation(
+    qapp: QApplication,
+    tmp_path: Path,
+    require_ffmpeg: None,
+) -> None:
     """Verify 'Audio on Disk' compilation card builds .pklz directly from local directory."""
     # 1. Create a directory with synthetic audio files
     source_dir = tmp_path / "local_albums"
@@ -284,7 +292,11 @@ def test_m2_harvester_view_options_persistence(qapp: QApplication, tmp_path: Pat
     window.close()
 
 
-def test_m2_harvester_worker_qthread_execution(qapp: QApplication, tmp_path: Path) -> None:
+def test_m2_harvester_worker_qthread_execution(
+    qapp: QApplication,
+    tmp_path: Path,
+    require_ffmpeg_and_ffprobe: None,
+) -> None:
     """Verify HarvesterWorker runs in a dedicated QThread without SQLite thread-affinity errors."""
     audio_track = _generate_synthetic_wav(
         tmp_path / "track.wav", duration_sec=2.0)

@@ -162,16 +162,24 @@ class DependencyDoctorService:
                 [sys.executable, str(audfprint_py), "--version"],
                 timeout=AUDFPRINT_PROBE_TIMEOUT_SEC,
             )
-            # audfprint --version prints version or docopt string
-            ver_text = (result.stdout or result.stderr).strip()
-            first_line = ver_text.splitlines(
-            )[0] if ver_text else "audfprint vendored"
+            if result.is_success or result.returncode == 0:
+                # audfprint --version prints version or docopt string
+                ver_text = (result.stdout or result.stderr).strip()
+                first_line = ver_text.splitlines(
+                )[0] if ver_text else "audfprint vendored"
+                return DependencyStatus(
+                    name=DEP_KEY_AUDFPRINT,
+                    state=DependencyState.OK,
+                    path=self._audfprint_dir,
+                    version=first_line,
+                    details="Vendored and patched successfully",
+                )
+            err_detail = (result.stderr or result.stdout).strip() or "no error output"
             return DependencyStatus(
                 name=DEP_KEY_AUDFPRINT,
-                state=DependencyState.OK,
+                state=DependencyState.BROKEN,
                 path=self._audfprint_dir,
-                version=first_line,
-                details="Vendored and patched successfully",
+                details=f"Probe exited with code {result.returncode}: {err_detail}",
             )
         except Exception as exc:
             return DependencyStatus(
