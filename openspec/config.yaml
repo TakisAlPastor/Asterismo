@@ -1,0 +1,31 @@
+schema: spec-driven
+
+context: |
+  Write all OpenSpec artifacts in English.
+  Maintain cross-platform compatibility across Windows, Linux, and macOS (paths, subprocesses, binary lookup, PyInstaller packaging), keeping platform-specific handling simple and practical.
+  Keep src/core strictly decoupled from PySide6 and UI concerns.
+  Route user-facing UI strings through a centralized layer ready for i18n; never hardcode or log secrets/API keys.
+  Do not modify vendored audfprint internals under src/core/fingerprinter/audfprint unless strictly justified.
+
+rules:
+  proposal:
+    - Keep proposals under 500 words
+    - Explicitly state non-goals and key risks
+  specs:
+    - Use Given/When/Then scenarios for acceptance criteria
+    - Cover error states, edge cases, and Windows/Linux/macOS behavioral differences
+  design:
+    - Document SQLite schema migrations with backwards-compatibility and rollback notes when applicable
+    - Address Qt worker/threading boundaries and PyInstaller packaging impact when applicable
+  tasks:
+    - Keep tasks small, ordered, and independently verifiable
+    - Pair implementation tasks with unit/integration tests following TDD
+
+operations:
+  apply:
+    guidance:
+      - Follow TDD (test-first) and keep edits strictly scoped to the active task
+      - Run pytest on relevant tests before marking a task complete, and the full suite before finishing
+  archive:
+    guidance:
+      - Summarize what shipped, test results, and any follow-up work before archiving
