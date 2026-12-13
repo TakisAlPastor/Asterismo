@@ -1,0 +1,617 @@
+"""Unit tests for safe .pklz deserialization and HashTable unpickling hardening."""
+
+from __future__ import annotations
+
+import gzip
+import io
+import logging
+import pickle
+import warnings
+from pathlib import Path
+from unittest.mock import patch
+
+import numpy as np
+import pytest
+
+from src.core.config.constants import (
+    MEMORY_DB_TARGET,
+    NUMPY_CORE_LEGACY_PREFIX,
+    NUMPY_CORE_MODERN_PREFIX,
+)
+from src.core.config.models import MatchOptions
+from src.core.database.candidate_repository import CandidateRepository
+from src.core.database.catalog_repository import CatalogRepository
+from src.core.database.connection import DatabaseManager
+from src.core.database.migrations import ALL_MIGRATIONS, MigrationManager
+from src.core.fingerprinter.audfprint import hash_table as pkg_hash_table
+from src.core.fingerprinter.builder import (
+    FingerprintBuilderError,
+    FingerprintBuilderService,
+    ensure_audfprint_importable,
+)
+from src.core.fingerprinter.catalog_service import (
+    CatalogService,
+    CatalogServiceError,
+)
+from src.core.matcher.local_matcher import (
+    LocalMatcherError,
+    LocalMatcherService,
+)
+from src.core.process.binary_locator import BinaryLocator
+from src.core.process.runner import SilentProcessRunner
+
+
+def _write_gzip_bytes(path: Path, payload: bytes) -> Path:
+    """Write raw pickle bytes into a gzip-compressed .pklz file."""
+    with gzip.open(path, "wb") as fh:
+        fh.write(payload)
+    return path
+
+
+def _make_populated_hash_table(module_obj: object) -> object:
+    """Create a small populated HashTable instance for round-trip tests."""
+    ht = module_obj.HashTable(hashbits=6, depth=4, maxtime=1024)
+    ht.store("Track Alpha", [(10, 12), (25, 33), (40, 5)])
+    ht.store("Track Beta", [(5, 12), (18, 44)])
+    ht.params["samplerate"] = 11025
+    return ht
+
+
+def _global_reduce_payload(module: str, name: str, arg: str = "echo blocked") -> bytes:
+    """Build a protocol-0 pickle stream that invokes module.name(arg) via REDUCE."""
+    return f"c{module}\n{name}\n(V{arg}\ntR.".encode("ascii")
+
+
+def _newobj_with_args_payload(module: str, name: str, arg: str = "/nonexistent.pklz") -> bytes:
+    """Build a protocol-2 pickle stream invoking NEWOBJ with positional args."""
+    return b"\x80\x02" + f"c{module}\n{name}\n(V{arg}\nt".encode("ascii") + b"\x81."
+
+
+def _newobj_ex_with_kwargs_payload(module: str, name: str) -> bytes:
+    """Build a protocol-4 pickle stream invoking NEWOBJ_EX with keyword args."""
+    # PROTO 4, SHORT_BINUNICODE module, SHORT_BINUNICODE name, STACK_GLOBAL,
+    # EMPTY_TUPLE, EMPTY_DICT, SHORT_BINUNICODE 'hashbits', BININT1 30, SETITEM,
+    # NEWOBJ_EX, STOP
+    mod_b = module.encode("utf-8")
+    name_b = name.encode("utf-8")
+    key_b = b"hashbits"
+    return (
+        b"\x80\x04"
+        + b"\x8c" + bytes([len(mod_b)]) + mod_b
+        + b"\x8c" + bytes([len(name_b)]) + name_b
+        + b"\x93"  # STACK_GLOBAL
+        + b")"     # EMPTY_TUPLE
+        + b"}"     # EMPTY_DICT
+        + b"\x8c" + bytes([len(key_b)]) + key_b
+        + b"K\x1e" # BININT1 30
+        + b"s"     # SETITEM
+        + b"\x92"  # NEWOBJ_EX
+        + b"."     # STOP
+    )
+
+
+def _reconstructor_hashtable_base_payload(state: str | None) -> bytes:
+    """Build a protocol-0 stream calling copy_reg._reconstructor(HashTable, HashTable, state)."""
+    state_op = "N" if state is None else f"V{state}\n"
+    return (
+        "ccopy_reg\n_reconstructor\n"
+        "(chash_table\nHashTable\n"
+        "chash_table\nHashTable\n"
+        f"{state_op}"
+        "tR."
+    ).encode("ascii")
+
+
+def _empty_hashtable_shell_payload() -> bytes:
+    """Build a protocol-2 stream creating an unpopulated HashTable shell via NEWOBJ."""
+    return b"\x80\x02chash_table\nHashTable\n)\x81."
+
+
+def _partial_hashtable_shell_payload(state_dict: dict) -> bytes:
+    """Build a protocol-2 stream creating a HashTable shell with a custom __dict__."""
+    # NEWOBJ with empty args, then push pickled state_dict (strip PROTO 2 and STOP), then BUILD
+    dict_bytes = pickle.dumps(state_dict, protocol=2)
+    assert dict_bytes.startswith(b"\x80\x02") and dict_bytes.endswith(b".")
+    dict_body = dict_bytes[2:-1]
+    return b"\x80\x02chash_table\nHashTable\n)\x81" + dict_body + b"b."
+
+
+class TestUnpicklerAllowlistSecurity:
+    """Verify _NumpyCoreCompatUnpickler blocks disallowed globals and constructor abuse."""
+
+    @pytest.mark.parametrize(
+        ("module", "name"),
+        [
+            ("os", "system"),
+            ("posix", "system"),
+            ("nt", "system"),
+            ("subprocess", "Popen"),
+            ("builtins", "eval"),
+            ("builtins", "getattr"),
+        ],
+    )
+    def test_disallowed_globals_rejected_without_execution(
+        self,
+        tmp_path: Path,
+        module: str,
+        name: str,
+    ) -> None:
+        payload = _global_reduce_payload(module, name)
+        pklz_path = _write_gzip_bytes(tmp_path / f"malicious_{module}_{name}.pklz", payload)
+
+        with patch("os.system", side_effect=AssertionError("os.system executed")):
+            with patch("subprocess.Popen", side_effect=AssertionError("Popen executed")):
+                with pytest.raises(pickle.UnpicklingError, match="Disallowed pickle global"):
+                    pkg_hash_table._NumpyCoreCompatUnpickler(io.BytesIO(payload)).load()
+
+                ht = pkg_hash_table.HashTable(hashbits=4, depth=2, maxtime=64)
+                with pytest.raises(pickle.UnpicklingError, match="Disallowed pickle global"):
+                    ht.load_pkl(str(pklz_path))
+
+    def test_crafted_reduce_attempting_hashtable_init_is_rejected(self, tmp_path: Path) -> None:
+        payload = _global_reduce_payload("hash_table", "HashTable", arg="/nonexistent/evil.pklz")
+        pklz_path = _write_gzip_bytes(tmp_path / "reduce_ht.pklz", payload)
+
+        ht = pkg_hash_table.HashTable(hashbits=4, depth=2, maxtime=64)
+        with patch.object(
+            pkg_hash_table.HashTable,
+            "__init__",
+            side_effect=AssertionError("HashTable.__init__ must not run during unpickling"),
+        ):
+            with pytest.raises(pickle.UnpicklingError):
+                ht.load_pkl(str(pklz_path))
+
+    def test_crafted_newobj_with_args_is_rejected(self, tmp_path: Path) -> None:
+        payload = _newobj_with_args_payload("hash_table", "HashTable", arg="/nonexistent/evil.pklz")
+        pklz_path = _write_gzip_bytes(tmp_path / "newobj_args_ht.pklz", payload)
+
+        ht = pkg_hash_table.HashTable(hashbits=4, depth=2, maxtime=64)
+        with patch.object(
+            pkg_hash_table.HashTable,
+            "__init__",
+            side_effect=AssertionError("HashTable.__init__ must not run during unpickling"),
+        ):
+            with pytest.raises(pickle.UnpicklingError):
+                ht.load_pkl(str(pklz_path))
+
+    def test_crafted_newobj_ex_with_kwargs_is_rejected(self, tmp_path: Path) -> None:
+        payload = _newobj_ex_with_kwargs_payload("hash_table", "HashTable")
+        pklz_path = _write_gzip_bytes(tmp_path / "newobj_ex_ht.pklz", payload)
+
+        ht = pkg_hash_table.HashTable(hashbits=4, depth=2, maxtime=64)
+        with pytest.raises(pickle.UnpicklingError):
+            ht.load_pkl(str(pklz_path))
+
+    @pytest.mark.parametrize("state", ["/nonexistent/evil.pklz", None])
+    def test_crafted_copy_reg_reconstructor_with_hashtable_base_is_rejected(
+        self,
+        tmp_path: Path,
+        state: str | None,
+    ) -> None:
+        payload = _reconstructor_hashtable_base_payload(state)
+        pklz_path = _write_gzip_bytes(tmp_path / "reconstructor_ht.pklz", payload)
+
+        ht = pkg_hash_table.HashTable(hashbits=4, depth=2, maxtime=64)
+        with patch.object(
+            pkg_hash_table.HashTable,
+            "__init__",
+            side_effect=AssertionError("HashTable.__init__ must not run during unpickling"),
+        ):
+            with pytest.raises(pickle.UnpicklingError):
+                ht.load_pkl(str(pklz_path))
+
+
+class TestLoadPklPreMutationValidation:
+    """Verify HashTable.load_pkl rejects non-HashTable roots and incomplete shells safely."""
+
+    @pytest.mark.parametrize(
+        "root_obj",
+        [
+            {"not": "a hash table"},
+            np.zeros((2, 2), dtype=np.uint32),
+            ["list", "root"],
+        ],
+    )
+    def test_non_hashtable_root_rejected_without_mutating_self(
+        self,
+        tmp_path: Path,
+        root_obj: object,
+    ) -> None:
+        payload = pickle.dumps(root_obj, protocol=4)
+        pklz_path = _write_gzip_bytes(tmp_path / "non_ht_root.pklz", payload)
+
+        ht = pkg_hash_table.HashTable(hashbits=5, depth=3, maxtime=128)
+        ht.store("Original Track", [(1, 2)])
+        ht.params["origin"] = "sentinel"
+
+        with pytest.raises(pickle.UnpicklingError):
+            ht.load_pkl(str(pklz_path))
+
+        assert ht.hashbits == 5
+        assert ht.depth == 3
+        assert ht.names == ["Original Track"]
+        assert ht.params == {"origin": "sentinel"}
+
+    def test_empty_hashtable_shell_rejected_without_mutating_self(self, tmp_path: Path) -> None:
+        pklz_path = _write_gzip_bytes(tmp_path / "empty_shell.pklz", _empty_hashtable_shell_payload())
+
+        ht = pkg_hash_table.HashTable(hashbits=5, depth=3, maxtime=128)
+        ht.store("Original Track", [(1, 2)])
+
+        with pytest.raises(pickle.UnpicklingError):
+            ht.load_pkl(str(pklz_path))
+
+        assert ht.hashbits == 5
+        assert ht.depth == 3
+        assert ht.names == ["Original Track"]
+
+    @pytest.mark.parametrize(
+        "mutated_field,bad_value",
+        [
+            ("hashesperid", None),  # missing required attribute
+            ("table", None),        # missing required attribute
+            ("ht_version", True),   # bool must be rejected even though isinstance(True, int)
+            ("params", "not-a-dict"),
+        ],
+    )
+    def test_partial_or_malformed_hashtable_shell_rejected_without_mutating_self(
+        self,
+        tmp_path: Path,
+        mutated_field: str,
+        bad_value: object,
+    ) -> None:
+        valid_state = {
+            "ht_version": pkg_hash_table.HT_VERSION,
+            "params": {"k": "v"},
+            "hashbits": 9,
+            "depth": 7,
+            "maxtimebits": 14,
+            "table": np.zeros((1 << 4, 2), dtype=np.uint32),
+            "counts": np.zeros(1 << 4, dtype=np.int32),
+            "names": ["Partial"],
+            "hashesperid": np.zeros(1, dtype=np.uint32),
+        }
+        if bad_value is None:
+            del valid_state[mutated_field]
+        else:
+            valid_state[mutated_field] = bad_value
+
+        payload = _partial_hashtable_shell_payload(valid_state)
+        pklz_path = _write_gzip_bytes(tmp_path / f"partial_{mutated_field}.pklz", payload)
+
+        ht = pkg_hash_table.HashTable(hashbits=5, depth=3, maxtime=128)
+        ht.store("Original Track", [(1, 2)])
+        ht.params["origin"] = "sentinel"
+
+        with pytest.raises(pickle.UnpicklingError):
+            ht.load_pkl(str(pklz_path))
+
+        # Verify self was NOT partially mutated before validation failed
+        assert ht.hashbits == 5
+        assert ht.depth == 3
+        assert ht.names == ["Original Track"]
+        assert ht.params == {"origin": "sentinel"}
+
+
+class TestValidPklzCompatibility:
+    """Verify valid .pklz archives remain compatible across protocols, NumPy prefixes, and imports."""
+
+    @pytest.mark.parametrize("protocol", [0, 2, 4, 5])
+    def test_valid_hashtable_roundtrip_across_pickle_protocols(
+        self,
+        tmp_path: Path,
+        protocol: int,
+    ) -> None:
+        ensure_audfprint_importable()
+        import hash_table as bare_hash_table  # type: ignore[import-not-found]
+
+        source_ht = _make_populated_hash_table(bare_hash_table)
+        payload = pickle.dumps(source_ht, protocol=protocol)
+        pklz_path = _write_gzip_bytes(tmp_path / f"valid_proto_{protocol}.pklz", payload)
+
+        loaded = pkg_hash_table.HashTable(hashbits=4, depth=2, maxtime=64)
+        loaded.load_pkl(str(pklz_path))
+
+        assert loaded.names == source_ht.names
+        assert loaded.params == source_ht.params
+        assert loaded.ht_version == source_ht.ht_version
+        assert np.array_equal(loaded.table, source_ht.table)
+        assert np.array_equal(loaded.counts, source_ht.counts)
+        assert np.array_equal(loaded.hashesperid, source_ht.hashesperid)
+
+    @pytest.mark.parametrize(
+        "target_prefix",
+        [NUMPY_CORE_LEGACY_PREFIX, NUMPY_CORE_MODERN_PREFIX],
+    )
+    def test_valid_hashtable_with_numpy_1x_and_2x_prefixes_emits_zero_deprecation_warnings(
+        self,
+        tmp_path: Path,
+        target_prefix: str,
+    ) -> None:
+        ensure_audfprint_importable()
+        import hash_table as bare_hash_table  # type: ignore[import-not-found]
+
+        source_ht = _make_populated_hash_table(bare_hash_table)
+        raw = pickle.dumps(source_ht, protocol=2)
+        legacy_b = NUMPY_CORE_LEGACY_PREFIX.encode("ascii")
+        modern_b = NUMPY_CORE_MODERN_PREFIX.encode("ascii")
+
+        if target_prefix == NUMPY_CORE_LEGACY_PREFIX:
+            rewritten = raw.replace(modern_b, legacy_b)
+        else:
+            rewritten = raw.replace(legacy_b, modern_b)
+
+        pklz_path = _write_gzip_bytes(tmp_path / f"numpy_prefix_{target_prefix}.pklz", rewritten)
+        loaded = pkg_hash_table.HashTable(hashbits=4, depth=2, maxtime=64)
+
+        with warnings.catch_warnings(record=True) as recorded:
+            warnings.simplefilter("always", DeprecationWarning)
+            loaded.load_pkl(str(pklz_path))
+
+        numpy_core_warnings = [
+            w for w in recorded
+            if issubclass(w.category, DeprecationWarning)
+            and NUMPY_CORE_LEGACY_PREFIX in str(w.message)
+        ]
+        assert numpy_core_warnings == []
+        assert loaded.names == source_ht.names
+        assert np.array_equal(loaded.table, source_ht.table)
+
+    @pytest.mark.parametrize(
+        "encoded_module",
+        ["hash_table", "src.core.fingerprinter.audfprint.hash_table"],
+    )
+    def test_dual_import_module_identities_load_cleanly_from_both_callers(
+        self,
+        tmp_path: Path,
+        encoded_module: str,
+    ) -> None:
+        ensure_audfprint_importable()
+        import hash_table as bare_hash_table  # type: ignore[import-not-found]
+
+        source_ht = _make_populated_hash_table(bare_hash_table)
+        raw = pickle.dumps(source_ht, protocol=2)
+        if encoded_module != "hash_table":
+            # Rewrite protocol-2 GLOBAL opcode: c<module>\nHashTable\n
+            raw = raw.replace(
+                b"chash_table\nHashTable\n",
+                f"c{encoded_module}\nHashTable\n".encode("ascii"),
+            )
+            assert encoded_module.encode("ascii") in raw
+
+        pklz_path = _write_gzip_bytes(tmp_path / f"dual_{encoded_module.replace('.', '_')}.pklz", raw)
+
+        # Load via bare module caller
+        bare_loaded = bare_hash_table.HashTable(hashbits=4, depth=2, maxtime=64)
+        bare_loaded.load_pkl(str(pklz_path))
+        assert bare_loaded.names == source_ht.names
+        assert np.array_equal(bare_loaded.table, source_ht.table)
+
+        # Load via package module caller
+        pkg_loaded = pkg_hash_table.HashTable(hashbits=4, depth=2, maxtime=64)
+        pkg_loaded.load_pkl(str(pklz_path))
+        assert pkg_loaded.names == source_ht.names
+        assert np.array_equal(pkg_loaded.table, source_ht.table)
+
+
+class _FalsyBytesStream(io.BytesIO):
+    """File-like stream whose truthiness is False to verify `is not None` checks."""
+
+    def __bool__(self) -> bool:
+        return False
+
+
+class TestDeterministicGzipHandleClosure:
+    """Verify HashTable.save() and load_pkl() close gzip handles deterministically."""
+
+    def test_save_closes_gzip_handle_on_success_and_failure(self, tmp_path: Path) -> None:
+        ensure_audfprint_importable()
+        import hash_table as bare_hash_table  # type: ignore[import-not-found]
+
+        ht = _make_populated_hash_table(bare_hash_table)
+        pklz_path = tmp_path / "saved_close.pklz"
+        opened_handles: list[gzip.GzipFile] = []
+        real_gzip_open = bare_hash_table.gzip.open
+
+        def tracking_open(*args, **kwargs):
+            fh = real_gzip_open(*args, **kwargs)
+            opened_handles.append(fh)
+            return fh
+
+        # Success path: handle closed immediately and file readable/unlinkable
+        with patch.object(bare_hash_table.gzip, "open", side_effect=tracking_open):
+            ht.save(str(pklz_path))
+
+        assert len(opened_handles) == 1
+        assert opened_handles[0].closed is True
+
+        # File must be flushed and immediately loadable, then replaceable/unlinkable
+        reloaded = bare_hash_table.HashTable(hashbits=4, depth=2, maxtime=64)
+        reloaded.load_pkl(str(pklz_path))
+        assert reloaded.names == ht.names
+        pklz_path.unlink()
+        assert not pklz_path.exists()
+
+        # Failure path: handle still closed even if pickle.dump raises
+        fail_path = tmp_path / "saved_fail.pklz"
+        with patch.object(bare_hash_table.gzip, "open", side_effect=tracking_open):
+            with patch.object(bare_hash_table.pickle, "dump", side_effect=RuntimeError("dump boom")):
+                with pytest.raises(RuntimeError, match="dump boom"):
+                    ht.save(str(fail_path))
+
+        assert len(opened_handles) == 2
+        assert opened_handles[1].closed is True
+
+    def test_load_pkl_closes_gzip_handle_on_success_and_failure(self, tmp_path: Path) -> None:
+        ensure_audfprint_importable()
+        import hash_table as bare_hash_table  # type: ignore[import-not-found]
+
+        source_ht = _make_populated_hash_table(bare_hash_table)
+        valid_path = _write_gzip_bytes(tmp_path / "valid_close.pklz", pickle.dumps(source_ht, protocol=4))
+        bad_path = _write_gzip_bytes(tmp_path / "bad_close.pklz", _global_reduce_payload("os", "system"))
+
+        opened_handles: list[gzip.GzipFile] = []
+        real_gzip_open = bare_hash_table.gzip.open
+
+        def tracking_open(*args, **kwargs):
+            fh = real_gzip_open(*args, **kwargs)
+            opened_handles.append(fh)
+            return fh
+
+        ht = bare_hash_table.HashTable(hashbits=4, depth=2, maxtime=64)
+        with patch.object(bare_hash_table.gzip, "open", side_effect=tracking_open):
+            ht.load_pkl(str(valid_path))
+        assert len(opened_handles) == 1
+        assert opened_handles[0].closed is True
+
+        with patch.object(bare_hash_table.gzip, "open", side_effect=tracking_open):
+            with pytest.raises(pickle.UnpicklingError):
+                ht.load_pkl(str(bad_path))
+        assert len(opened_handles) == 2
+        assert opened_handles[1].closed is True
+        bad_path.unlink()
+        assert not bad_path.exists()
+
+    def test_caller_supplied_file_object_remains_open_even_when_falsy(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        ensure_audfprint_importable()
+        import hash_table as bare_hash_table  # type: ignore[import-not-found]
+
+        ht = _make_populated_hash_table(bare_hash_table)
+        stream = _FalsyBytesStream()
+        unused_path = str(tmp_path / "unused.pklz")
+
+        ht.save(unused_path, file_object=stream)
+        assert stream.closed is False
+        assert not (tmp_path / "unused.pklz").exists()
+
+        stream.seek(0)
+        loaded = bare_hash_table.HashTable(hashbits=4, depth=2, maxtime=64)
+        loaded.load_pkl(unused_path, file_object=stream)
+        assert stream.closed is False
+        assert loaded.names == ht.names
+        assert np.array_equal(loaded.table, ht.table)
+
+
+class TestPklzConsumerGracefulRejection:
+    """Verify core .pklz consumers translate unpickling rejections into domain errors."""
+
+    def test_fingerprint_builder_inspect_pklz_rejects_crafted_archive(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        bad_pklz = _write_gzip_bytes(
+            tmp_path / "crafted.pklz",
+            _global_reduce_payload("os", "system"),
+        )
+        builder = FingerprintBuilderService(
+            runner=SilentProcessRunner(),
+            locator=BinaryLocator(),
+        )
+
+        with patch("os.system", side_effect=AssertionError("os.system executed")):
+            with pytest.raises(FingerprintBuilderError, match="Disallowed pickle global"):
+                builder.inspect_pklz(bad_pklz, compute_sha256=False)
+
+    def test_catalog_service_reconcile_and_track_names_isolate_crafted_archive(
+        self,
+        tmp_path: Path,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        ensure_audfprint_importable()
+        import hash_table as bare_hash_table  # type: ignore[import-not-found]
+
+        valid_pklz = tmp_path / "valid_pack-1.pklz"
+        ht = _make_populated_hash_table(bare_hash_table)
+        ht.save(str(valid_pklz))
+
+        bad_pklz = _write_gzip_bytes(
+            tmp_path / "malicious_pack-1.pklz",
+            _global_reduce_payload("os", "system"),
+        )
+
+        db = DatabaseManager(MEMORY_DB_TARGET)
+        try:
+            MigrationManager(db, migrations=ALL_MIGRATIONS).apply_all()
+            catalog_service = CatalogService(catalog_repo=CatalogRepository(db))
+
+            with caplog.at_level(logging.WARNING):
+                with patch("os.system", side_effect=AssertionError("os.system executed")):
+                    result = catalog_service.reconcile_directory(tmp_path)
+
+            assert result.discovered_files == 2
+            assert result.new_or_updated == 1
+            assert [p.resolve() for p in result.failed_files] == [bad_pklz.resolve()]
+            entries = catalog_service.list_catalog()
+            assert len(entries) == 1
+            assert entries[0].file_path.resolve() == valid_pklz.resolve()
+            assert any("malicious_pack-1.pklz" in rec.message for rec in caplog.records)
+
+            with patch("os.system", side_effect=AssertionError("os.system executed")):
+                with pytest.raises(CatalogServiceError, match="Disallowed pickle global"):
+                    catalog_service.get_database_track_names(bad_pklz)
+        finally:
+            db.close()
+
+    def test_local_matcher_rejects_crafted_archive_and_continues_candidate_scan(
+        self,
+        tmp_path: Path,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        ensure_audfprint_importable()
+        import hash_table as bare_hash_table  # type: ignore[import-not-found]
+
+        valid_pklz = tmp_path / "valid_db.pklz"
+        ht = bare_hash_table.HashTable(hashbits=8, depth=8)
+        sample_pairs = [(10 + i * 3, 20 + i * 7) for i in range(6)]
+        ht.store("Valid Reference Track", sample_pairs)
+        ht.save(str(valid_pklz))
+
+        bad_pklz = _write_gzip_bytes(
+            tmp_path / "crafted_db.pklz",
+            _global_reduce_payload("os", "system"),
+        )
+        dummy_audio = tmp_path / "candidate.wav"
+        dummy_audio.write_bytes(b"RIFF")
+
+        query_hashes = np.array(sample_pairs, dtype=np.int32)
+
+        db = DatabaseManager(MEMORY_DB_TARGET)
+        try:
+            MigrationManager(db, migrations=ALL_MIGRATIONS).apply_all()
+            candidate_repo = CandidateRepository(db)
+            candidate = candidate_repo.upsert_candidate(
+                dummy_audio,
+                "candidate.wav",
+                "candidate.wav",
+                dummy_audio.stat().st_size,
+            )
+            local_matcher = LocalMatcherService(candidate_repo=candidate_repo)
+
+            with patch("os.system", side_effect=AssertionError("os.system executed")):
+                with pytest.raises(LocalMatcherError, match="Disallowed pickle global"):
+                    local_matcher.match_hashes_against_database(
+                        query_hashes=query_hashes,
+                        database_path=bad_pklz,
+                        candidate_id=1,
+                        min_aligned_hashes=3,
+                    )
+
+            with caplog.at_level(logging.WARNING):
+                with patch("os.system", side_effect=AssertionError("os.system executed")):
+                    with patch.object(local_matcher, "extract_hashes", return_value=query_hashes):
+                        scan_result = local_matcher.match_single_candidate(
+                            candidate=candidate,
+                            target_databases=[bad_pklz, valid_pklz],
+                            options=MatchOptions(min_aligned_hashes=3),
+                            persist=False,
+                        )
+
+            assert scan_result.databases_searched == 2
+            assert len(scan_result.matches) == 1
+            assert scan_result.matches[0].matched_track == "Valid Reference Track"
+            assert any("crafted_db.pklz" in rec.message for rec in caplog.records)
+        finally:
+            db.close()
