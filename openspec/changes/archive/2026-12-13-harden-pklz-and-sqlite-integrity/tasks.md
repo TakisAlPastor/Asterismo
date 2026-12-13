@@ -19,4 +19,4 @@
 
 ## 4. Full Verification
 
-- [ ] 4.1 Run the full test suite (`pytest`, with `QT_QPA_PLATFORM=offscreen` on headless Linux) and confirm all unit and integration tests pass with zero regressions.
+- [x] 4.1 Run the full test suite (`pytest`, with `QT_QPA_PLATFORM=offscreen` on headless Linux) and confirm all unit and integration tests pass with zero regressions.
