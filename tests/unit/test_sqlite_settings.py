@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+import gc
 import json
 from pathlib import Path
 import threading
@@ -716,3 +718,194 @@ class TestAtomicMigrations:
         # Verify multi-statement migrations were split into individual conn.execute() calls
         assert any("CREATE TABLE IF NOT EXISTS harvest_queue" in s for s in executed_sql)
         assert any("CREATE INDEX IF NOT EXISTS idx_pklz_catalog_prefix" in s for s in executed_sql)
+
+
+class TestConnectionLifecycle:
+    """Unit tests for bounded per-thread SQLite connection cleanup and context management."""
+
+    def test_close_thread_connection_releases_only_calling_thread(
+        self, tmp_path: Path
+    ) -> None:
+        """Closing a worker thread's connection decrements count and leaves other threads intact."""
+        db = DatabaseManager(tmp_path / "thread_release.db")
+        try:
+            db.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, val TEXT);")
+            assert db.open_connection_count == 1
+            assert db.is_connected is True
+
+            worker_connected = threading.Event()
+            allow_worker_close = threading.Event()
+            worker_closed = threading.Event()
+            worker_result: list[bool] = []
+            worker_errors: list[Exception] = []
+
+            def worker() -> None:
+                try:
+                    db.execute("INSERT INTO items (val) VALUES (?);", ("from_worker",))
+                    assert db.is_connected is True
+                    worker_connected.set()
+                    allow_worker_close.wait(timeout=5.0)
+                    closed = db.close_thread_connection()
+                    worker_result.append(closed)
+                    assert db.is_connected is False
+                    # Second call on already-closed thread is a safe no-op
+                    assert db.close_thread_connection() is False
+                except Exception as exc:
+                    worker_errors.append(exc)
+                finally:
+                    worker_closed.set()
+
+            thread = threading.Thread(target=worker)
+            thread.start()
+            assert worker_connected.wait(timeout=5.0)
+            assert db.open_connection_count == 2
+
+            allow_worker_close.set()
+            assert worker_closed.wait(timeout=5.0)
+            thread.join(timeout=5.0)
+
+            assert not worker_errors
+            assert worker_result == [True]
+            assert db.open_connection_count == 1
+            # Main thread's connection remains usable
+            row = db.query_one("SELECT val FROM items;")
+            assert row is not None
+            assert row["val"] == "from_worker"
+        finally:
+            db.close()
+        assert db.open_connection_count == 0
+
+    def test_close_thread_connection_rejects_active_transaction(
+        self, tmp_path: Path
+    ) -> None:
+        """Calling close_thread_connection() inside an active transaction raises DatabaseError."""
+        db = DatabaseManager(tmp_path / "mid_tx_close.db")
+        try:
+            db.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, val TEXT);")
+            with db.transaction():
+                db.execute("INSERT INTO items (val) VALUES (?);", ("pending",))
+                with pytest.raises(DatabaseError, match="transaction is active"):
+                    db.close_thread_connection()
+                # Connection must still be alive and tracked inside the transaction
+                assert db.open_connection_count == 1
+                assert db.is_connected is True
+
+            # After transaction commits cleanly, close_thread_connection() succeeds
+            assert db.close_thread_connection() is True
+            assert db.open_connection_count == 0
+            # Re-connecting reads the committed row
+            row = db.query_one("SELECT val FROM items;")
+            assert row is not None
+            assert row["val"] == "pending"
+        finally:
+            db.close()
+
+    def test_close_thread_connection_noop_for_memory_and_unconnected(
+        self, tmp_path: Path
+    ) -> None:
+        """In-memory managers and unconnected threads return False without closing shared state."""
+        mem_db = DatabaseManager(MEMORY_DB_TARGET)
+        try:
+            mem_db.execute("CREATE TABLE t (x INT);")
+            mem_db.execute("INSERT INTO t VALUES (42);")
+            assert mem_db.open_connection_count == 1
+            assert mem_db.close_thread_connection() is False
+            assert mem_db.open_connection_count == 1
+            row = mem_db.query_one("SELECT x FROM t;")
+            assert row is not None and row["x"] == 42
+        finally:
+            mem_db.close()
+
+        file_db = DatabaseManager(tmp_path / "unconnected.db")
+        try:
+            assert file_db.open_connection_count == 0
+            assert file_db.close_thread_connection() is False
+        finally:
+            file_db.close()
+
+    def test_context_manager_closes_all_connections(self, tmp_path: Path) -> None:
+        """DatabaseManager supports with-statement context management and closes on exit."""
+        db_file = tmp_path / "ctx_mgr.db"
+        with DatabaseManager(db_file) as db:
+            db.execute("CREATE TABLE ctx (val TEXT);")
+            db.execute("INSERT INTO ctx VALUES ('ok');")
+            assert db.open_connection_count == 1
+
+        assert db.open_connection_count == 0
+        assert db.is_connected is False
+
+    def test_ephemeral_threads_and_pool_auto_cleanup_connections(
+        self, tmp_path: Path
+    ) -> None:
+        """Short-lived threading.Thread and ThreadPoolExecutor workers release connections on exit."""
+        db = DatabaseManager(tmp_path / "ephemeral_cleanup.db")
+        try:
+            db.execute("CREATE TABLE events (id INTEGER PRIMARY KEY, worker TEXT);")
+            assert db.open_connection_count == 1
+
+            # 1. Short-lived threading.Thread workers
+            def thread_worker(idx: int) -> None:
+                db.execute("INSERT INTO events (worker) VALUES (?);", (f"t-{idx}",))
+
+            threads = [threading.Thread(target=thread_worker, args=(i,)) for i in range(6)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=5.0)
+            threads.clear()
+            gc.collect()
+
+            assert db.open_connection_count == 1
+
+            # 2. ThreadPoolExecutor workers
+            def pool_worker(idx: int) -> None:
+                db.execute("INSERT INTO events (worker) VALUES (?);", (f"p-{idx}",))
+
+            with ThreadPoolExecutor(max_workers=4) as executor:
+                list(executor.map(pool_worker, range(8)))
+            gc.collect()
+
+            assert db.open_connection_count == 1
+            total = db.query_one("SELECT count(*) AS cnt FROM events;")
+            assert total is not None and total["cnt"] == 14
+        finally:
+            db.close()
+        assert db.open_connection_count == 0
+
+    def test_cross_thread_close_is_idempotent(self, tmp_path: Path) -> None:
+        """Calling close() repeatedly from another thread with active worker finalizers is safe."""
+        db = DatabaseManager(tmp_path / "idempotent_close.db")
+        db.execute("CREATE TABLE probe (x INT);")
+
+        worker_ready = threading.Event()
+        release_worker = threading.Event()
+
+        def worker() -> None:
+            db.execute("INSERT INTO probe VALUES (1);")
+            worker_ready.set()
+            release_worker.wait(timeout=5.0)
+
+        t = threading.Thread(target=worker)
+        t.start()
+        assert worker_ready.wait(timeout=5.0)
+        assert db.open_connection_count == 2
+
+        close_errors: list[Exception] = []
+
+        def closer() -> None:
+            try:
+                db.close()
+                db.close()
+            except Exception as exc:
+                close_errors.append(exc)
+
+        c = threading.Thread(target=closer)
+        c.start()
+        c.join(timeout=5.0)
+        assert not close_errors
+        assert db.open_connection_count == 0
+
+        release_worker.set()
+        t.join(timeout=5.0)
+        gc.collect()
+        assert db.open_connection_count == 0
