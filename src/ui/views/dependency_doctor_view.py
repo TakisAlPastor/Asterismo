@@ -40,7 +40,11 @@ from src.ui.theme import (
     LAYOUT_SPACING_STD,
 )
 from src.ui.workers.doctor_worker import DoctorWorker
-from src.ui.workers.lifecycle import is_thread_running, shutdown_qthread
+from src.ui.workers.lifecycle import (
+    finalize_finished_qthread,
+    is_thread_running,
+    shutdown_qthread,
+)
 
 
 class DependencyCard(QFrame):
@@ -248,8 +252,10 @@ class DependencyDoctorView(QWidget):
     @Slot()
     def _on_worker_teardown(self) -> None:
         """Reset worker and thread references once execution terminates."""
+        thread = self._worker_thread
         self._worker = None
         self._worker_thread = None
+        finalize_finished_qthread(thread)
         if not self._shutting_down:
             self._set_actions_enabled(True)
 
@@ -272,7 +278,6 @@ class DependencyDoctorView(QWidget):
         self._worker.check_completed.connect(self.on_check_completed)
         self._worker.finished.connect(self._worker_thread.quit)
         self._worker.finished.connect(self._worker._doctor_worker_cleanup if hasattr(self._worker, "_doctor_worker_cleanup") else self._worker.deleteLater)
-        self._worker_thread.finished.connect(self._worker_thread.deleteLater)
         self._worker_thread.finished.connect(self._on_worker_teardown)
 
         self._worker_thread.start()
@@ -298,7 +303,6 @@ class DependencyDoctorView(QWidget):
         worker.provision_completed.connect(self.on_provision_completed)
         worker.finished.connect(self._worker_thread.quit)
         worker.finished.connect(worker.deleteLater)
-        self._worker_thread.finished.connect(self._worker_thread.deleteLater)
         self._worker_thread.finished.connect(self._on_worker_teardown)
 
         self._worker_thread.start()

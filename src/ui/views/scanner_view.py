@@ -72,7 +72,11 @@ from src.ui.theme import (
     LAYOUT_SPACING_SMALL,
     LAYOUT_SPACING_STD,
 )
-from src.ui.workers.lifecycle import is_thread_running, shutdown_qthread
+from src.ui.workers.lifecycle import (
+    finalize_finished_qthread,
+    is_thread_running,
+    shutdown_qthread,
+)
 from src.ui.workers.matcher_worker import LocalMatcherWorker, MatcherWorker
 
 logger = logging.getLogger(__name__)
@@ -1039,7 +1043,6 @@ class ScannerView(QWidget):
         self._worker.scan_completed.connect(self._on_scan_completed)
         self._worker.finished.connect(self._worker_thread.quit)
         self._worker.finished.connect(self._worker.deleteLater)
-        self._worker_thread.finished.connect(self._worker_thread.deleteLater)
         self._worker_thread.finished.connect(self._on_worker_teardown)
 
         self._worker_thread.start()
@@ -1118,8 +1121,10 @@ class ScannerView(QWidget):
     @Slot()
     def _on_worker_teardown(self) -> None:
         """Restore button states when worker terminates."""
+        thread = self._worker_thread
         self._worker = None
         self._worker_thread = None
+        finalize_finished_qthread(thread)
         self._btn_start_scan.setEnabled(True)
         self._btn_cancel_scan.setEnabled(False)
         self._progress_bar.setVisible(False)

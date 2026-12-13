@@ -45,7 +45,11 @@ from src.ui.theme import (
 )
 from src.core.config.constants import WORKER_SHUTDOWN_TIMEOUT_MS
 from src.ui.workers.harvester_worker import HarvesterWorker
-from src.ui.workers.lifecycle import is_thread_running, shutdown_qthread
+from src.ui.workers.lifecycle import (
+    finalize_finished_qthread,
+    is_thread_running,
+    shutdown_qthread,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -502,8 +506,10 @@ class HarvesterView(QWidget):
     @Slot()
     def _on_worker_teardown(self) -> None:
         """Reset worker and thread references once execution terminates."""
+        thread = self._worker_thread
         self._worker = None
         self._worker_thread = None
+        finalize_finished_qthread(thread)
         self._set_controls_running(False)
 
     @Slot()
@@ -530,7 +536,6 @@ class HarvesterView(QWidget):
         self._worker.error_occurred.connect(self._on_queue_error)
         self._worker.finished.connect(self._worker_thread.quit)
         self._worker.finished.connect(self._worker.deleteLater)
-        self._worker_thread.finished.connect(self._worker_thread.deleteLater)
         self._worker_thread.finished.connect(self._on_worker_teardown)
 
         self._worker_thread.start()
@@ -571,7 +576,6 @@ class HarvesterView(QWidget):
         self._worker.error_occurred.connect(self._on_disk_error)
         self._worker.finished.connect(self._worker_thread.quit)
         self._worker.finished.connect(self._worker.deleteLater)
-        self._worker_thread.finished.connect(self._worker_thread.deleteLater)
         self._worker_thread.finished.connect(self._on_worker_teardown)
 
         self._worker_thread.start()

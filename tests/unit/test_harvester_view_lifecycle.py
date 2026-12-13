@@ -6,6 +6,7 @@ from unittest.mock import MagicMock
 
 from PySide6.QtCore import QEventLoop, QTimer
 from PySide6.QtWidgets import QApplication
+import shiboken6
 
 from src.core.config.models import (
     AppSettings,
@@ -32,6 +33,9 @@ def _wait_for_thread_completion(qapp: QApplication, view_obj: object, timeout_ms
         timer.start(timeout_ms)
         loop.exec()
         timer.stop()
+
+    if thread is not None and shiboken6.isValid(thread):
+        thread.wait(timeout_ms)
 
     qapp.sendPostedEvents()
     qapp.processEvents()

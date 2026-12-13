@@ -7,6 +7,8 @@ from typing import Callable
 from PySide6.QtCore import QObject, QThread
 import shiboken6
 
+from src.core.config.constants import WORKER_SHUTDOWN_TIMEOUT_MS
+
 logger = logging.getLogger(__name__)
 
 # Retains (thread, worker) pairs that did not stop within the shutdown budget
@@ -96,3 +98,31 @@ def shutdown_qthread(
         return True
 
     return False
+
+
+def finalize_finished_qthread(
+    thread: QThread | None,
+    timeout_ms: int = WORKER_SHUTDOWN_TIMEOUT_MS,
+) -> bool:
+    """Join a finished QThread before scheduling deleteLater() to prevent Windows ~QThread aborts.
+
+    On Windows, ``QThread.finished`` can arrive on the main thread while the OS worker
+    thread is still unwinding its epilogue. Calling ``wait()`` first guarantees the
+    underlying thread has completely exited before ``deleteLater()`` destroys ``QThread``.
+    """
+    if thread is None:
+        return True
+    try:
+        if not shiboken6.isValid(thread):
+            return True
+        if not thread.wait(max(0, int(timeout_ms))):
+            logger.warning(
+                "QThread %r did not finish OS teardown within %d ms; skipping deleteLater().",
+                thread,
+                timeout_ms,
+            )
+            return False
+        thread.deleteLater()
+        return True
+    except RuntimeError:
+        return True

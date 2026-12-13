@@ -342,3 +342,32 @@ def test_main_window_cross_view_signal_wiring(qapp: QApplication, tmp_path: Path
         assert catalog_repo.list_entries.called
     finally:
         window.close()
+
+
+def test_finalize_finished_qthread_waits_before_delete_later(qapp: QApplication) -> None:
+    """Verify finalize_finished_qthread joins the OS thread via wait() before calling deleteLater()."""
+    from src.ui.workers.lifecycle import finalize_finished_qthread
+
+    events: list[str] = []
+    thread = QThread()
+
+    with (
+        patch.object(thread, "wait", side_effect=lambda ms=0: (events.append(f"wait:{ms}"), True)[1]),
+        patch.object(thread, "deleteLater", side_effect=lambda: events.append("deleteLater")),
+    ):
+        assert finalize_finished_qthread(thread, timeout_ms=250) is True
+
+    assert events == ["wait:250", "deleteLater"]
+
+    # If wait() returns False, deleteLater() must NOT be called (avoids ~QThread abort)
+    events.clear()
+    with (
+        patch.object(thread, "wait", side_effect=lambda ms=0: (events.append(f"wait:{ms}"), False)[1]),
+        patch.object(thread, "deleteLater", side_effect=lambda: events.append("deleteLater")),
+    ):
+        assert finalize_finished_qthread(thread, timeout_ms=50) is False
+
+    assert events == ["wait:50"]
+    thread.deleteLater()
+    qapp.sendPostedEvents()
+    qapp.processEvents()

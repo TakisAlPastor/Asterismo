@@ -37,7 +37,11 @@ from src.ui.theme import (
 )
 from src.core.config.constants import WORKER_SHUTDOWN_TIMEOUT_MS
 from src.ui.workers.catalog_worker import CatalogWorker
-from src.ui.workers.lifecycle import is_thread_running, shutdown_qthread
+from src.ui.workers.lifecycle import (
+    finalize_finished_qthread,
+    is_thread_running,
+    shutdown_qthread,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -442,7 +446,6 @@ class DatabaseCatalogView(QWidget):
         self._worker.error_occurred.connect(self._on_worker_error)
         self._worker.finished.connect(self._worker_thread.quit)
         self._worker.finished.connect(self._worker.deleteLater)
-        self._worker_thread.finished.connect(self._worker_thread.deleteLater)
         self._worker_thread.finished.connect(self._on_worker_teardown)
 
         self._worker_thread.start()
@@ -485,8 +488,10 @@ class DatabaseCatalogView(QWidget):
     @Slot()
     def _on_worker_teardown(self) -> None:
         """Restore control states after worker thread termination."""
+        thread = self._worker_thread
         self._worker = None
         self._worker_thread = None
+        finalize_finished_qthread(thread)
         self._reconcile_btn.setEnabled(True)
         self._clean_missing_btn.setEnabled(True)
         self._browse_btn.setEnabled(True)
