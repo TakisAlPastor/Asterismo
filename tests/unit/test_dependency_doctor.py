@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import os
 import pickle
 import sys
 import warnings
@@ -153,12 +154,20 @@ class TestBinaryLocator:
         # Even if a Windows PE binary has executable bits (e.g., WSL/NTFS), POSIX must ignore it
         win_fpcalc = bin_dir / "fpcalc.exe"
         win_fpcalc.write_text("MZ", encoding="utf-8")
-        win_fpcalc.chmod(0o755)
 
         # Non-executable POSIX file must also be skipped
         non_exec_ffmpeg = bin_dir / "ffmpeg"
         non_exec_ffmpeg.write_text("#!/bin/sh\n", encoding="utf-8")
-        non_exec_ffmpeg.chmod(0o644)
+
+        executable_paths: set[Path] = {win_fpcalc.resolve()}
+        real_access = os.access
+
+        def _fake_access(path: str | bytes | os.PathLike[str], mode: int) -> bool:
+            if mode == os.X_OK:
+                return Path(os.fsdecode(path)).resolve() in executable_paths
+            return real_access(path, mode)
+
+        monkeypatch.setattr(os, "access", _fake_access)
 
         locator = BinaryLocator(bin_dir=bin_dir)
 
@@ -170,11 +179,34 @@ class TestBinaryLocator:
         # Once an executable POSIX binary exists, both "fpcalc.exe" and "fpcalc" resolve to it
         posix_fpcalc = bin_dir / "fpcalc"
         posix_fpcalc.write_text("#!/bin/sh\n", encoding="utf-8")
-        posix_fpcalc.chmod(0o755)
+        executable_paths.add(posix_fpcalc.resolve())
 
         with patch("shutil.which", return_value=None):
             assert locator.locate("fpcalc.exe") == posix_fpcalc.resolve()
             assert locator.locate("fpcalc") == posix_fpcalc.resolve()
+
+    @pytest.mark.skipif(
+        sys.platform == "win32",
+        reason="NTFS does not enforce POSIX chmod execute bits for os.access(..., os.X_OK).",
+    )
+    def test_posix_real_filesystem_execute_bit_permissions(self, tmp_path: Path) -> None:
+        """Verify real POSIX chmod(0o644)/chmod(0o755) permissions against real os.access."""
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+
+        non_exec_ffmpeg = bin_dir / "ffmpeg"
+        non_exec_ffmpeg.write_text("#!/bin/sh\n", encoding="utf-8")
+        non_exec_ffmpeg.chmod(0o644)
+
+        locator = BinaryLocator(bin_dir=bin_dir)
+
+        with patch("shutil.which", return_value=None):
+            assert locator.locate("ffmpeg") is None
+
+        non_exec_ffmpeg.chmod(0o755)
+
+        with patch("shutil.which", return_value=None):
+            assert locator.locate("ffmpeg") == non_exec_ffmpeg.resolve()
 
     @pytest.mark.parametrize("platform_name", ["win32", "linux"])
     @pytest.mark.parametrize("raw_name", ["", "   ", ".exe", "  .EXE  "])

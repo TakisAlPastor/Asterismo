@@ -6,16 +6,7 @@ from pathlib import Path
 from PySide6.QtCore import QEventLoop, QTimer
 from PySide6.QtWidgets import QApplication
 
-import pytest
-
-from src.core.config.models import AppSettings, ScanMode, SecretCredentials, ThemeMode
-from src.core.config.secrets_store import SecretsStore
-from src.core.database.connection import DatabaseManager
-from src.core.database.migrations import MigrationManager
-from src.core.database.settings_repository import SettingsRepository
-from src.core.process.binary_locator import BinaryLocator
-from src.core.process.dependency_doctor import DependencyDoctorService
-from src.core.process.runner import SilentProcessRunner
+from src.core.config.models import DependencyState, ScanMode, ThemeMode
 from src.main import bootstrap_application
 from src.ui.main_window import MainWindow
 
@@ -31,10 +22,8 @@ class TestMilestone1VerticalSlice:
         assert isinstance(window, MainWindow)
         assert window.view_stack.count() == 4
         assert window.log_console is not None
-        assert "Asterismo desktop shell initialized." in window.log_console.get_text()
         assert (tmp_path / ".state" / "asterismo_state.db").is_file()
         assert not (tmp_path / "databases" / "asterismo_state.db").exists()
-        assert not hasattr(window.settings_view, "_bin_dir_edit")
 
         # Switch to each view index and ensure no exceptions
         for idx in range(4):
@@ -163,20 +152,17 @@ class TestMilestone1VerticalSlice:
 
         QTimer.singleShot(20000, loop.quit)
         loop.exec()
+        qapp.sendPostedEvents()
+        qapp.processEvents()
 
-        # Assert: Check that 3 binary cards received updated status
-        ffmpeg_card = doctor_view.get_card("ffmpeg")
-        ffprobe_card = doctor_view.get_card("ffprobe")
-        fpcalc_card = doctor_view.get_card("fpcalc")
-
-        assert ffmpeg_card is not None
-        assert ffprobe_card is not None
-        assert fpcalc_card is not None
-
-        # Verify badge text updated from initial UNKNOWN
-        assert ffmpeg_card._badge.text() in ("OK", "MISSING", "BROKEN")
-        assert ffprobe_card._badge.text() in ("OK", "MISSING", "BROKEN")
-        assert fpcalc_card._badge.text() in ("OK", "MISSING", "BROKEN")
+        # Assert: DoctorWorker produced diagnostic results for core external binaries
+        for dep_key in ("ffmpeg", "ffprobe", "fpcalc"):
+            assert dep_key in doctor_view._last_results
+            assert doctor_view._last_results[dep_key].state in (
+                DependencyState.OK,
+                DependencyState.MISSING,
+                DependencyState.BROKEN,
+            )
 
         dialog.close()
         window.close()

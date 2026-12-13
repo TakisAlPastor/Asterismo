@@ -49,6 +49,58 @@ class TestSilentProcessRunner:
         assert result.is_success is True
         assert test_unicode in result.stdout
 
+    @patch("subprocess.Popen")
+    def test_spawn_subprocess_injects_utf8_env_overriding_inherited_locale(
+        self, mock_popen: MagicMock
+    ) -> None:
+        """Verify child processes receive UTF-8 env vars even when host env sets a legacy codepage."""
+        runner = SilentProcessRunner()
+        mock_proc = MagicMock()
+        mock_proc.pid = 9998
+        mock_proc.communicate.return_value = ("", "")
+        mock_proc.returncode = 0
+        mock_popen.return_value = mock_proc
+
+        with patch.dict(
+            "os.environ",
+            {"PYTHONUTF8": "0", "PYTHONIOENCODING": "cp1252"},
+            clear=False,
+        ):
+            runner.run(["dummy_cmd"], timeout=5.0)
+
+        mock_popen.assert_called_once()
+        _, kwargs = mock_popen.call_args
+        assert kwargs["env"]["PYTHONUTF8"] == "1"
+        assert kwargs["env"]["PYTHONIOENCODING"] == "utf-8"
+
+    @patch("subprocess.Popen")
+    def test_spawn_subprocess_honors_explicit_caller_env_overrides(
+        self, mock_popen: MagicMock
+    ) -> None:
+        """Verify explicit caller env overrides take precedence over injected UTF-8 defaults."""
+        runner = SilentProcessRunner()
+        mock_proc = MagicMock()
+        mock_proc.pid = 9997
+        mock_proc.communicate.return_value = ("", "")
+        mock_proc.returncode = 0
+        mock_popen.return_value = mock_proc
+
+        runner.run(
+            ["dummy_cmd"],
+            env={
+                "PYTHONUTF8": "0",
+                "PYTHONIOENCODING": "latin-1",
+                "ASTERISMO_TEST_KEY": "custom_value",
+            },
+            timeout=5.0,
+        )
+
+        mock_popen.assert_called_once()
+        _, kwargs = mock_popen.call_args
+        assert kwargs["env"]["PYTHONUTF8"] == "0"
+        assert kwargs["env"]["PYTHONIOENCODING"] == "latin-1"
+        assert kwargs["env"]["ASTERISMO_TEST_KEY"] == "custom_value"
+
     def test_run_captures_stderr_on_nonzero_exit(self) -> None:
         # Arrange
         runner = SilentProcessRunner()

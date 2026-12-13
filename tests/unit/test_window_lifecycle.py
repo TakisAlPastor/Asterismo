@@ -264,3 +264,81 @@ def test_dependency_doctor_dialog_shuts_down_idempotently_without_killing_app_ru
         assert close_ev.isAccepted()
         mock_doc_term.assert_called_once()
         mock_app_term.assert_not_called()
+
+
+def test_main_window_cross_view_signal_wiring(qapp: QApplication, tmp_path: Path) -> None:
+    """Verify MainWindow cross-wires catalog_updated, settings_saved, and tab switching."""
+    from src.core.fingerprinter.catalog_service import CatalogService
+    from src.ui.views.scanner_view import ScannerView
+
+    settings_repo = create_autospec(SettingsRepository, instance=True)
+    settings_repo.load.return_value = AppSettings(
+        paths=WorkspacePaths.default(tmp_path)
+    )
+    secrets_store = create_autospec(SecretsStore, instance=True)
+    secrets_store.load.return_value = SecretCredentials()
+
+    catalog_service = create_autospec(CatalogService, instance=True)
+    catalog_service.list_catalog.return_value = []
+    catalog_service.get_catalog_summary.return_value = {
+        "total_databases": 0,
+        "total_tracks": 0,
+        "total_hashes": 0,
+        "total_size_bytes": 0,
+    }
+
+    candidate_repo = create_autospec(CandidateRepository, instance=True)
+    candidate_repo.list_candidates.return_value = []
+    catalog_repo = create_autospec(CatalogRepository, instance=True)
+    catalog_repo.list_entries.return_value = []
+    matcher_service = create_autospec(LocalMatcherService, instance=True)
+    reconciler = create_autospec(CandidateReconciler, instance=True)
+
+    real_scanner_view = ScannerView(
+        candidate_repo=candidate_repo,
+        catalog_repo=catalog_repo,
+        matcher_service=matcher_service,
+        reconciler=reconciler,
+        settings_repo=settings_repo,
+    )
+
+    window = MainWindow(
+        base_dir=tmp_path,
+        settings_repo=settings_repo,
+        secrets_store=secrets_store,
+        doctor_service=create_autospec(DependencyDoctorService, instance=True),
+        process_runner=create_autospec(SilentProcessRunner, instance=True),
+        catalog_service=catalog_service,
+        scanner_view=real_scanner_view,
+    )
+    try:
+        real_catalog_view = window.catalog_view
+        assert real_catalog_view is not None
+
+        # 1. catalog_updated triggers scanner reload
+        catalog_repo.list_entries.reset_mock()
+        real_catalog_view.catalog_updated.emit()
+        assert catalog_repo.list_entries.called
+
+        # 2. settings_saved updates catalog archive dir and reloads scanner
+        catalog_repo.list_entries.reset_mock()
+        new_db_dir = tmp_path / "new_db_dir"
+        new_settings = AppSettings(
+            paths=replace(WorkspacePaths.default(tmp_path), db_dir=new_db_dir)
+        )
+        with patch.object(
+            real_catalog_view,
+            "set_archive_dir",
+            wraps=real_catalog_view.set_archive_dir,
+        ) as mock_set_archive_dir:
+            window.on_settings_saved(new_settings)
+
+        mock_set_archive_dir.assert_called_once_with(new_db_dir)
+        assert catalog_repo.list_entries.called
+
+        # 3. Switching tabs to Scanner triggers reload
+        catalog_repo.list_entries.reset_mock()
+        window._sidebar.setCurrentRow(2)
+        assert catalog_repo.list_entries.called
+    finally:
+        window.close()

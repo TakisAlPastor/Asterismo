@@ -21,6 +21,9 @@ from typing import Callable, Mapping, Sequence
 from src.core.config.constants import (
     DEFAULT_SUBPROCESS_TIMEOUT_SEC,
     ENCODING_ERROR_POLICY,
+    ENV_PYTHONIOENCODING,
+    ENV_PYTHONUTF8,
+    ENV_PYTHONUTF8_ENABLED,
     STREAM_POLL_INTERVAL_SECONDS,
     UTF8_ENCODING,
     WIN32_CREATE_NO_WINDOW,
@@ -70,6 +73,8 @@ class SilentProcessRunner:
             startupinfo.wShowWindow = WIN32_SW_HIDE
 
         run_env = os.environ.copy()
+        run_env[ENV_PYTHONUTF8] = ENV_PYTHONUTF8_ENABLED
+        run_env[ENV_PYTHONIOENCODING] = UTF8_ENCODING
         if env:
             run_env.update(env)
 
