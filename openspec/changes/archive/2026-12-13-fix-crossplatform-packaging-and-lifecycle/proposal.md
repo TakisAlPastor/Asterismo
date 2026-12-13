@@ -19,7 +19,7 @@ Packaged PyInstaller builds fail at runtime because `asterismo.spec` excludes `s
 - `qt-worker-and-process-lifecycle`: Shared process runner/locator wiring and bounded graceful `QThread` shutdown on window and dialog close.
 
 ### Modified Capabilities
-<!-- None — openspec/specs/ has no existing capability specs. -->
+- `reproducible-dev-and-ci-baseline`: Upgrade packaging spec AST validation to assert `scipy` inclusion, vendored `audfprint` data bundling, complete runtime/internal hidden imports, and cross-platform binary collection now that this change implements them.
 
 ## Non-Goals
 
@@ -35,4 +35,4 @@ Packaged PyInstaller builds fail at runtime because `asterismo.spec` excludes `s
 
 ## Impact
 
-- Affected code: `asterismo.spec`, `src/core/config/constants.py`, `src/core/process/binary_locator.py`, `src/core/process/dependency_doctor.py`, `src/core/fingerprinter/builder.py`, `src/core/matcher/multi_matcher.py`, `src/ui/main_window.py`, `src/ui/views/scanner_view.py`, `src/ui/views/dependency_doctor_view.py`, `src/ui/workers/doctor_worker.py`, and related unit/packaging tests.
+- Affected code: `asterismo.spec`, `src/main.py`, `src/core/config/__init__.py`, `src/core/config/constants.py`, `src/core/process/binary_locator.py`, `src/core/process/dependency_doctor.py`, `src/core/process/runner.py`, `src/core/harvester/audio_splitter.py`, `src/core/fingerprinter/audfprint_runtime.py` (new), `src/core/fingerprinter/builder.py`, `src/core/matcher/local_matcher.py`, `src/core/matcher/multi_matcher.py`, `src/core/synthesizer/variation_synthesizer.py`, `src/ui/main_window.py`, `src/ui/views/harvester_view.py`, `src/ui/views/database_catalog_view.py`, `src/ui/views/scanner_view.py`, `src/ui/views/dependency_doctor_view.py`, `src/ui/workers/doctor_worker.py`, `src/ui/workers/lifecycle.py` (new), and related unit/packaging tests.

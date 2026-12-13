@@ -1,0 +1,266 @@
+"""Unit tests for MainWindow/DependencyDoctorDialog bounded QThread shutdown and runner isolation."""
+from __future__ import annotations
+
+import gc
+import threading
+import time
+from dataclasses import replace
+from pathlib import Path
+from unittest.mock import MagicMock, create_autospec, patch
+
+import pytest
+from PySide6.QtCore import QObject, QThread, Signal
+from PySide6.QtGui import QCloseEvent
+from PySide6.QtWidgets import QApplication
+
+import src.main as main_module
+from src.core.config import WORKER_SHUTDOWN_TIMEOUT_MS
+from src.core.config.models import AppSettings, SecretCredentials, WorkspacePaths
+from src.core.config.secrets_store import SecretsStore
+from src.core.database.candidate_repository import CandidateRepository
+from src.core.database.catalog_repository import CatalogRepository
+from src.core.database.settings_repository import SettingsRepository
+from src.core.matcher.candidate_reconciler import CandidateReconciler
+from src.core.matcher.local_matcher import LocalMatcherService
+from src.core.process.binary_locator import BinaryLocator
+from src.core.process.dependency_doctor import DependencyDoctorService
+from src.core.process.runner import SilentProcessRunner
+from src.ui.main_window import MainWindow
+from src.ui.views.dependency_doctor_view import DependencyDoctorDialog
+from src.ui.workers.lifecycle import _DETACHED_THREADS, is_thread_running, shutdown_qthread
+
+
+class _BlockingWorker(QObject):
+    """Test worker blocking on an event to simulate cooperative or unresponsive QThreads."""
+
+    ping = Signal(str)
+    finished = Signal()
+
+    def __init__(self, release_event: threading.Event) -> None:
+        super().__init__()
+        self._release_event = release_event
+        self.started_event = threading.Event()
+
+    def run(self) -> None:
+        self.started_event.set()
+        self._release_event.wait(timeout=5.0)
+        self.ping.emit("done")
+        self.finished.emit()
+
+
+def test_bootstrap_assigns_isolated_process_runner_to_dependency_doctor(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    """Verify _bootstrap_with_resources gives DependencyDoctorService a dedicated SilentProcessRunner."""
+    app, window, db_manager = main_module._bootstrap_with_resources(base_dir=tmp_path)
+    try:
+        assert window._doctor_service.process_runner is not window._process_runner
+        assert window._doctor_service.binary_locator is window._binary_locator
+    finally:
+        window.close()
+        db_manager.close()
+
+
+def test_main_window_on_settings_saved_updates_shared_binary_locator_bin_dir(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    """Verify MainWindow.on_settings_saved updates both self._binary_locator and distinct doctor locator."""
+    settings_repo = create_autospec(SettingsRepository, instance=True)
+    settings_repo.load.return_value = AppSettings(paths=WorkspacePaths.default(tmp_path))
+    secrets_store = create_autospec(SecretsStore, instance=True)
+    secrets_store.load.return_value = SecretCredentials()
+
+    app_locator = BinaryLocator(bin_dir=tmp_path / "old_app_bin")
+    doctor_locator = BinaryLocator(bin_dir=tmp_path / "old_doc_bin")
+    doctor_service = DependencyDoctorService(
+        binary_locator=doctor_locator,
+        process_runner=SilentProcessRunner(),
+    )
+    window = MainWindow(
+        base_dir=tmp_path,
+        settings_repo=settings_repo,
+        secrets_store=secrets_store,
+        doctor_service=doctor_service,
+        process_runner=SilentProcessRunner(),
+        binary_locator=app_locator,
+    )
+    try:
+        new_bin = tmp_path / "new_bin"
+        new_settings = AppSettings(
+            paths=replace(WorkspacePaths.default(tmp_path), bin_dir=new_bin)
+        )
+        window.on_settings_saved(new_settings)
+        assert app_locator.bin_dir == new_bin.resolve()
+        assert doctor_locator.bin_dir == new_bin.resolve()
+    finally:
+        window.close()
+
+
+def test_main_window_close_event_orders_cancel_terminate_wait_and_terminates_both_runners(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    """Verify MainWindow.closeEvent cancels views before terminate_all() on both runners, then shuts down views."""
+    events: list[str] = []
+
+    settings_repo = create_autospec(SettingsRepository, instance=True)
+    settings_repo.load.return_value = AppSettings(paths=WorkspacePaths.default(tmp_path))
+    secrets_store = create_autospec(SecretsStore, instance=True)
+    secrets_store.load.return_value = SecretCredentials()
+
+    app_runner = SilentProcessRunner()
+    doctor_runner = SilentProcessRunner()
+    doctor_service = DependencyDoctorService(
+        binary_locator=BinaryLocator(bin_dir=tmp_path / "bin"),
+        process_runner=doctor_runner,
+    )
+
+    window = MainWindow(
+        base_dir=tmp_path,
+        settings_repo=settings_repo,
+        secrets_store=secrets_store,
+        doctor_service=doctor_service,
+        process_runner=app_runner,
+    )
+
+    # Attach lightweight view doubles with request_cancel / shutdown_worker hooks
+    for attr_name, label in (
+        ("_harvester_view", "harvester"),
+        ("_catalog_view", "catalog"),
+        ("_scanner_view", "scanner"),
+    ):
+        stub_view = MagicMock()
+        stub_view.request_cancel.side_effect = lambda lbl=label: events.append(f"cancel:{lbl}")
+        stub_view.shutdown_worker.side_effect = lambda timeout_ms, lbl=label: (
+            events.append(f"shutdown:{lbl}:{timeout_ms > 0}") or True
+        )
+        setattr(window, attr_name, stub_view)
+
+    with (
+        patch.object(app_runner, "terminate_all", side_effect=lambda *a, **kw: events.append("term:app")),
+        patch.object(doctor_runner, "terminate_all", side_effect=lambda *a, **kw: events.append("term:doctor")),
+    ):
+        close_ev = QCloseEvent()
+        window.closeEvent(close_ev)
+        assert close_ev.isAccepted()
+
+    # All cancellations must precede subprocess terminations, which precede shutdown_worker waits
+    cancel_indices = [i for i, e in enumerate(events) if e.startswith("cancel:")]
+    term_indices = [i for i, e in enumerate(events) if e.startswith("term:")]
+    shutdown_indices = [i for i, e in enumerate(events) if e.startswith("shutdown:")]
+
+    assert len(cancel_indices) == 3
+    assert len(term_indices) == 2
+    assert len(shutdown_indices) == 3
+    assert max(cancel_indices) < min(term_indices)
+    assert max(term_indices) < min(shutdown_indices)
+    assert all(e.endswith(":True") for e in events if e.startswith("shutdown:"))
+
+
+def test_shutdown_qthread_detaches_unresponsive_thread_without_sigabrt_on_gc(
+    qapp: QApplication,
+) -> None:
+    """Verify unresponsive QThread detaches into _DETACHED_THREADS, disconnects signals, and survives GC."""
+    release = threading.Event()
+    parent_obj = QObject()
+    thread = QThread(parent_obj)
+    worker = _BlockingWorker(release)
+    worker.moveToThread(thread)
+
+    received: list[str] = []
+    thread.started.connect(worker.run)
+    worker.ping.connect(received.append)
+    worker.finished.connect(thread.quit)
+
+    thread.start()
+    assert worker.started_event.wait(timeout=2.0)
+    assert is_thread_running(thread) is True
+
+    disconnected = {"called": False}
+
+    def _disconnect() -> None:
+        disconnected["called"] = True
+        try:
+            worker.ping.disconnect(received.append)
+        except RuntimeError:
+            pass
+
+    stopped = shutdown_qthread(
+        thread,
+        worker,
+        timeout_ms=50,
+        disconnect_signals=_disconnect,
+    )
+    assert stopped is False
+    assert disconnected["called"] is True
+    assert thread.parent() is None
+    assert any(t is thread for t, _ in _DETACHED_THREADS)
+
+    # Deleting parent and forcing GC while thread is still running must NOT abort the process
+    del parent_obj
+    gc.collect()
+
+    # Now let the thread finish and verify _DETACHED_THREADS cleans itself up
+    release.set()
+    assert thread.wait(2000) is True
+    qapp.sendPostedEvents()
+    qapp.processEvents()
+    assert not any(t is thread for t, _ in _DETACHED_THREADS)
+    assert received == []
+
+
+def test_shutdown_qthread_and_is_thread_running_handle_none_and_deleted_wrappers(
+    qapp: QApplication,
+) -> None:
+    """Verify lifecycle helpers safely handle None and already-deleted QThread wrappers."""
+    assert is_thread_running(None) is False
+    assert shutdown_qthread(None, None, timeout_ms=WORKER_SHUTDOWN_TIMEOUT_MS) is True
+
+    thread = QThread()
+    thread.deleteLater()
+    qapp.sendPostedEvents()
+    qapp.processEvents()
+    assert is_thread_running(thread) is False
+    assert shutdown_qthread(thread, None, timeout_ms=100) is True
+
+
+def test_dependency_doctor_dialog_shuts_down_idempotently_without_killing_app_runner(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    """Verify closing/rejecting DependencyDoctorDialog stops DoctorWorker without touching app_runner."""
+    app_runner = SilentProcessRunner()
+    doctor_runner = SilentProcessRunner()
+    doctor_service = DependencyDoctorService(
+        binary_locator=BinaryLocator(bin_dir=tmp_path / "bin"),
+        process_runner=doctor_runner,
+    )
+
+    gate = threading.Event()
+    started = threading.Event()
+
+    def _slow_probe(*args: object, **kwargs: object):
+        started.set()
+        gate.wait(timeout=3.0)
+        from src.core.config.models import DependencyState, DependencyStatus
+        return DependencyStatus(name="ffmpeg", state=DependencyState.OK, details="ok")
+
+    dialog = DependencyDoctorDialog(doctor_service=doctor_service)
+    with (
+        patch.object(app_runner, "terminate_all") as mock_app_term,
+        patch.object(doctor_runner, "terminate_all", side_effect=lambda *a, **kw: gate.set()) as mock_doc_term,
+        patch.object(doctor_service, "check_binary", side_effect=_slow_probe),
+    ):
+        dialog.doctor_view.start_diagnostics()
+        assert started.wait(timeout=2.0)
+
+        # Reject (Escape) triggers teardown once
+        dialog.reject()
+        mock_app_term.assert_not_called()
+        mock_doc_term.assert_called_once()
+        assert dialog.doctor_view._shutting_down is True
+
+        # Subsequent closeEvent is idempotent and does not re-terminate
+        close_ev = QCloseEvent()
+        dialog.closeEvent(close_ev)
+        assert close_ev.isAccepted()
+        mock_doc_term.assert_called_once()
+        mock_app_term.assert_not_called()

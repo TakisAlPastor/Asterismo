@@ -43,7 +43,9 @@ from src.ui.theme import (
     LAYOUT_MARGIN_STD,
     LAYOUT_SPACING_STD,
 )
+from src.core.config.constants import WORKER_SHUTDOWN_TIMEOUT_MS
 from src.ui.workers.harvester_worker import HarvesterWorker
+from src.ui.workers.lifecycle import is_thread_running, shutdown_qthread
 
 logger = logging.getLogger(__name__)
 
@@ -441,7 +443,61 @@ class HarvesterView(QWidget):
 
     def _is_worker_running(self) -> bool:
         """Check if a background worker thread is currently active."""
-        return self._worker_thread is not None and self._worker_thread.isRunning()
+        return is_thread_running(self._worker_thread)
+
+    def request_cancel(self) -> None:
+        """Request cooperative cancellation of any active harvester pipeline."""
+        if self._is_worker_running():
+            self._service.stop()
+
+    def shutdown_worker(self, timeout_ms: int = WORKER_SHUTDOWN_TIMEOUT_MS) -> bool:
+        """Stop active HarvesterWorker thread boundedly before window teardown."""
+        self.request_cancel()
+        thread = self._worker_thread
+        worker = self._worker
+
+        def _disconnect() -> None:
+            if worker is not None:
+                for sig, slot in (
+                    (worker.log_emitted, self.log_requested),
+                    (worker.status_changed, self._status_label.setText),
+                    (worker.progress_updated, self.on_worker_progress),
+                    (worker.task_updated, self.on_worker_task_updated),
+                    (worker.backoff_triggered, self.on_worker_backoff),
+                    (worker.queue_completed, self.on_queue_finished),
+                    (worker.disk_completed, self.on_disk_finished),
+                    (worker.error_occurred, self._on_queue_error),
+                    (worker.error_occurred, self._on_disk_error),
+                ):
+                    try:
+                        sig.disconnect(slot)
+                    except RuntimeError:
+                        pass
+            if thread is not None:
+                try:
+                    thread.finished.disconnect(self._on_worker_teardown)
+                except RuntimeError:
+                    pass
+
+        stopped = shutdown_qthread(
+            thread,
+            worker,
+            timeout_ms=timeout_ms,
+            disconnect_signals=_disconnect,
+        )
+        self._worker = None
+        self._worker_thread = None
+        return stopped
+
+    @Slot(str)
+    def _on_queue_error(self, err: str) -> None:
+        """Emit formatted queue error message to log console."""
+        self.log_requested.emit(f"[X] Harvester Error: {err}")
+
+    @Slot(str)
+    def _on_disk_error(self, err: str) -> None:
+        """Emit formatted disk build error message to log console."""
+        self.log_requested.emit(f"[X] Disk Build Error: {err}")
 
     @Slot()
     def _on_worker_teardown(self) -> None:
@@ -471,8 +527,7 @@ class HarvesterView(QWidget):
         self._worker.task_updated.connect(self.on_worker_task_updated)
         self._worker.backoff_triggered.connect(self.on_worker_backoff)
         self._worker.queue_completed.connect(self.on_queue_finished)
-        self._worker.error_occurred.connect(
-            lambda err: self.log_requested.emit(f"[X] Harvester Error: {err}"))
+        self._worker.error_occurred.connect(self._on_queue_error)
         self._worker.finished.connect(self._worker_thread.quit)
         self._worker.finished.connect(self._worker.deleteLater)
         self._worker_thread.finished.connect(self._worker_thread.deleteLater)
@@ -513,8 +568,7 @@ class HarvesterView(QWidget):
         self._worker.status_changed.connect(self._status_label.setText)
         self._worker.progress_updated.connect(self.on_worker_progress)
         self._worker.disk_completed.connect(self.on_disk_finished)
-        self._worker.error_occurred.connect(
-            lambda err: self.log_requested.emit(f"[X] Disk Build Error: {err}"))
+        self._worker.error_occurred.connect(self._on_disk_error)
         self._worker.finished.connect(self._worker_thread.quit)
         self._worker.finished.connect(self._worker.deleteLater)
         self._worker_thread.finished.connect(self._worker_thread.deleteLater)

@@ -78,20 +78,20 @@ Unit tests SHALL run portably across Windows, Linux, and macOS without Windows-o
 - **WHEN** the same integration tests execute
 - **THEN** they SHALL run to completion and pass without skipping.
 
-### Requirement: Strict Interface-Checked UI Test Doubles and Baseline Packaging Spec Validation
-Scanner view unit tests SHALL use strict interface-checked test doubles (`create_autospec` or concrete instances) so attribute typos fail immediately, and packaging spec tests SHALL validate AST-level invariants against the current baseline `asterismo.spec` contract without blocking on deferred frozen-runtime fixes.
+### Requirement: Strict Interface-Checked UI Test Doubles and Cross-Platform Packaging Spec Validation
+Scanner view unit tests SHALL use strict interface-checked test doubles (`create_autospec` or concrete instances) so attribute typos fail immediately, and packaging spec tests SHALL validate both AST invariants and executed cross-platform `datas`/`binaries` collection for `asterismo.spec`.
 
 #### Scenario: Misspelled collaborator attribute fails immediately under strict autospec
 - **GIVEN** a scanner view unit test mocking a cloud recognition adapter via `create_autospec`
 - **WHEN** test setup or production code accesses a non-existent attribute such as `quota_exhausted` instead of `is_quota_exhausted`
 - **THEN** Python SHALL raise `AttributeError` immediately rather than silently creating a mock attribute.
 
-#### Scenario: Packaging spec AST validation checks structural and baseline runtime invariants
+#### Scenario: Packaging spec AST validation checks structural and runtime invariants
 - **GIVEN** the repository's `asterismo.spec` file
 - **WHEN** packaging spec unit tests parse the spec AST
-- **THEN** they SHALL verify that the `Analysis` entry script resolves to `src/main.py`, all `src.*` entries in `hidden_imports` are deduplicated and resolve to existing modules or packages, core baseline runtime packages (`PySide6`, `numpy`, `httpx`, `shazamio`, `sqlite3`) are not in `excludes`, `pytest` is in `excludes`, and `PYZ`, `EXE` (`console=False`, `name="Asterismo"`), and `COLLECT` targets are present.
+- **THEN** they SHALL verify that the `Analysis` entry script resolves to `src/main.py`, all `src.*` entries in `hidden_imports` are deduplicated and resolve to existing modules or packages, core runtime packages (`PySide6`, `numpy`, `scipy`, `joblib`, `docopt`, `psutil`, `httpx`, `shazamio`, `yt_dlp`, `curl_cffi`, `sqlite3`) are included and not in `excludes`, `pytest` is in `excludes`, and `PYZ`, `EXE` (`console=False`, `name="Asterismo"`), and `COLLECT` targets are present.
 
-#### Scenario: Deferred frozen-runtime assertions remain decoupled from baseline CI
-- **GIVEN** `fix-crossplatform-packaging-and-lifecycle` has not yet been applied to `asterismo.spec`
-- **WHEN** packaging spec unit tests run on the current baseline
-- **THEN** the tests SHALL pass without asserting `scipy` inclusion or vendored `audfprint` data bundling yet.
+#### Scenario: Packaging spec execution tests verify vendored audfprint bundling and OS-specific binary filtering
+- **GIVEN** `asterismo.spec` executed with stub `Analysis`/`PYZ`/`EXE`/`COLLECT` globals against temporary `SPECPATH` fixtures containing `src/core/fingerprinter/audfprint/` (with `.py` files and `__pycache__`) and `bin/` (with Windows `.exe`/`.DLL`, POSIX executables, and versioned `libfoo.so.1.2`/`.dylib` files)
+- **WHEN** packaging spec unit tests run simulating both `win32` and POSIX platforms
+- **THEN** they SHALL verify that vendored `audfprint` `.py` files are bundled into `datas` without `__pycache__`, Windows collects `.exe`/`.dll` case-insensitively, and POSIX excludes `.exe`/`.dll`/`.bat`/`.cmd` while collecting executable tools and `.so*`/`.dylib` libraries.

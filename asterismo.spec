@@ -8,23 +8,44 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import sys
 
 # Resolve project root from PyInstaller's injected SPECPATH or fallback
 block_cipher = None
 spec_root = Path(globals().get("SPECPATH", Path(__file__).parent if "__file__" in globals() else ".")).resolve()
 
-# 1. Collect external binaries (e.g. ffmpeg.exe, fpcalc.exe)
+# 1. Collect external binaries filtered by target OS
 bin_dir = spec_root / "bin"
 binaries = []
 if bin_dir.is_dir():
-    for bin_file in bin_dir.glob("*.exe"):
-        binaries.append((str(bin_file), "bin"))
+    for bin_file in sorted(bin_dir.iterdir()):
+        if not bin_file.is_file():
+            continue
+        suffix_lower = bin_file.suffix.lower()
+        if sys.platform == "win32":
+            if suffix_lower in {".exe", ".dll"}:
+                binaries.append((str(bin_file), "bin"))
+        else:
+            if bin_file.name.startswith("."):
+                continue
+            if suffix_lower in {".exe", ".dll", ".bat", ".cmd"}:
+                continue
+            suffixes_lower = [s.lower() for s in bin_file.suffixes]
+            is_shared_lib = ".so" in suffixes_lower or suffix_lower == ".dylib"
+            if is_shared_lib or os.access(bin_file, os.X_OK):
+                binaries.append((str(bin_file), "bin"))
 
-# 2. Collect assets and data resources
+# 2. Collect assets and vendored audfprint Python source files (excluding __pycache__)
 datas = []
 assets_dir = spec_root / "assets"
 if assets_dir.is_dir():
     datas.append((str(assets_dir), "assets"))
+
+audfprint_dir = spec_root / "src" / "core" / "fingerprinter" / "audfprint"
+if audfprint_dir.is_dir():
+    for py_file in sorted(audfprint_dir.glob("*.py")):
+        if py_file.is_file() and py_file.parent.name != "__pycache__":
+            datas.append((str(py_file), "src/core/fingerprinter/audfprint"))
 
 # 3. Explicit hidden imports for dynamic imports and nested adapters
 hidden_imports = [
@@ -33,10 +54,21 @@ hidden_imports = [
     "PySide6.QtCore",
     "PySide6.QtGui",
     "PySide6.QtWidgets",
-    # Audio recognition & numerical processing
+    # Audio recognition, harvesting & numerical processing
     "shazamio",
     "numpy",
+    "numpy._core",
+    "numpy._core.multiarray",
+    "scipy",
+    "scipy.signal",
+    "scipy.io.wavfile",
+    "joblib",
+    "docopt",
+    "psutil",
     "httpx",
+    "yt_dlp",
+    "yt_dlp.networking.impersonate",
+    "curl_cffi",
     # Standard library essentials
     "sqlite3",
     "dataclasses",
@@ -58,7 +90,10 @@ hidden_imports = [
     "src.core.process.dependency_doctor",
     "src.core.harvester.audio_splitter",
     "src.core.harvester.service",
+    "src.core.harvester.url_utils",
     "src.core.harvester.web_crawler",
+    "src.core.harvester.ytdlp_adapter",
+    "src.core.fingerprinter.audfprint_runtime",
     "src.core.fingerprinter.builder",
     "src.core.fingerprinter.catalog_service",
     "src.core.matcher.candidate_reconciler",
@@ -73,6 +108,7 @@ hidden_imports = [
     "src.core.notifications.report_exporter",
     "src.ui.main_window",
     "src.ui.theme",
+    "src.ui.components.log_console",
     "src.ui.views.harvester_view",
     "src.ui.views.database_catalog_view",
     "src.ui.views.scanner_view",
@@ -82,6 +118,7 @@ hidden_imports = [
     "src.ui.workers.catalog_worker",
     "src.ui.workers.matcher_worker",
     "src.ui.workers.doctor_worker",
+    "src.ui.workers.lifecycle",
 ]
 
 a = Analysis(
@@ -96,7 +133,6 @@ a = Analysis(
     excludes=[
         "tkinter",
         "matplotlib",
-        "scipy",
         "pandas",
         "IPython",
         "notebook",

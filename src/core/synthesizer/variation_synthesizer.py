@@ -12,6 +12,7 @@ import threading
 from typing import Iterator, Sequence
 
 from src.core.config.constants import (
+    BIN_NAME_FFMPEG,
     DEFAULT_LONG_SCAN_SEMITONE_STEPS,
     DEFAULT_LONG_SCAN_SPEED_DRIFT_STEPS,
     FILTER_NAME_ARESAMPLE,
@@ -81,6 +82,16 @@ class VariationSynthesizerService:
         """Configured temporary directory holding ephemeral variations."""
         return self._temp_dir
 
+    @property
+    def runner(self) -> SilentProcessRunner:
+        """Configured subprocess runner."""
+        return self._runner
+
+    @property
+    def locator(self) -> BinaryLocator:
+        """Configured external binary locator."""
+        return self._locator
+
     def calculate_pitch_scale(self, semitones: float) -> float:
         """Calculate frequency multiplier for semitone pitch offset: 2^(semitones / 12)."""
         return 2.0 ** (semitones / 12.0)
@@ -121,7 +132,7 @@ class VariationSynthesizerService:
 
     def _get_ffmpeg_path(self) -> Path:
         """Resolve path to ffmpeg binary executable."""
-        ffmpeg_bin = self._locator.locate("ffmpeg")
+        ffmpeg_bin = self._locator.locate(BIN_NAME_FFMPEG)
         if not ffmpeg_bin:
             raise VariationSynthesizerError(
                 "ffmpeg executable not found in workspace bin directory or system PATH"

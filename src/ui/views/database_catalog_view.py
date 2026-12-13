@@ -35,7 +35,9 @@ from src.ui.theme import (
     LAYOUT_SPACING_SMALL,
     LAYOUT_SPACING_STD,
 )
+from src.core.config.constants import WORKER_SHUTDOWN_TIMEOUT_MS
 from src.ui.workers.catalog_worker import CatalogWorker
+from src.ui.workers.lifecycle import is_thread_running, shutdown_qthread
 
 logger = logging.getLogger(__name__)
 
@@ -359,10 +361,54 @@ class DatabaseCatalogView(QWidget):
         if folder:
             self._dir_input.setText(folder)
 
+    def request_cancel(self) -> None:
+        """Request cooperative cancellation of active catalog reconciliation."""
+        if self._worker is not None and is_thread_running(self._worker_thread):
+            self._worker.cancel()
+
+    def shutdown_worker(self, timeout_ms: int = WORKER_SHUTDOWN_TIMEOUT_MS) -> bool:
+        """Stop active CatalogWorker thread boundedly before window teardown."""
+        self.request_cancel()
+        thread = self._worker_thread
+        worker = self._worker
+
+        def _disconnect() -> None:
+            if worker is not None:
+                for sig, slot in (
+                    (worker.progress_updated, self._on_worker_progress),
+                    (worker.status_changed, self._status_label.setText),
+                    (worker.reconciliation_completed, self._on_reconciliation_done),
+                    (worker.error_occurred, self._on_worker_error),
+                ):
+                    try:
+                        sig.disconnect(slot)
+                    except RuntimeError:
+                        pass
+            if thread is not None:
+                try:
+                    thread.finished.disconnect(self._on_worker_teardown)
+                except RuntimeError:
+                    pass
+
+        stopped = shutdown_qthread(
+            thread,
+            worker,
+            timeout_ms=timeout_ms,
+            disconnect_signals=_disconnect,
+        )
+        self._worker = None
+        self._worker_thread = None
+        return stopped
+
+    @Slot(str)
+    def _on_worker_error(self, err: str) -> None:
+        """Emit formatted reconciliation error message to log console."""
+        self.log_requested.emit(f"[X] Reconciliation Error: {err}")
+
     @Slot()
     def start_reconciliation(self) -> None:
         """Trigger background worker reconciliation of the selected directory."""
-        if self._worker_thread is not None and self._worker_thread.isRunning():
+        if is_thread_running(self._worker_thread):
             return
 
         path_str = self._dir_input.text().strip()
@@ -393,10 +439,7 @@ class DatabaseCatalogView(QWidget):
         self._worker.status_changed.connect(self._status_label.setText)
         self._worker.reconciliation_completed.connect(
             self._on_reconciliation_done)
-        self._worker.error_occurred.connect(
-            lambda err: self.log_requested.emit(
-                f"[X] Reconciliation Error: {err}")
-        )
+        self._worker.error_occurred.connect(self._on_worker_error)
         self._worker.finished.connect(self._worker_thread.quit)
         self._worker.finished.connect(self._worker.deleteLater)
         self._worker_thread.finished.connect(self._worker_thread.deleteLater)

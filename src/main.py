@@ -2,16 +2,30 @@
 
 from __future__ import annotations
 
+import multiprocessing
 import sys
 from pathlib import Path
-from PySide6.QtWidgets import QApplication
+from typing import Sequence
 
 from src.core.config.constants import (
     APP_NAME,
+    AUDFPRINT_WORKER_FLAG,
     SECRETS_FILENAME,
     STATE_DB_FILENAME,
     STATE_DIRNAME,
 )
+
+# Early headless worker gate: must execute before importing PySide6, UI, or SQLite
+# so frozen audfprint subprocesses never initialize Qt or open asterismo_state.db.
+if __name__ == "__main__":
+    multiprocessing.freeze_support()
+    if len(sys.argv) > 1 and sys.argv[1] == AUDFPRINT_WORKER_FLAG:
+        from src.core.fingerprinter.audfprint_runtime import run_audfprint_worker
+
+        sys.exit(run_audfprint_worker(sys.argv[2:]))
+
+from PySide6.QtWidgets import QApplication
+
 from src.core.config.models import WorkspacePaths
 
 from src.core.config.secrets_store import SecretsStore
@@ -65,10 +79,11 @@ def _bootstrap_with_resources(
         app_settings.paths.ensure_directories()
 
         process_runner = SilentProcessRunner()
+        doctor_process_runner = SilentProcessRunner()
         binary_locator = BinaryLocator(bin_dir=app_settings.paths.bin_dir)
         doctor_service = DependencyDoctorService(
             binary_locator=binary_locator,
-            process_runner=process_runner,
+            process_runner=doctor_process_runner,
         )
 
         audio_splitter = AudioSplitterService(
@@ -124,6 +139,7 @@ def _bootstrap_with_resources(
             catalog_repo=catalog_repo,
             matcher_service=matcher_service,
             candidate_reconciler=candidate_reconciler,
+            binary_locator=binary_locator,
         )
 
         app.aboutToQuit.connect(db_manager.close)
@@ -139,8 +155,14 @@ def bootstrap_application(base_dir: Path | None = None) -> tuple[QApplication, M
     return app, window
 
 
-def main() -> int:
-    """Run GUI desktop event loop."""
+def main(argv: Sequence[str] | None = None) -> int:
+    """Run GUI desktop event loop or headless audfprint worker mode."""
+    effective_argv = list(sys.argv[1:] if argv is None else argv)
+    if effective_argv and effective_argv[0] == AUDFPRINT_WORKER_FLAG:
+        from src.core.fingerprinter.audfprint_runtime import run_audfprint_worker
+
+        return run_audfprint_worker(effective_argv[1:])
+
     app, window, db_manager = _bootstrap_with_resources()
     try:
         window.show()

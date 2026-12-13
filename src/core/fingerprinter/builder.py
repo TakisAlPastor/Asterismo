@@ -30,10 +30,10 @@ from src.core.config.constants import (
     AUDFPRINT_DEFAULT_SHIFTS,
     AUDFPRINT_MIN_FILES_FOR_MULTIPART,
     AUDFPRINT_MIN_FILES_PER_PART,
+    BIN_NAME_FFMPEG,
     BUFFER_CHUNK_SIZE_BYTES,
     DEFAULT_BATCH_SIZE,
     DEFAULT_FP_WORKER_COUNT,
-    DEP_KEY_FFMPEG,
     DEP_KEY_PYTHON,
     PKLZ_EXTENSION,
     PKLZ_TEMP_SUFFIX,
@@ -41,22 +41,17 @@ from src.core.config.constants import (
 )
 from src.core.config.models import PklzCatalogEntry
 from src.core.database.catalog_repository import CatalogRepository
+from src.core.fingerprinter.audfprint_runtime import (
+    build_audfprint_command,
+    ensure_audfprint_importable,
+)
 from src.core.process.binary_locator import BinaryLocator
 from src.core.process.runner import SilentProcessRunner
 
 logger = logging.getLogger(__name__)
 
-_AUDFPRINT_DIR = Path(__file__).resolve().parent / "audfprint"
 _INGESTING_REGEX = re.compile(r"ingesting\s+#(\d+):\s+(.+?)(?:\s+\.\.\.)?$")
 _UNREADABLE_MARKER = "wavfile2peaks: Error reading "
-
-
-def ensure_audfprint_importable() -> Path:
-    """Ensure the vendored audfprint directory is registered on sys.path."""
-    dir_str = str(_AUDFPRINT_DIR.resolve())
-    if dir_str not in sys.path:
-        sys.path.insert(0, dir_str)
-    return _AUDFPRINT_DIR
 
 
 class FingerprintBuilderError(Exception):
@@ -276,7 +271,7 @@ class FingerprintBuilderService:
         import hash_table  # type: ignore[import-not-found]
 
         # Ensure ffmpeg directory is prepended to PATH for audio_read
-        ffmpeg_path = self._locator.locate(DEP_KEY_FFMPEG)
+        ffmpeg_path = self._locator.locate(BIN_NAME_FFMPEG)
         if ffmpeg_path:
             bin_dir = str(ffmpeg_path.parent)
             if bin_dir not in os.environ.get("PATH", ""):
@@ -349,8 +344,6 @@ class FingerprintBuilderService:
     ) -> tuple[Path, list[Path]]:
         """Build a .pklz file executing isolated audfprint CLI subprocess worker(s)."""
         audfprint_dir = ensure_audfprint_importable()
-        script_path = audfprint_dir / "audfprint.py"
-        python_path = sys.executable
 
         work_dir.mkdir(parents=True, exist_ok=True)
         output_pklz.parent.mkdir(parents=True, exist_ok=True)
@@ -359,8 +352,15 @@ class FingerprintBuilderService:
             tmp_pklz.unlink(missing_ok=True)
 
         env = os.environ.copy()
-        env["PYTHONPATH"] = f"{audfprint_dir}{os.pathsep}{env.get('PYTHONPATH', '')}"
-        ffmpeg_path = self._locator.locate(DEP_KEY_FFMPEG)
+        env["PYTHONUNBUFFERED"] = "1"
+        if not getattr(sys, "frozen", False):
+            existing_pp = env.get("PYTHONPATH", "")
+            env["PYTHONPATH"] = (
+                f"{audfprint_dir}{os.pathsep}{existing_pp}"
+                if existing_pp
+                else str(audfprint_dir)
+            )
+        ffmpeg_path = self._locator.locate(BIN_NAME_FFMPEG)
         if ffmpeg_path:
             env["PATH"] = f"{ffmpeg_path.parent}{os.pathsep}{env.get('PATH', '')}"
 
@@ -372,21 +372,22 @@ class FingerprintBuilderService:
             list_file.write_text("\n".join(str(f.resolve())
                                  for f in audio_files), encoding=UTF8_ENCODING)
 
-            cmd = [
-                python_path,
-                "-u",
-                str(script_path),
-                "new",
-                "-C",
-                "--density",
-                str(density),
-                "--ncores",
-                "1",
-                "--dbase",
-                str(tmp_pklz),
-                "--list",
-                str(list_file),
-            ]
+            cmd = build_audfprint_command(
+                [
+                    "new",
+                    "-C",
+                    "--density",
+                    str(density),
+                    "--ncores",
+                    "1",
+                    "--dbase",
+                    str(tmp_pklz),
+                    "--list",
+                    str(list_file),
+                ],
+                audfprint_dir=audfprint_dir,
+                unbuffered=True,
+            )
 
             def _handle_line(line: str) -> None:
                 if line.startswith(_UNREADABLE_MARKER):
@@ -441,21 +442,22 @@ class FingerprintBuilderService:
             def _run_part(part_idx: int) -> bool:
                 p_lst = part_lists[part_idx]
                 p_db = part_dbs[part_idx]
-                p_cmd = [
-                    python_path,
-                    "-u",
-                    str(script_path),
-                    "new",
-                    "-C",
-                    "--density",
-                    str(density),
-                    "--ncores",
-                    "1",
-                    "--dbase",
-                    str(p_db),
-                    "--list",
-                    str(p_lst),
-                ]
+                p_cmd = build_audfprint_command(
+                    [
+                        "new",
+                        "-C",
+                        "--density",
+                        str(density),
+                        "--ncores",
+                        "1",
+                        "--dbase",
+                        str(p_db),
+                        "--list",
+                        str(p_lst),
+                    ],
+                    audfprint_dir=audfprint_dir,
+                    unbuffered=True,
+                )
 
                 def _part_line(line: str) -> None:
                     if line.startswith(_UNREADABLE_MARKER):
@@ -494,15 +496,16 @@ class FingerprintBuilderService:
                         "Cancelled before merging parts.")
 
                 # Merge part databases using newmerge
-                merge_cmd = [
-                    python_path,
-                    "-u",
-                    str(script_path),
-                    "newmerge",
-                    "--dbase",
-                    str(tmp_pklz),
-                    *(str(db) for db in part_dbs),
-                ]
+                merge_cmd = build_audfprint_command(
+                    [
+                        "newmerge",
+                        "--dbase",
+                        str(tmp_pklz),
+                        *(str(db) for db in part_dbs),
+                    ],
+                    audfprint_dir=audfprint_dir,
+                    unbuffered=True,
+                )
                 merge_res = self._runner.run(
                     merge_cmd, timeout=AUDFPRINT_BATCH_TIMEOUT_SEC, env=env)
                 if not merge_res.is_success or not tmp_pklz.is_file():

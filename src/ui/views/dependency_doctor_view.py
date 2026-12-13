@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Mapping
 from PySide6.QtCore import QThread, Signal, Slot
+from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import (
     QDialog,
     QFrame,
@@ -23,6 +24,7 @@ from src.core.config.constants import (
     DEP_KEY_WINGET,
     WINGET_CHROMAPRINT_PACKAGE_ID,
     WINGET_FFMPEG_PACKAGE_ID,
+    WORKER_SHUTDOWN_TIMEOUT_MS,
 )
 from src.core.config.models import DependencyState, DependencyStatus
 from src.core.process.dependency_doctor import DependencyDoctorService
@@ -38,6 +40,7 @@ from src.ui.theme import (
     LAYOUT_SPACING_STD,
 )
 from src.ui.workers.doctor_worker import DoctorWorker
+from src.ui.workers.lifecycle import is_thread_running, shutdown_qthread
 
 
 class DependencyCard(QFrame):
@@ -122,6 +125,7 @@ class DependencyDoctorView(QWidget):
         self._doctor_service = doctor_service
         self._worker_thread: QThread | None = None
         self._worker: DoctorWorker | None = None
+        self._shutting_down: bool = False
         self._cards: dict[str, DependencyCard] = {}
         self._last_results: dict[str, DependencyStatus] = {}
 
@@ -195,19 +199,64 @@ class DependencyDoctorView(QWidget):
 
     def _is_worker_running(self) -> bool:
         """Check if a background worker thread is currently active."""
-        return self._worker_thread is not None and self._worker_thread.isRunning()
+        return is_thread_running(self._worker_thread)
+
+    def is_worker_running(self) -> bool:
+        """Public accessor for checking whether a doctor worker thread is active."""
+        return self._is_worker_running()
+
+    def request_cancel(self) -> None:
+        """Request cooperative cancellation on the active DoctorWorker if any."""
+        if self._worker is not None:
+            self._worker.cancel()
+
+    def shutdown_worker(self, timeout_ms: int = WORKER_SHUTDOWN_TIMEOUT_MS) -> bool:
+        """Mark view as shutting down, cancel active DoctorWorker, and wait boundedly."""
+        self._shutting_down = True
+        self.request_cancel()
+
+        thread = self._worker_thread
+        worker = self._worker
+
+        def _disconnect() -> None:
+            if worker is not None:
+                for sig, slot in (
+                    (worker.log_emitted, self.log_requested),
+                    (worker.check_completed, self.on_check_completed),
+                    (worker.provision_completed, self.on_provision_completed),
+                ):
+                    try:
+                        sig.disconnect(slot)
+                    except RuntimeError:
+                        pass
+            if thread is not None:
+                try:
+                    thread.finished.disconnect(self._on_worker_teardown)
+                except RuntimeError:
+                    pass
+
+        stopped = shutdown_qthread(
+            thread,
+            worker,
+            timeout_ms=timeout_ms,
+            disconnect_signals=_disconnect,
+        )
+        self._worker = None
+        self._worker_thread = None
+        return stopped
 
     @Slot()
     def _on_worker_teardown(self) -> None:
         """Reset worker and thread references once execution terminates."""
         self._worker = None
         self._worker_thread = None
-        self._set_actions_enabled(True)
+        if not self._shutting_down:
+            self._set_actions_enabled(True)
 
     @Slot()
     def start_diagnostics(self) -> None:
         """Spawn DoctorWorker in background QThread to run binary diagnostic check."""
-        if self._is_worker_running():
+        if self._shutting_down or self._is_worker_running():
             return
 
         self._set_actions_enabled(False)
@@ -231,7 +280,7 @@ class DependencyDoctorView(QWidget):
     @Slot(str)
     def start_winget_provision(self, package_id: str) -> None:
         """Spawn background worker to provision an approved package via winget."""
-        if self._is_worker_running():
+        if self._shutting_down or self._is_worker_running():
             return
 
         self._set_actions_enabled(False)
@@ -239,15 +288,16 @@ class DependencyDoctorView(QWidget):
             f"Spawning winget installer for {package_id}...")
 
         self._worker_thread = QThread(self)
-        self._worker = DoctorWorker(self._doctor_service)
-        self._worker.moveToThread(self._worker_thread)
+        worker = DoctorWorker(self._doctor_service)
+        self._worker = worker
+        worker.moveToThread(self._worker_thread)
 
         self._worker_thread.started.connect(
-            lambda: self._worker.run_winget_provision(package_id))
-        self._worker.log_emitted.connect(self.log_requested)
-        self._worker.provision_completed.connect(self.on_provision_completed)
-        self._worker.finished.connect(self._worker_thread.quit)
-        self._worker.finished.connect(self._worker.deleteLater)
+            lambda w=worker, pkg=package_id: w.run_winget_provision(pkg))
+        worker.log_emitted.connect(self.log_requested)
+        worker.provision_completed.connect(self.on_provision_completed)
+        worker.finished.connect(self._worker_thread.quit)
+        worker.finished.connect(worker.deleteLater)
         self._worker_thread.finished.connect(self._worker_thread.deleteLater)
         self._worker_thread.finished.connect(self._on_worker_teardown)
 
@@ -275,6 +325,8 @@ class DependencyDoctorView(QWidget):
     @Slot(bool, str)
     def on_provision_completed(self, success: bool, message: str) -> None:
         """Handle completion of winget provisioning and re-run check if successful."""
+        if self._shutting_down:
+            return
         if success:
             self.start_diagnostics()
 
@@ -298,6 +350,8 @@ class DependencyDoctorDialog(QDialog):
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
+        self._doctor_service = doctor_service
+        self._shutdown_done = False
         self.setWindowTitle("System Diagnostics & External Binaries")
         self.resize(760, 480)
 
@@ -306,6 +360,28 @@ class DependencyDoctorDialog(QDialog):
 
         self._view = DependencyDoctorView(doctor_service, self)
         dialog_layout.addWidget(self._view)
+
+    def _shutdown_active_worker(self) -> None:
+        """Idempotently cancel and shut down any active doctor worker and doctor subprocesses."""
+        if self._shutdown_done:
+            return
+        self._shutdown_done = True
+
+        was_running = self._view.is_worker_running()
+        self._view.request_cancel()
+        if was_running:
+            self._doctor_service.process_runner.terminate_all()
+        self._view.shutdown_worker(WORKER_SHUTDOWN_TIMEOUT_MS)
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        """Ensure active doctor worker is stopped before dialog closes."""
+        self._shutdown_active_worker()
+        super().closeEvent(event)
+
+    def done(self, result: int) -> None:
+        """Ensure active doctor worker is stopped on accept/reject/Escape."""
+        self._shutdown_active_worker()
+        super().done(result)
 
     @property
     def doctor_view(self) -> DependencyDoctorView:

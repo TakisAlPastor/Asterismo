@@ -18,6 +18,7 @@ from src.core.config.constants import (
     AUDFPRINT_INTEGRITY_MARKERS,
     AUDFPRINT_REQUIRED_FILES,
     BIN_NAME_FFMPEG,
+    BIN_NAME_FFPROBE,
     BIN_NAME_FPCALC,
     BIN_NAME_WINGET,
     DEP_KEY_AUDFPRINT,
@@ -110,6 +111,142 @@ class TestBinaryLocator:
         present_path = tmp_path / "ffmpeg"
         with patch.object(locator, "locate", return_value=present_path):
             skip_if_missing_binaries(DEP_KEY_FFMPEG, locator=locator)
+
+    def test_bin_name_constants_are_extensionless(self) -> None:
+        assert BIN_NAME_FFMPEG == "ffmpeg"
+        assert BIN_NAME_FFPROBE == "ffprobe"
+        assert BIN_NAME_FPCALC == "fpcalc"
+        assert BIN_NAME_WINGET == "winget"
+
+    def test_windows_appends_exe_first_and_falls_back_to_exact_name(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(sys, "platform", "win32")
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+
+        ffmpeg_exe = bin_dir / "ffmpeg.exe"
+        ffmpeg_exe.write_text("exe", encoding="utf-8")
+        ffmpeg_exe.chmod(0o755)
+        ffmpeg_plain = bin_dir / "ffmpeg"
+        ffmpeg_plain.write_text("plain", encoding="utf-8")
+        ffmpeg_plain.chmod(0o755)
+
+        fallback_tool = bin_dir / "customtool"
+        fallback_tool.write_text("plain", encoding="utf-8")
+        fallback_tool.chmod(0o755)
+
+        locator = BinaryLocator(bin_dir=bin_dir)
+
+        with patch("shutil.which", return_value=None):
+            assert locator.locate("ffmpeg") == ffmpeg_exe.resolve()
+            assert locator.locate("ffmpeg.exe") == ffmpeg_exe.resolve()
+            assert locator.locate("customtool") == fallback_tool.resolve()
+
+    def test_posix_strips_exe_and_refuses_windows_exe_files(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(sys, "platform", "linux")
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+
+        # Even if a Windows PE binary has executable bits (e.g., WSL/NTFS), POSIX must ignore it
+        win_fpcalc = bin_dir / "fpcalc.exe"
+        win_fpcalc.write_text("MZ", encoding="utf-8")
+        win_fpcalc.chmod(0o755)
+
+        # Non-executable POSIX file must also be skipped
+        non_exec_ffmpeg = bin_dir / "ffmpeg"
+        non_exec_ffmpeg.write_text("#!/bin/sh\n", encoding="utf-8")
+        non_exec_ffmpeg.chmod(0o644)
+
+        locator = BinaryLocator(bin_dir=bin_dir)
+
+        with patch("shutil.which", return_value=None):
+            assert locator.locate("fpcalc.exe") is None
+            assert locator.locate("fpcalc") is None
+            assert locator.locate("ffmpeg") is None
+
+        # Once an executable POSIX binary exists, both "fpcalc.exe" and "fpcalc" resolve to it
+        posix_fpcalc = bin_dir / "fpcalc"
+        posix_fpcalc.write_text("#!/bin/sh\n", encoding="utf-8")
+        posix_fpcalc.chmod(0o755)
+
+        with patch("shutil.which", return_value=None):
+            assert locator.locate("fpcalc.exe") == posix_fpcalc.resolve()
+            assert locator.locate("fpcalc") == posix_fpcalc.resolve()
+
+    @pytest.mark.parametrize("platform_name", ["win32", "linux"])
+    @pytest.mark.parametrize("raw_name", ["", "   ", ".exe", "  .EXE  "])
+    def test_empty_whitespace_or_bare_exe_returns_none_without_lookup(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        platform_name: str,
+        raw_name: str,
+    ) -> None:
+        monkeypatch.setattr(sys, "platform", platform_name)
+        locator = BinaryLocator(bin_dir=tmp_path / "bin")
+
+        with patch("shutil.which") as mock_which:
+            assert locator.locate(raw_name) is None
+            mock_which.assert_not_called()
+
+    def test_frozen_meipass_search_priority(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(sys, "platform", "linux")
+
+        workspace_bin = tmp_path / "workspace_bin"
+        workspace_bin.mkdir()
+        meipass_root = tmp_path / "meipass"
+        meipass_bin = meipass_root / "bin"
+        meipass_bin.mkdir(parents=True)
+        cwd_root = tmp_path / "cwd"
+        cwd_bin = cwd_root / "bin"
+        cwd_bin.mkdir(parents=True)
+        path_bin = tmp_path / "path_bin"
+        path_bin.mkdir()
+
+        def _make_exec(directory: Path, name: str) -> Path:
+            target = directory / name
+            target.write_text("#!/bin/sh\n", encoding="utf-8")
+            target.chmod(0o755)
+            return target
+
+        ws_tool = _make_exec(workspace_bin, "tool")
+        mei_tool = _make_exec(meipass_bin, "tool")
+        cwd_tool = _make_exec(cwd_bin, "tool")
+        sys_tool = _make_exec(path_bin, "tool")
+
+        monkeypatch.chdir(cwd_root)
+        monkeypatch.setattr(sys, "frozen", True, raising=False)
+        monkeypatch.setattr(sys, "_MEIPASS", str(meipass_root), raising=False)
+
+        locator = BinaryLocator(bin_dir=workspace_bin)
+
+        with patch("shutil.which", return_value=str(sys_tool)):
+            # 1. bin_dir overrides _MEIPASS/bin
+            assert locator.locate("tool") == ws_tool.resolve()
+
+            # 2. _MEIPASS/bin overrides CWD bin/ and PATH
+            ws_tool.unlink()
+            assert locator.locate("tool") == mei_tool.resolve()
+
+            # 3. CWD bin/ overrides PATH when _MEIPASS/bin lacks tool
+            mei_tool.unlink()
+            assert locator.locate("tool") == cwd_tool.resolve()
+
+            # 4. PATH fallback when all local dirs lack tool
+            cwd_tool.unlink()
+            assert locator.locate("tool") == sys_tool.resolve()
+
+        # Non-frozen mode ignores _MEIPASS/bin even if present
+        mei_only = _make_exec(meipass_bin, "mei_only")
+        assert mei_only.is_file()
+        monkeypatch.setattr(sys, "frozen", False, raising=False)
+        with patch("shutil.which", return_value=None):
+            assert locator.locate("mei_only") is None
 
 
 class TestAudfprintIntegrityAndCompatibility:
@@ -517,3 +654,37 @@ class TestDependencyDoctorService:
         mock_run_exc.assert_called_once()
         assert probe_crashed.state == DependencyState.BROKEN
         assert "probe crashed" in probe_crashed.details
+
+    def test_check_audfprint_frozen_meipass_resolution_and_probe_dispatch(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Verify frozen DependencyDoctorService resolves _MEIPASS audfprint dir and uses worker flag."""
+        runner = SilentProcessRunner()
+        locator = BinaryLocator()
+
+        meipass = tmp_path / "meipass"
+        monkeypatch.setattr(sys, "frozen", True, raising=False)
+        monkeypatch.setattr(sys, "_MEIPASS", str(meipass), raising=False)
+
+        # 1. Missing bundled audfprint dir under _MEIPASS -> MISSING
+        missing_doctor = DependencyDoctorService(binary_locator=locator, process_runner=runner)
+        expected_af_dir = (meipass / "src" / "core" / "fingerprinter" / "audfprint").resolve()
+        assert missing_doctor.audfprint_dir == expected_af_dir
+        assert missing_doctor.check_audfprint().state == DependencyState.MISSING
+
+        # 2. Populated bundled audfprint dir -> probe runs [sys.executable, "--audfprint-worker", "--version"]
+        expected_af_dir.mkdir(parents=True)
+        for req_file in AUDFPRINT_REQUIRED_FILES:
+            marker = AUDFPRINT_INTEGRITY_MARKERS.get(req_file)
+            (expected_af_dir / req_file).write_text(marker or "# valid", encoding="utf-8")
+
+        with patch.object(
+            runner,
+            "run",
+            return_value=ProcessResult(returncode=0, stdout="20150406\n", stderr="", command=("exe",)),
+        ) as mock_run:
+            status = missing_doctor.check_audfprint()
+
+        assert status.state == DependencyState.OK
+        cmd = mock_run.call_args.args[0]
+        assert cmd == [sys.executable, "--audfprint-worker", "--version"]

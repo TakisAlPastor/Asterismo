@@ -1092,3 +1092,65 @@ def test_scanner_view_start_scan_omitted_when_long_without_cloud_permission_and_
     assert any("Long Scan omitted: Cloud permutations permission is not enabled" in msg for msg in logs)
 
 
+def test_scanner_view_propagates_shared_runner_locator_and_guards_autospec(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    """Verify ScannerView wires shared runner/locator to adapters & synthesizer without mutating injected bin_dir."""
+    from src.core.matcher.adapters.acoustid_adapter import AcoustIDAdapter
+    from src.core.process.binary_locator import BinaryLocator
+
+    cand_repo, cat_repo, autospec_local, reconciler, settings_repo = _create_mock_repos(tmp_path)
+    cand_repo.list_candidates.return_value = []
+    cat_repo.list_entries.return_value = []
+
+    mock_secrets = create_autospec(SecretsStore, instance=True)
+    mock_secrets.load.return_value = SecretCredentials(
+        acoustid_api_key="acoustid-key",
+        audiotag_api_key="audiotag-key",
+    )
+
+    injected_bin_dir = (tmp_path / "explicit_bin").resolve()
+    shared_runner = SilentProcessRunner()
+    shared_locator = BinaryLocator(bin_dir=injected_bin_dir)
+
+    view = ScannerView(
+        candidate_repo=cand_repo,
+        catalog_repo=cat_repo,
+        matcher_service=autospec_local,
+        reconciler=reconciler,
+        settings_repo=settings_repo,
+        secrets_store=mock_secrets,
+        process_runner=shared_runner,
+        binary_locator=shared_locator,
+    )
+
+    active = view._get_active_matcher_service()
+    assert isinstance(active, MultiEngineMatcherService)
+    assert shared_locator.bin_dir == injected_bin_dir
+    assert active.synthesizer.runner is shared_runner
+    assert active.synthesizer.locator is shared_locator
+
+    acoustid = next(a for a in active.cloud_adapters if isinstance(a, AcoustIDAdapter))
+    audiotag = next(a for a in active.cloud_adapters if isinstance(a, AudioTagAdapter))
+    assert acoustid._runner is shared_runner
+    assert acoustid._locator is shared_locator
+    assert audiotag._runner is shared_runner
+    assert audiotag._locator is shared_locator
+
+    # Without explicit runner/locator, autospec LocalMatcherService child mocks must NOT be propagated
+    view_fallback = ScannerView(
+        candidate_repo=cand_repo,
+        catalog_repo=cat_repo,
+        matcher_service=autospec_local,
+        reconciler=reconciler,
+        settings_repo=settings_repo,
+        secrets_store=mock_secrets,
+    )
+    active_fb = view_fallback._get_active_matcher_service()
+    assert isinstance(active_fb, MultiEngineMatcherService)
+    assert isinstance(active_fb.synthesizer.runner, SilentProcessRunner)
+    assert isinstance(active_fb.synthesizer.locator, BinaryLocator)
+    assert active_fb.synthesizer.runner is not autospec_local.runner
+    assert active_fb.synthesizer.locator is not autospec_local.locator
+
+

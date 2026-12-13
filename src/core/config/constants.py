@@ -145,11 +145,13 @@ AUDFPRINT_DEFAULT_PKS_PER_FRAME: int = 5
 AUDFPRINT_DEFAULT_FREQ_SD: float = 30.0
 AUDFPRINT_MIN_FILES_FOR_MULTIPART: int = 16
 AUDFPRINT_MIN_FILES_PER_PART: int = 8
+AUDFPRINT_WORKER_FLAG: str = "--audfprint-worker"
 
 # Subprocess runner tokens (Windows & general)
 WIN32_CREATE_NO_WINDOW: int = 0x08000000
 WIN32_SW_HIDE: int = 0
 DEFAULT_SUBPROCESS_TIMEOUT_SEC: float = 60.0
+WORKER_SHUTDOWN_TIMEOUT_MS: int = 5000
 STREAM_POLL_INTERVAL_SECONDS: float = 0.05
 UTF8_ENCODING: str = "utf-8"
 ENCODING_ERROR_POLICY: str = "replace"
@@ -162,10 +164,10 @@ DEP_KEY_AUDFPRINT: str = "audfprint"
 DEP_KEY_PYTHON: str = "python"
 DEP_KEY_WINGET: str = "winget"
 
-BIN_NAME_FFMPEG: str = "ffmpeg.exe"
-BIN_NAME_FFPROBE: str = "ffprobe.exe"
-BIN_NAME_FPCALC: str = "fpcalc.exe"
-BIN_NAME_WINGET: str = "winget.exe"
+BIN_NAME_FFMPEG: str = "ffmpeg"
+BIN_NAME_FFPROBE: str = "ffprobe"
+BIN_NAME_FPCALC: str = "fpcalc"
+BIN_NAME_WINGET: str = "winget"
 
 # Required Python Packages for Doctor Verification
 REQUIRED_PYTHON_PACKAGES: tuple[str, ...] = (

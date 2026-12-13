@@ -233,3 +233,53 @@ class TestSilentProcessRunner:
         assert elapsed < 2.0
         assert result.returncode != 0
         assert len(runner._active_processes) == 0
+
+    def test_terminate_all_releases_lock_uses_shared_grace_and_reaps_survivors(self) -> None:
+        """Verify terminate_all releases _lock before waiting, shares one grace deadline, and kills/reaps survivors."""
+        runner = SilentProcessRunner()
+        lock_was_free_during_wait: list[bool] = []
+        terminated_order: list[int] = []
+
+        def _make_stub_proc(pid: int, *, ignores_term: bool) -> MagicMock:
+            proc = MagicMock()
+            proc.pid = pid
+            proc.poll.return_value = None
+
+            def _terminate() -> None:
+                terminated_order.append(pid)
+
+            def _wait(timeout: float | None = None) -> int:
+                acquired = runner._lock.acquire(blocking=False)
+                lock_was_free_during_wait.append(acquired)
+                if acquired:
+                    runner._lock.release()
+                if ignores_term and proc.kill.call_count == 0:
+                    time.sleep(min(0.05, timeout or 0.05))
+                    raise subprocess.TimeoutExpired(cmd="stub", timeout=timeout or 0.0)
+                return -9 if ignores_term else 0
+
+            proc.terminate.side_effect = _terminate
+            proc.wait.side_effect = _wait
+            return proc
+
+        p1 = _make_stub_proc(101, ignores_term=True)
+        p2 = _make_stub_proc(102, ignores_term=True)
+        p3 = _make_stub_proc(103, ignores_term=False)
+        runner._active_processes[101] = p1
+        runner._active_processes[102] = p2
+        runner._active_processes[103] = p3
+
+        started = time.monotonic()
+        runner.terminate_all(grace_timeout=0.12)
+        elapsed = time.monotonic() - started
+
+        assert len(runner._active_processes) == 0
+        assert set(terminated_order) == {101, 102, 103}
+        assert all(lock_was_free_during_wait), "_lock must be released before waiting on processes"
+        assert elapsed < 0.5
+        # Survivors were force-killed and reaped via wait(timeout=0.5)
+        p1.kill.assert_called_once()
+        p2.kill.assert_called_once()
+        p3.kill.assert_not_called()
+        assert p1.wait.call_count >= 2
+        assert p2.wait.call_count >= 2

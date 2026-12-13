@@ -124,3 +124,16 @@ class TestMainShutdown:
 
         fake_window.show.assert_called_once()
         fake_db.close.assert_called_once()
+
+    def test_main_dispatches_audfprint_worker_without_bootstrap(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """main(['--audfprint-worker', '--version']) runs worker and never calls _bootstrap_with_resources()."""
+        bootstrap_mock = MagicMock()
+        monkeypatch.setattr(main_module, "_bootstrap_with_resources", bootstrap_mock)
+
+        exit_code = main_module.main(["--audfprint-worker", "--version"])
+
+        assert exit_code == 0
+        bootstrap_mock.assert_not_called()
