@@ -48,9 +48,29 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          & dist\Asterismo\Asterismo.exe --audfprint-worker --version
-          if ($LASTEXITCODE -ne 0) {
-            throw "Frozen audfprint worker smoke check failed with exit code $LASTEXITCODE"
+          $stdoutFile = Join-Path $env:RUNNER_TEMP "audfprint-smoke-stdout.txt"
+          $stderrFile = Join-Path $env:RUNNER_TEMP "audfprint-smoke-stderr.txt"
+          $proc = Start-Process `
+            -FilePath "dist\Asterismo\Asterismo.exe" `
+            -ArgumentList "--audfprint-worker --version" `
+            -NoNewWindow `
+            -Wait `
+            -PassThru `
+            -RedirectStandardOutput $stdoutFile `
+            -RedirectStandardError $stderrFile
+          $rawStdout = if (Test-Path $stdoutFile) { Get-Content -Raw $stdoutFile } else { "" }
+          $rawStderr = if (Test-Path $stderrFile) { Get-Content -Raw $stderrFile } else { "" }
+          $stdout = if ($null -ne $rawStdout) { $rawStdout.Trim() } else { "" }
+          $stderr = if ($null -ne $rawStderr) { $rawStderr.Trim() } else { "" }
+          Write-Host "audfprint worker stdout: $stdout"
+          if ($stderr) {
+            Write-Host "audfprint worker stderr: $stderr"
+          }
+          if ($proc.ExitCode -ne 0) {
+            throw "Frozen audfprint worker smoke check failed with exit code $($proc.ExitCode). stderr: $stderr"
+          }
+          if ([string]::IsNullOrWhiteSpace($stdout)) {
+            throw "Frozen audfprint worker smoke check produced empty stdout."
           }
           $requiredFiles = @(
             "dist\Asterismo\_internal\bin\ffmpeg.exe",

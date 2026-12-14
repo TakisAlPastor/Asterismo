@@ -76,6 +76,11 @@ def test_build_windows_job_invariants() -> None:
     assert "uv sync --frozen --group packaging" in job
     assert "pyinstaller asterismo.spec --clean --noconfirm" in job
     assert "--audfprint-worker --version" in job
+    assert "Start-Process" in job
+    assert "-Wait" in job and "-PassThru" in job
+    assert "-RedirectStandardOutput" in job and "-RedirectStandardError" in job
+    assert "$proc.ExitCode" in job
+    assert "$LASTEXITCODE" not in job
     assert "ffmpeg.exe" in job and "ffprobe.exe" in job and "fpcalc.exe" in job
     assert "THIRD_PARTY_LICENSES.txt" in job
     assert "-windows-x64-portable.zip" in job
