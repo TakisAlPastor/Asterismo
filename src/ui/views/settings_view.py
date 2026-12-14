@@ -38,6 +38,7 @@ from src.core.config.secrets_store import SecretsStore
 from src.core.database.settings_repository import SettingsRepository
 from src.core.notifications import DiscordWebhookService
 from src.core.process.dependency_doctor import DependencyDoctorService
+from src.ui import strings as ui_strings
 from src.ui.theme import (
 
     CARD_BORDER_RADIUS,
@@ -145,7 +146,7 @@ class SettingsView(QWidget):
         diag_layout.addWidget(diag_title)
 
         diag_desc = QLabel(
-            "Inspect and repair external binary dependencies (FFmpeg, FFprobe, Chromaprint fpcalc) via winget.",
+            ui_strings.SETTINGS_DIAG_DESCRIPTION,
             diag_card,
         )
         diag_desc.setProperty("class", "muted")

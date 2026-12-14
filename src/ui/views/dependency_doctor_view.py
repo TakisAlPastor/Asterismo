@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import shutil
 import sys
-from PySide6.QtCore import QThread, QTimer, Signal, Slot
+from PySide6.QtCore import Qt, QThread, QTimer, Signal, Slot
 from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import (
     QApplication,
@@ -25,9 +25,6 @@ from src.core.config.constants import (
     DEP_KEY_FFMPEG,
     DEP_KEY_FFPROBE,
     DEP_KEY_FPCALC,
-    DEP_KEY_WINGET,
-    WINGET_CHROMAPRINT_PACKAGE_ID,
-    WINGET_FFMPEG_PACKAGE_ID,
     WORKER_SHUTDOWN_TIMEOUT_MS,
 )
 from src.core.config.models import DependencyState, DependencyStatus
@@ -50,6 +47,10 @@ from src.ui.workers.lifecycle import (
 
 BYTES_PER_MEGABYTE = 1024 * 1024
 COPY_FEEDBACK_RESET_MS = 1800
+SELECTABLE_TEXT_FLAGS = (
+    Qt.TextInteractionFlag.TextSelectableByMouse
+    | Qt.TextInteractionFlag.TextSelectableByKeyboard
+)
 
 
 def detect_native_install_command(platform_name: str | None = None) -> str:
@@ -97,10 +98,17 @@ class DependencyCard(QFrame):
             f"border-radius: {CARD_BORDER_RADIUS // 2}px; font-weight: bold; font-size: {FONT_SIZE_SMALL}px;"
         )
         top_layout.addWidget(self._badge)
+
+        self._copy_btn = QPushButton(ui_strings.DOCTOR_BTN_COPY_DIAGNOSTICS, self)
+        self._copy_btn.setToolTip(ui_strings.DOCTOR_BTN_COPY_DIAGNOSTICS_TOOLTIP)
+        self._copy_btn.clicked.connect(self._copy_diagnostics)
+        top_layout.addWidget(self._copy_btn)
         layout.addLayout(top_layout)
 
         # Path details
         self._path_label = QLabel(ui_strings.DOCTOR_CARD_PATH_NOT_CHECKED, self)
+        self._path_label.setTextInteractionFlags(SELECTABLE_TEXT_FLAGS)
+        self._path_label.setWordWrap(True)
         self._path_label.setStyleSheet(
             f"color: #94a3b8; font-size: {FONT_SIZE_SMALL}px;"
         )
@@ -108,16 +116,42 @@ class DependencyCard(QFrame):
 
         # Version & Info details
         self._version_label = QLabel(ui_strings.DOCTOR_CARD_VERSION_INITIAL, self)
+        self._version_label.setTextInteractionFlags(SELECTABLE_TEXT_FLAGS)
+        self._version_label.setWordWrap(True)
         self._version_label.setStyleSheet(f"font-size: {FONT_SIZE_SMALL}px;")
         layout.addWidget(self._version_label)
 
         # Status text
         self._details_label = QLabel("", self)
+        self._details_label.setTextInteractionFlags(SELECTABLE_TEXT_FLAGS)
         self._details_label.setWordWrap(True)
         self._details_label.setStyleSheet(
             f"color: #cbd5e1; font-size: {FONT_SIZE_SMALL}px;"
         )
         layout.addWidget(self._details_label)
+
+    def diagnostic_summary_text(self) -> str:
+        """Build a plain-text copyable summary of this dependency card's diagnostics."""
+        lines = [
+            f"{self._title_label.text()} [{self._badge.text()}]",
+            self._path_label.text(),
+            self._version_label.text(),
+        ]
+        details = self._details_label.text().strip()
+        if details:
+            lines.append(details)
+        return "\n".join(lines)
+
+    def _copy_diagnostics(self) -> None:
+        """Copy this card's diagnostic summary to the system clipboard."""
+        clipboard = QApplication.clipboard()
+        if clipboard is not None:
+            clipboard.setText(self.diagnostic_summary_text())
+        self._copy_btn.setText(ui_strings.DOCTOR_BTN_COPIED)
+        QTimer.singleShot(
+            COPY_FEEDBACK_RESET_MS,
+            lambda: self._copy_btn.setText(ui_strings.DOCTOR_BTN_COPY_DIAGNOSTICS),
+        )
 
     def update_status(self, status: DependencyStatus) -> None:
         """Update the card with fresh status data."""
@@ -212,24 +246,6 @@ class DependencyDoctorView(QWidget):
         self._cancel_download_btn.clicked.connect(self.cancel_active_operation)
         action_layout.addWidget(self._cancel_download_btn)
 
-        # Windows winget secondary actions
-        is_windows = sys.platform == "win32"
-        self._winget_ffmpeg_btn = QPushButton(ui_strings.DOCTOR_BTN_WINGET_FFMPEG, self)
-        self._winget_ffmpeg_btn.setEnabled(False)
-        self._winget_ffmpeg_btn.setVisible(is_windows)
-        self._winget_ffmpeg_btn.clicked.connect(
-            lambda: self.start_winget_provision(WINGET_FFMPEG_PACKAGE_ID)
-        )
-        action_layout.addWidget(self._winget_ffmpeg_btn)
-
-        self._winget_fpcalc_btn = QPushButton(ui_strings.DOCTOR_BTN_WINGET_FPCALC, self)
-        self._winget_fpcalc_btn.setEnabled(False)
-        self._winget_fpcalc_btn.setVisible(is_windows)
-        self._winget_fpcalc_btn.clicked.connect(
-            lambda: self.start_winget_provision(WINGET_CHROMAPRINT_PACKAGE_ID)
-        )
-        action_layout.addWidget(self._winget_fpcalc_btn)
-
         action_layout.addStretch()
         main_layout.addLayout(action_layout)
 
@@ -241,6 +257,7 @@ class DependencyDoctorView(QWidget):
         main_layout.addWidget(self._progress_bar)
 
         self._status_label = QLabel(ui_strings.DOCTOR_STATUS_IDLE, self)
+        self._status_label.setTextInteractionFlags(SELECTABLE_TEXT_FLAGS)
         self._status_label.setWordWrap(True)
         self._status_label.setStyleSheet(
             f"color: #94a3b8; font-size: {FONT_SIZE_SMALL}px;"
@@ -248,7 +265,8 @@ class DependencyDoctorView(QWidget):
         self._status_label.setVisible(False)
         main_layout.addWidget(self._status_label)
 
-        # Copyable non-privileged package-manager command bar (Linux & macOS)
+        # Copyable package-manager fallback bar (only when direct verified download is unsupported)
+        native_cmd = detect_native_install_command()
         self._native_cmd_bar = QFrame(self)
         self._native_cmd_bar.setProperty("class", "card")
         native_layout = QHBoxLayout(self._native_cmd_bar)
@@ -259,9 +277,7 @@ class DependencyDoctorView(QWidget):
         native_label.setStyleSheet(f"color: #cbd5e1; font-size: {FONT_SIZE_SMALL}px;")
         native_layout.addWidget(native_label)
 
-        self._native_cmd_edit = QLineEdit(
-            detect_native_install_command(), self._native_cmd_bar
-        )
+        self._native_cmd_edit = QLineEdit(native_cmd, self._native_cmd_bar)
         self._native_cmd_edit.setReadOnly(True)
         native_layout.addWidget(self._native_cmd_edit, stretch=1)
 
@@ -271,7 +287,9 @@ class DependencyDoctorView(QWidget):
         self._copy_cmd_btn.clicked.connect(self._copy_native_command)
         native_layout.addWidget(self._copy_cmd_btn)
 
-        self._native_cmd_bar.setVisible(not is_windows)
+        self._native_cmd_bar.setVisible(
+            (not self._download_supported) and bool(native_cmd)
+        )
         main_layout.addWidget(self._native_cmd_bar)
 
         # Cards Scroll Area
@@ -358,22 +376,6 @@ class DependencyDoctorView(QWidget):
         else:
             self._download_missing_btn.setEnabled(True)
             self._download_missing_btn.setToolTip("")
-
-        if sys.platform == "win32":
-            winget_ok = self._last_results.get(
-                DEP_KEY_WINGET,
-                DependencyStatus(name=DEP_KEY_WINGET, state=DependencyState.MISSING),
-            ).is_ok
-            ffmpeg_ok = self._last_results.get(
-                DEP_KEY_FFMPEG,
-                DependencyStatus(name=DEP_KEY_FFMPEG, state=DependencyState.MISSING),
-            ).is_ok
-            fpcalc_ok = self._last_results.get(
-                DEP_KEY_FPCALC,
-                DependencyStatus(name=DEP_KEY_FPCALC, state=DependencyState.MISSING),
-            ).is_ok
-            self._winget_ffmpeg_btn.setEnabled(winget_ok and not ffmpeg_ok)
-            self._winget_fpcalc_btn.setEnabled(winget_ok and not fpcalc_ok)
 
     def _is_worker_running(self) -> bool:
         """Check if a background worker thread is currently active."""
@@ -509,33 +511,6 @@ class DependencyDoctorView(QWidget):
 
         self._worker_thread.start()
 
-    @Slot(str)
-    def start_winget_provision(self, package_id: str) -> None:
-        """Spawn background worker to provision an approved package via winget."""
-        if self._shutting_down or self._is_worker_running():
-            return
-
-        self._set_actions_enabled(False)
-        self.log_requested.emit(
-            ui_strings.DOCTOR_LOG_START_WINGET_FMT.format(package_id=package_id)
-        )
-
-        self._worker_thread = QThread(self)
-        worker = DoctorWorker(self._doctor_service)
-        self._worker = worker
-        worker.moveToThread(self._worker_thread)
-
-        self._worker_thread.started.connect(
-            lambda w=worker, pkg=package_id: w.run_winget_provision(pkg)
-        )
-        worker.log_emitted.connect(self.log_requested)
-        worker.provision_completed.connect(self.on_provision_completed)
-        worker.finished.connect(self._worker_thread.quit)
-        worker.finished.connect(worker.deleteLater)
-        self._worker_thread.finished.connect(self._on_worker_teardown)
-
-        self._worker_thread.start()
-
     @Slot(int, int, str)
     def on_download_progress(self, done_bytes: int, total_bytes: int, stage: str) -> None:
         """Update progress bar and stage label during verified binary downloads."""
@@ -603,8 +578,6 @@ class DependencyDoctorView(QWidget):
         self._run_check_btn.setEnabled(enabled)
         if not enabled:
             self._download_missing_btn.setEnabled(False)
-            self._winget_ffmpeg_btn.setEnabled(False)
-            self._winget_fpcalc_btn.setEnabled(False)
 
     def get_card(self, key: str) -> DependencyCard | None:
         """Card accessor helper for testing."""

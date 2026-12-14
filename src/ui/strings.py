@@ -14,16 +14,15 @@ DOCTOR_VIEW_TITLE = "External Binary Dependencies"
 DOCTOR_VIEW_DESCRIPTION = (
     "Checks local and system PATH binaries required for audio extraction, "
     "splitting, and acoustic fingerprinting. Missing tools can be downloaded "
-    "directly with SHA-256 verification (no admin rights required) or installed "
-    "via your system package manager."
+    "directly with SHA-256 verification (no admin rights required)."
 )
 
 DOCTOR_BTN_RUN_CHECK = "Run Binary Check"
 DOCTOR_BTN_DOWNLOAD_MISSING = "Download Missing Binaries"
 DOCTOR_BTN_CANCEL_DOWNLOAD = "Cancel"
-DOCTOR_BTN_WINGET_FFMPEG = "Install FFmpeg (winget)"
-DOCTOR_BTN_WINGET_FPCALC = "Install Chromaprint (winget)"
 DOCTOR_BTN_COPY_COMMAND = "Copy Command"
+DOCTOR_BTN_COPY_DIAGNOSTICS = "Copy"
+DOCTOR_BTN_COPY_DIAGNOSTICS_TOOLTIP = "Copy diagnostic details to clipboard"
 DOCTOR_BTN_COPIED = "Copied!"
 
 DOCTOR_CARD_FFMPEG_TITLE = "FFmpeg Audio Engine"
@@ -44,7 +43,6 @@ DOCTOR_UNSUPPORTED_PLATFORM_TOOLTIP = (
 DOCTOR_ALL_BINARIES_PRESENT_TOOLTIP = "All external binaries are already operational."
 
 DOCTOR_LOG_START_SWEEP = "Initiating binary dependency diagnostic sweep..."
-DOCTOR_LOG_START_WINGET_FMT = "Spawning winget installer for {package_id}..."
 DOCTOR_LOG_START_DOWNLOAD = "Starting SHA-256 verified download of missing binaries..."
 DOCTOR_LOG_CANCEL_REQUESTED = "Cancellation requested. Cleaning up temporary download files..."
 DOCTOR_LOG_DOWNLOAD_CANCELLED = "Binary download cancelled. Existing files were not modified."
@@ -59,8 +57,8 @@ DOCTOR_STATUS_CANCELLED = "Download cancelled."
 DOCTOR_STATUS_FAILED_FMT = "Download failed: {message}"
 DOCTOR_STATUS_COMPLETE = "Download complete. Re-checking dependencies..."
 
-# Non-privileged system package-manager hints (Linux & macOS)
-DOCTOR_NATIVE_INSTALL_LABEL = "Or install via your system package manager:"
+# Non-privileged system package-manager hints (shown on unsupported platforms)
+DOCTOR_NATIVE_INSTALL_LABEL = "Install via your system package manager:"
 DOCTOR_CMD_LINUX_APT = "sudo apt install ffmpeg libchromaprint-tools"
 DOCTOR_CMD_LINUX_DNF = "sudo dnf install ffmpeg chromaprint-tools"
 DOCTOR_CMD_LINUX_PACMAN = "sudo pacman -S ffmpeg chromaprint"
@@ -75,3 +73,11 @@ STARTUP_BANNER_MESSAGE_FMT = (
 )
 STARTUP_BANNER_BTN_SETUP = "Open Dependency Doctor"
 STARTUP_BANNER_BTN_DISMISS = "Dismiss"
+
+# ---------------------------------------------------------------------------
+# Settings View
+# ---------------------------------------------------------------------------
+SETTINGS_DIAG_DESCRIPTION = (
+    "Inspect and download external binary dependencies "
+    "(FFmpeg, FFprobe, Chromaprint fpcalc) with SHA-256 verification."
+)

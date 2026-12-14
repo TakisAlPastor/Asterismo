@@ -105,6 +105,8 @@ def test_build_linux_job_invariants() -> None:
     assert "-linux-x86_64.tar.gz" in job
     assert "-x86_64.AppImage" in job
     assert "APPIMAGE_EXTRACT_AND_RUN" in job
+    assert "name: release-linux-x86_64-tarball" in job
+    assert "name: release-linux-x86_64-appimage" in job
 
     # Ensure apt-get never installs ffmpeg or fpcalc/chromaprint on the Linux release runner
     apt_lines = [line for line in job.splitlines() if "apt-get install" in line or "ffmpeg" in line]

@@ -816,9 +816,9 @@ class TestDependencyDoctorService:
 
 
 class TestDependencyDoctorViewUI:
-    """UI tests for hybrid DependencyDoctorView actions, platform hints, and progress controls."""
+    """UI tests for DependencyDoctorView actions, platform fallback hints, and progress controls."""
 
-    def test_supported_linux_enables_download_and_shows_copyable_command(
+    def test_supported_linux_enables_download_and_hides_native_command_bar(
         self, qapp, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         from src.ui.views.dependency_doctor_view import DependencyDoctorView
@@ -840,22 +840,18 @@ class TestDependencyDoctorViewUI:
                     DEP_KEY_FPCALC: DependencyStatus(
                         name=DEP_KEY_FPCALC, state=DependencyState.OK
                     ),
-                    DEP_KEY_WINGET: DependencyStatus(
-                        name=DEP_KEY_WINGET, state=DependencyState.MISSING
-                    ),
                 }
             )
 
             assert view._download_missing_btn.isEnabled() is True
             assert view._cancel_download_btn.isHidden() is True
-            assert view._winget_ffmpeg_btn.isHidden() is True
-            assert view._native_cmd_bar.isHidden() is False
-            cmd_text = view._native_cmd_edit.text()
-            assert any(pm in cmd_text for pm in ("apt", "dnf", "pacman"))
+            assert view._native_cmd_bar.isHidden() is True
+            assert not hasattr(view, "_winget_ffmpeg_btn")
+            assert not hasattr(view, "_winget_fpcalc_btn")
         finally:
             view.close()
 
-    def test_windows_keeps_winget_enabled_and_hides_native_unix_bar(
+    def test_supported_windows_enables_download_without_winget_or_native_bar(
         self, qapp, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         from src.ui.views.dependency_doctor_view import DependencyDoctorView
@@ -877,17 +873,45 @@ class TestDependencyDoctorViewUI:
                     DEP_KEY_FPCALC: DependencyStatus(
                         name=DEP_KEY_FPCALC, state=DependencyState.MISSING
                     ),
-                    DEP_KEY_WINGET: DependencyStatus(
-                        name=DEP_KEY_WINGET, state=DependencyState.OK
-                    ),
                 }
             )
 
             assert view._download_missing_btn.isEnabled() is True
-            assert view._winget_ffmpeg_btn.isHidden() is False
-            assert view._winget_ffmpeg_btn.isEnabled() is True
-            assert view._winget_fpcalc_btn.isEnabled() is True
             assert view._native_cmd_bar.isHidden() is True
+            assert not hasattr(view, "_winget_ffmpeg_btn")
+            assert not hasattr(view, "_winget_fpcalc_btn")
+        finally:
+            view.close()
+
+    def test_unsupported_linux_disables_download_and_shows_native_command_bar(
+        self, qapp, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from src.ui.views.dependency_doctor_view import DependencyDoctorView
+
+        monkeypatch.setattr(sys, "platform", "linux")
+        doctor = MagicMock(spec=DependencyDoctorService)
+        doctor.is_verified_download_supported.return_value = False
+
+        view = DependencyDoctorView(doctor)
+        try:
+            view.on_check_completed(
+                {
+                    DEP_KEY_FFMPEG: DependencyStatus(
+                        name=DEP_KEY_FFMPEG, state=DependencyState.MISSING
+                    ),
+                    "ffprobe": DependencyStatus(
+                        name="ffprobe", state=DependencyState.MISSING
+                    ),
+                    DEP_KEY_FPCALC: DependencyStatus(
+                        name=DEP_KEY_FPCALC, state=DependencyState.MISSING
+                    ),
+                }
+            )
+
+            assert view._download_missing_btn.isEnabled() is False
+            assert view._native_cmd_bar.isHidden() is False
+            cmd_text = view._native_cmd_edit.text()
+            assert any(pm in cmd_text for pm in ("apt", "dnf", "pacman"))
         finally:
             view.close()
 
@@ -923,5 +947,51 @@ class TestDependencyDoctorViewUI:
             assert "windows" in view._download_missing_btn.toolTip().lower()
             assert view._native_cmd_bar.isHidden() is False
             assert "brew install" in view._native_cmd_edit.text()
+        finally:
+            view.close()
+
+    def test_doctor_messages_are_selectable_and_card_copy_button_copies_details(
+        self, qapp
+    ) -> None:
+        from PySide6.QtCore import Qt
+        from PySide6.QtWidgets import QApplication
+
+        from src.ui.views.dependency_doctor_view import DependencyDoctorView
+
+        doctor = MagicMock(spec=DependencyDoctorService)
+        doctor.is_verified_download_supported.return_value = True
+
+        view = DependencyDoctorView(doctor)
+        try:
+            assert bool(
+                view._status_label.textInteractionFlags()
+                & Qt.TextInteractionFlag.TextSelectableByMouse
+            )
+            view.on_check_completed(
+                {
+                    DEP_KEY_FFMPEG: DependencyStatus(
+                        name=DEP_KEY_FFMPEG,
+                        state=DependencyState.BROKEN,
+                        path=Path("/usr/bin/ffmpeg"),
+                        version=None,
+                        details="Execution returned non-zero code 1: GLIBCXX_3.4.32 not found",
+                    ),
+                }
+            )
+            card = view.get_card(DEP_KEY_FFMPEG)
+            assert card is not None
+            for label in (card._path_label, card._version_label, card._details_label):
+                assert bool(
+                    label.textInteractionFlags()
+                    & Qt.TextInteractionFlag.TextSelectableByMouse
+                )
+
+            card._copy_btn.click()
+            clipboard = QApplication.clipboard()
+            assert clipboard is not None
+            copied = clipboard.text()
+            assert "BROKEN" in copied
+            assert "/usr/bin/ffmpeg" in copied
+            assert "GLIBCXX_3.4.32 not found" in copied
         finally:
             view.close()

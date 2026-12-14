@@ -183,13 +183,18 @@ jobs:
           ./appimagetool-x86_64.AppImage AppDir "release-assets/Asterismo-${RELEASE_VERSION}-x86_64.AppImage"
           chmod +x "release-assets/Asterismo-${RELEASE_VERSION}-x86_64.AppImage"
 
-      - name: Upload Linux release artifacts
+      - name: Upload Linux tar.gz artifact
         uses: actions/upload-artifact@v4
         with:
-          name: release-linux-x86_64
-          path: |
-            release-assets/*.tar.gz
-            release-assets/*.AppImage
+          name: release-linux-x86_64-tarball
+          path: release-assets/*.tar.gz
+          if-no-files-found: error
+
+      - name: Upload Linux AppImage artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-x86_64-appimage
+          path: release-assets/*.AppImage
           if-no-files-found: error
 
   publish:

@@ -16,11 +16,14 @@ import sys
 import threading
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Callable, Mapping, Sequence
 
 from src.core.config.constants import (
     DEFAULT_SUBPROCESS_TIMEOUT_SEC,
     ENCODING_ERROR_POLICY,
+    ENV_LD_LIBRARY_PATH,
+    ENV_LD_LIBRARY_PATH_ORIG,
     ENV_PYTHONIOENCODING,
     ENV_PYTHONUTF8,
     ENV_PYTHONUTF8_ENABLED,
@@ -55,6 +58,43 @@ class SilentProcessRunner:
         self._active_processes: dict[int, subprocess.Popen[str]] = {}
         self._lock = threading.Lock()
 
+    @staticmethod
+    def _is_self_executable(cmd_tuple: tuple[str, ...]) -> bool:
+        """Return True if the command invokes the current frozen/Python executable itself."""
+        if not cmd_tuple:
+            return False
+        exe = cmd_tuple[0]
+        if exe == sys.executable:
+            return True
+        try:
+            return Path(exe).resolve() == Path(sys.executable).resolve()
+        except (OSError, ValueError):
+            return False
+
+    @classmethod
+    def _sanitize_frozen_linux_env(
+        cls,
+        cmd_tuple: tuple[str, ...],
+        run_env: dict[str, str],
+    ) -> None:
+        """Restore original LD_LIBRARY_PATH for external binaries launched from a frozen Linux bundle.
+
+        PyInstaller's bootloader sets LD_LIBRARY_PATH to its bundled `_internal/` directory and
+        preserves the host value in LD_LIBRARY_PATH_ORIG. External system binaries (such as
+        /usr/bin/ffmpeg) must not inherit the bundled libstdc++ path, or they fail with GLIBCXX
+        version mismatches on newer Linux distributions.
+        """
+        if not (getattr(sys, "frozen", False) and sys.platform.startswith("linux")):
+            return
+        if cls._is_self_executable(cmd_tuple):
+            return
+
+        orig_ld_path = run_env.get(ENV_LD_LIBRARY_PATH_ORIG)
+        if orig_ld_path is not None:
+            run_env[ENV_LD_LIBRARY_PATH] = orig_ld_path
+        else:
+            run_env.pop(ENV_LD_LIBRARY_PATH, None)
+
     def _spawn_subprocess(
         self,
         cmd_tuple: tuple[str, ...],
@@ -73,6 +113,7 @@ class SilentProcessRunner:
             startupinfo.wShowWindow = WIN32_SW_HIDE
 
         run_env = os.environ.copy()
+        self._sanitize_frozen_linux_env(cmd_tuple, run_env)
         run_env[ENV_PYTHONUTF8] = ENV_PYTHONUTF8_ENABLED
         run_env[ENV_PYTHONIOENCODING] = UTF8_ENCODING
         if env:

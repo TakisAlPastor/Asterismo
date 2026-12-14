@@ -335,3 +335,95 @@ class TestSilentProcessRunner:
         p3.kill.assert_not_called()
         assert p1.wait.call_count >= 2
         assert p2.wait.call_count >= 2
+
+    @patch("subprocess.Popen")
+    def test_frozen_linux_external_binary_restores_ld_library_path_orig(
+        self, mock_popen: MagicMock, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Frozen Linux external commands restore LD_LIBRARY_PATH from LD_LIBRARY_PATH_ORIG."""
+        runner = SilentProcessRunner()
+        mock_proc = MagicMock()
+        mock_proc.pid = 7001
+        mock_proc.communicate.return_value = ("", "")
+        mock_proc.returncode = 0
+        mock_popen.return_value = mock_proc
+
+        monkeypatch.setattr(sys, "frozen", True, raising=False)
+        monkeypatch.setattr(sys, "platform", "linux")
+        monkeypatch.setenv("LD_LIBRARY_PATH", "/tmp/.mount_Asterismo/usr/bin/_internal")
+        monkeypatch.setenv("LD_LIBRARY_PATH_ORIG", "/usr/local/lib")
+
+        runner.run(["/usr/bin/ffmpeg", "-version"], timeout=5.0)
+
+        _, kwargs = mock_popen.call_args
+        assert kwargs["env"]["LD_LIBRARY_PATH"] == "/usr/local/lib"
+
+    @patch("subprocess.Popen")
+    def test_frozen_linux_external_binary_unsets_ld_library_path_when_no_orig(
+        self, mock_popen: MagicMock, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Frozen Linux external commands remove LD_LIBRARY_PATH when LD_LIBRARY_PATH_ORIG is absent."""
+        runner = SilentProcessRunner()
+        mock_proc = MagicMock()
+        mock_proc.pid = 7002
+        mock_proc.communicate.return_value = ("", "")
+        mock_proc.returncode = 0
+        mock_popen.return_value = mock_proc
+
+        monkeypatch.setattr(sys, "frozen", True, raising=False)
+        monkeypatch.setattr(sys, "platform", "linux")
+        monkeypatch.setenv("LD_LIBRARY_PATH", "/tmp/.mount_Asterismo/usr/bin/_internal")
+        monkeypatch.delenv("LD_LIBRARY_PATH_ORIG", raising=False)
+
+        runner.run(["/usr/bin/ffmpeg", "-version"], timeout=5.0)
+
+        _, kwargs = mock_popen.call_args
+        assert "LD_LIBRARY_PATH" not in kwargs["env"]
+
+    @patch("subprocess.Popen")
+    def test_frozen_linux_self_executable_keeps_bundled_ld_library_path(
+        self, mock_popen: MagicMock, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Frozen Linux child invoking sys.executable preserves PyInstaller LD_LIBRARY_PATH."""
+        runner = SilentProcessRunner()
+        mock_proc = MagicMock()
+        mock_proc.pid = 7003
+        mock_proc.communicate.return_value = ("", "")
+        mock_proc.returncode = 0
+        mock_popen.return_value = mock_proc
+
+        monkeypatch.setattr(sys, "frozen", True, raising=False)
+        monkeypatch.setattr(sys, "platform", "linux")
+        monkeypatch.setenv("LD_LIBRARY_PATH", "/tmp/.mount_Asterismo/usr/bin/_internal")
+        monkeypatch.delenv("LD_LIBRARY_PATH_ORIG", raising=False)
+
+        runner.run([sys.executable, "--audfprint-worker", "--version"], timeout=5.0)
+
+        _, kwargs = mock_popen.call_args
+        assert kwargs["env"]["LD_LIBRARY_PATH"] == "/tmp/.mount_Asterismo/usr/bin/_internal"
+
+    @patch("subprocess.Popen")
+    def test_frozen_linux_caller_ld_library_path_override_wins(
+        self, mock_popen: MagicMock, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Explicit caller env override for LD_LIBRARY_PATH is preserved after sanitization."""
+        runner = SilentProcessRunner()
+        mock_proc = MagicMock()
+        mock_proc.pid = 7004
+        mock_proc.communicate.return_value = ("", "")
+        mock_proc.returncode = 0
+        mock_popen.return_value = mock_proc
+
+        monkeypatch.setattr(sys, "frozen", True, raising=False)
+        monkeypatch.setattr(sys, "platform", "linux")
+        monkeypatch.setenv("LD_LIBRARY_PATH", "/tmp/.mount_Asterismo/usr/bin/_internal")
+        monkeypatch.delenv("LD_LIBRARY_PATH_ORIG", raising=False)
+
+        runner.run(
+            ["/usr/bin/ffmpeg", "-version"],
+            env={"LD_LIBRARY_PATH": "/opt/custom/lib"},
+            timeout=5.0,
+        )
+
+        _, kwargs = mock_popen.call_args
+        assert kwargs["env"]["LD_LIBRARY_PATH"] == "/opt/custom/lib"
