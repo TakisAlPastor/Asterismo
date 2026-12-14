@@ -967,12 +967,13 @@ class TestDependencyDoctorViewUI:
                 view._status_label.textInteractionFlags()
                 & Qt.TextInteractionFlag.TextSelectableByMouse
             )
+            expected_path = Path("/usr/bin/ffmpeg")
             view.on_check_completed(
                 {
                     DEP_KEY_FFMPEG: DependencyStatus(
                         name=DEP_KEY_FFMPEG,
                         state=DependencyState.BROKEN,
-                        path=Path("/usr/bin/ffmpeg"),
+                        path=expected_path,
                         version=None,
                         details="Execution returned non-zero code 1: GLIBCXX_3.4.32 not found",
                     ),
@@ -991,7 +992,7 @@ class TestDependencyDoctorViewUI:
             assert clipboard is not None
             copied = clipboard.text()
             assert "BROKEN" in copied
-            assert "/usr/bin/ffmpeg" in copied
+            assert str(expected_path) in copied
             assert "GLIBCXX_3.4.32 not found" in copied
         finally:
             view.close()
