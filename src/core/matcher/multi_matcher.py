@@ -34,6 +34,8 @@ from src.core.matcher.adapters.base import (
     RecognitionQuotaExhaustedError,
 )
 from src.core.matcher.local_matcher import LocalMatcherService
+from src.core.process.binary_locator import BinaryLocator
+from src.core.process.runner import SilentProcessRunner
 from src.core.synthesizer import VariationSynthesizerService
 
 logger = logging.getLogger(__name__)
@@ -69,11 +71,31 @@ class MultiEngineMatcherService:
         local_matcher: LocalMatcherService | None = None,
         cloud_adapters: Sequence[RecognitionEngine] = (),
         synthesizer: VariationSynthesizerService | None = None,
+        runner: SilentProcessRunner | None = None,
+        locator: BinaryLocator | None = None,
     ) -> None:
         self._repo = candidate_repo
         self._local_matcher = local_matcher
         self._cloud_adapters = tuple(cloud_adapters)
-        self._synthesizer = synthesizer or VariationSynthesizerService()
+        if synthesizer is not None:
+            self._synthesizer = synthesizer
+        else:
+            resolved_runner = runner
+            if resolved_runner is None and local_matcher is not None:
+                cand_runner = getattr(local_matcher, "runner", None)
+                if isinstance(cand_runner, SilentProcessRunner):
+                    resolved_runner = cand_runner
+
+            resolved_locator = locator
+            if resolved_locator is None and local_matcher is not None:
+                cand_locator = getattr(local_matcher, "locator", None)
+                if isinstance(cand_locator, BinaryLocator):
+                    resolved_locator = cand_locator
+
+            self._synthesizer = VariationSynthesizerService(
+                runner=resolved_runner,
+                locator=resolved_locator,
+            )
 
     @property
     def local_matcher(self) -> LocalMatcherService | None:

@@ -7,6 +7,10 @@ from unittest.mock import MagicMock
 from PySide6.QtWidgets import QApplication
 
 from src.core.config.constants import (
+    BIN_NAME_FFMPEG,
+    BIN_NAME_FFPROBE,
+    BIN_NAME_FPCALC,
+    BIN_NAME_WINGET,
     DEP_KEY_AUDFPRINT,
     DEP_KEY_FFMPEG,
     DEP_KEY_FFPROBE,
@@ -104,3 +108,94 @@ def test_doctor_worker_winget_provision_outcomes(qapp: QApplication) -> None:
     assert "winget missing" in outcomes[-1][1]
 
     assert len(finished) == 3
+
+
+def test_doctor_worker_uses_extensionless_bin_name_constants(qapp: QApplication) -> None:
+    """Verify DoctorWorker invokes check_binary with canonical extensionless BIN_NAME_* constants."""
+    mock_doctor = MagicMock(spec=DependencyDoctorService)
+    mock_doctor.check_binary.side_effect = lambda key, exe, arg: DependencyStatus(
+        name=key, state=DependencyState.OK, path=Path(f"/bin/{exe}"), version="1.0", details="Operational"
+    )
+    mock_doctor.check_audfprint.return_value = DependencyStatus(
+        name=DEP_KEY_AUDFPRINT, state=DependencyState.OK, details="Patched"
+    )
+    mock_doctor.check_python_packages.return_value = DependencyStatus(
+        name=DEP_KEY_PYTHON, state=DependencyState.OK, details="Installed"
+    )
+
+    worker = DoctorWorker(doctor_service=mock_doctor)
+    worker.run_diagnostics()
+
+    recorded_calls = [call.args for call in mock_doctor.check_binary.call_args_list]
+    assert (DEP_KEY_FFMPEG, BIN_NAME_FFMPEG, "-version") in recorded_calls
+    assert (DEP_KEY_FFPROBE, BIN_NAME_FFPROBE, "-version") in recorded_calls
+    assert (DEP_KEY_FPCALC, BIN_NAME_FPCALC, "-v") in recorded_calls
+    assert (DEP_KEY_WINGET, BIN_NAME_WINGET, "--version") in recorded_calls
+    assert all(not str(args[1]).lower().endswith(".exe") for args in recorded_calls)
+
+
+def test_doctor_worker_cancel_aborts_diagnostics_and_winget_provision(qapp: QApplication) -> None:
+    """Verify DoctorWorker.cancel() aborts diagnostics and winget provision without emitting completion signals."""
+    mock_doctor = MagicMock(spec=DependencyDoctorService)
+    worker = DoctorWorker(doctor_service=mock_doctor)
+
+    def _cancel_after_first_probe(key: str, exe: str, arg: str) -> DependencyStatus:
+        worker.cancel()
+        return DependencyStatus(name=key, state=DependencyState.OK, details="OK")
+
+    mock_doctor.check_binary.side_effect = _cancel_after_first_probe
+
+    completed: list[dict] = []
+    finished: list[bool] = []
+    worker.check_completed.connect(completed.append)
+    worker.finished.connect(lambda: finished.append(True))
+
+    worker.run_diagnostics()
+    assert completed == []
+    assert finished == [True]
+    # Stopped after the first probe
+    assert mock_doctor.check_binary.call_count == 1
+    mock_doctor.check_audfprint.assert_not_called()
+
+    # Pre-cancelled run_winget_provision skips provision_via_winget and provision_completed
+    worker2 = DoctorWorker(doctor_service=mock_doctor)
+    outcomes: list[tuple[bool, str]] = []
+    finished2: list[bool] = []
+    worker2.provision_completed.connect(lambda ok, msg: outcomes.append((ok, msg)))
+    worker2.finished.connect(lambda: finished2.append(True))
+    worker2.cancel()
+    worker2.run_winget_provision("Gyan.FFmpeg")
+    mock_doctor.provision_via_winget.assert_not_called()
+    assert outcomes == []
+    assert finished2 == [True]
+
+    # Cancelled mid-provision skips provision_completed
+    worker3 = DoctorWorker(doctor_service=mock_doctor)
+    outcomes3: list[tuple[bool, str]] = []
+    worker3.provision_completed.connect(lambda ok, msg: outcomes3.append((ok, msg)))
+
+    def _cancel_during_winget(_pkg: str) -> ProcessResult:
+        worker3.cancel()
+        return ProcessResult(returncode=0, stdout="ok", stderr="", command=("winget",))
+
+    mock_doctor.provision_via_winget.side_effect = _cancel_during_winget
+    worker3.run_winget_provision("Gyan.FFmpeg")
+    assert outcomes3 == []
+
+
+def test_doctor_view_shutting_down_blocks_late_thread_spawns(qapp: QApplication) -> None:
+    """Verify DependencyDoctorView._shutting_down blocks start_diagnostics, start_winget_provision, and on_provision_completed."""
+    from src.ui.views.dependency_doctor_view import DependencyDoctorView
+
+    mock_doctor = MagicMock(spec=DependencyDoctorService)
+    view = DependencyDoctorView(doctor_service=mock_doctor)
+    try:
+        view.shutdown_worker(timeout_ms=500)
+        assert view._shutting_down is True
+
+        view.on_provision_completed(True, "ok")
+        view.start_diagnostics()
+        view.start_winget_provision("Gyan.FFmpeg")
+        assert view._worker_thread is None
+    finally:
+        view.close()

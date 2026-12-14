@@ -52,9 +52,57 @@ def _rewrite_numpy_core_module(module, prefer_modern=_HAS_NUMPY_MODERN_CORE):
     return module
 
 
+_HASH_TABLE_ALLOWED_MODULES = frozenset((
+    "hash_table",
+    "src.core.fingerprinter.audfprint.hash_table",
+))
+
+_REQUIRED_HASH_TABLE_ATTRS = (
+    "ht_version",
+    "params",
+    "hashbits",
+    "depth",
+    "table",
+    "counts",
+    "names",
+    "hashesperid",
+)
+
+
+def _allowed_pickle_globals(prefer_modern=_HAS_NUMPY_MODERN_CORE):
+    """Return the immutable allowlist of (module, name) pickle globals for .pklz files."""
+    core_prefix = (
+        NUMPY_CORE_MODERN_PREFIX if prefer_modern else NUMPY_CORE_LEGACY_PREFIX
+    )
+    return frozenset({
+        ("numpy", "ndarray"),
+        ("numpy", "dtype"),
+        (f"{core_prefix}.multiarray", "_reconstruct"),
+        (f"{core_prefix}.multiarray", "scalar"),
+        (f"{core_prefix}.numeric", "_frombuffer"),
+        ("copy_reg", "_reconstructor"),
+        ("copyreg", "_reconstructor"),
+        ("__builtin__", "object"),
+        ("builtins", "object"),
+        ("_codecs", "encode"),
+    })
+
+
+_ALLOWED_PICKLE_GLOBALS = _allowed_pickle_globals()
+
+
 class _NumpyCoreCompatUnpickler(pickle.Unpickler):
+    """Restricted unpickler for .pklz archives with NumPy 1.x/2.x compatibility."""
+
     def find_class(self, module, name):
-        return super().find_class(_rewrite_numpy_core_module(module), name)
+        if name == "HashTable" and module in _HASH_TABLE_ALLOWED_MODULES:
+            return _SafeHashTableStub
+        rewritten_module = _rewrite_numpy_core_module(module)
+        if (rewritten_module, name) not in _ALLOWED_PICKLE_GLOBALS:
+            raise pickle.UnpicklingError(
+                f"Disallowed pickle global: {module}.{name}"
+            )
+        return super().find_class(rewritten_module, name)
 
 
 if sys.version_info[0] >= 3:
@@ -221,11 +269,11 @@ class HashTable(object):
         if params:
             for key in params:
                 self.params[key] = params[key]
-        if file_object:
-            f = file_object
+        if file_object is not None:
+            pickle.dump(self, file_object, pickle.HIGHEST_PROTOCOL)
         else:
-            f = gzip.open(name, 'wb')
-        pickle.dump(self, f, pickle.HIGHEST_PROTOCOL)
+            with gzip.open(name, 'wb') as f:
+                pickle.dump(self, f, pickle.HIGHEST_PROTOCOL)
         self.dirty = False
         nhashes = sum(self.counts)
         # Report the proportion of dropped hashes (overfull table)
@@ -250,23 +298,25 @@ class HashTable(object):
 
     def load_pkl(self, name, file_object=None):
         """ Read hash table values from pickle file <name>. """
-        if file_object:
-            f = file_object
+        if file_object is not None:
+            temp = _NumpyCoreCompatUnpickler(file_object, **pickle_options).load()
         else:
-            f = gzip.open(name, 'rb')
-        temp = _NumpyCoreCompatUnpickler(f, **pickle_options).load()
+            with gzip.open(name, 'rb') as f:
+                temp = _NumpyCoreCompatUnpickler(f, **pickle_options).load()
+        _validate_unpickled_hash_table(temp)
         if temp.ht_version < HT_OLD_COMPAT_VERSION:
             raise ValueError('Version of ' + name + ' is ' + str(temp.ht_version)
                              + ' which is not at least ' +
                              str(HT_OLD_COMPAT_VERSION))
         # assert temp.ht_version >= HT_COMPAT_VERSION
         params = temp.params
+        if hasattr(temp, 'maxtimebits'):
+            maxtimebits = temp.maxtimebits
+        else:
+            maxtimebits = _bitsfor(temp.maxtime)
         self.hashbits = temp.hashbits
         self.depth = temp.depth
-        if hasattr(temp, 'maxtimebits'):
-            self.maxtimebits = temp.maxtimebits
-        else:
-            self.maxtimebits = _bitsfor(temp.maxtime)
+        self.maxtimebits = maxtimebits
         if temp.ht_version < HT_COMPAT_VERSION:
             # Need to upgrade the database.
             print("Loading database version", temp.ht_version,
@@ -428,3 +478,44 @@ class HashTable(object):
         for name, count in zip(self.names, self.hashesperid):
             if name:
                 print_fn(name + " (" + str(count) + " hashes)")
+
+
+class _SafeHashTableStub(HashTable):
+    """Unpickling stub that allocates bare HashTable shells without running __init__."""
+
+    def __new__(cls, *args, **kwargs):
+        if args or kwargs:
+            raise pickle.UnpicklingError(
+                "HashTable unpickling does not permit constructor arguments"
+            )
+        return object.__new__(HashTable)
+
+    def __init__(self, *args, **kwargs):
+        raise pickle.UnpicklingError(
+            "HashTable.__init__ cannot be invoked during unpickling"
+        )
+
+
+def _validate_unpickled_hash_table(temp):
+    """Validate an unpickled HashTable object before mutating target state."""
+    if not isinstance(temp, HashTable):
+        raise pickle.UnpicklingError(
+            f"Expected HashTable root object, got {type(temp).__name__}"
+        )
+    missing = [attr for attr in _REQUIRED_HASH_TABLE_ATTRS if not hasattr(temp, attr)]
+    if missing:
+        raise pickle.UnpicklingError(
+            f"Incomplete HashTable payload; missing attributes: {', '.join(missing)}"
+        )
+    if not (hasattr(temp, "maxtimebits") or hasattr(temp, "maxtime")):
+        raise pickle.UnpicklingError(
+            "Incomplete HashTable payload; missing 'maxtimebits' or 'maxtime'"
+        )
+    if isinstance(temp.ht_version, bool) or not isinstance(temp.ht_version, int):
+        raise pickle.UnpicklingError(
+            f"Invalid HashTable ht_version type: {type(temp.ht_version).__name__}"
+        )
+    if not isinstance(temp.params, dict):
+        raise pickle.UnpicklingError(
+            f"Invalid HashTable params type: {type(temp.params).__name__}"
+        )

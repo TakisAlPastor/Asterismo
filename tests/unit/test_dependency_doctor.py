@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import os
 import pickle
 import sys
 import warnings
@@ -18,6 +19,7 @@ from src.core.config.constants import (
     AUDFPRINT_INTEGRITY_MARKERS,
     AUDFPRINT_REQUIRED_FILES,
     BIN_NAME_FFMPEG,
+    BIN_NAME_FFPROBE,
     BIN_NAME_FPCALC,
     BIN_NAME_WINGET,
     DEP_KEY_AUDFPRINT,
@@ -50,8 +52,11 @@ class TestBinaryLocator:
         # Arrange
         bin_dir = tmp_path / "bin"
         bin_dir.mkdir()
-        fake_ffmpeg = bin_dir / "ffmpeg.exe"
-        fake_ffmpeg.write_text("fake binary")
+        exe_name = "ffmpeg.exe" if sys.platform == "win32" else "ffmpeg"
+        fake_ffmpeg = bin_dir / exe_name
+        fake_ffmpeg.write_text("#!/bin/sh\necho fake\n", encoding="utf-8")
+        if sys.platform != "win32":
+            fake_ffmpeg.chmod(0o755)
 
         locator = BinaryLocator(bin_dir=bin_dir)
 
@@ -66,15 +71,23 @@ class TestBinaryLocator:
         # Arrange
         bin_dir = tmp_path / "bin"
         bin_dir.mkdir()
+        sys_dir = tmp_path / "sysbin"
+        sys_dir.mkdir()
+        exe_name = "tool.exe" if sys.platform == "win32" else "tool"
+        fake_sys_tool = sys_dir / exe_name
+        fake_sys_tool.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+        if sys.platform != "win32":
+            fake_sys_tool.chmod(0o755)
+
         locator = BinaryLocator(bin_dir=bin_dir)
 
         # Act
-        with patch("shutil.which", return_value=r"C:\Windows\System32\cmd.exe"):
-            found = locator.locate("cmd")
+        with patch("shutil.which", return_value=str(fake_sys_tool)):
+            found = locator.locate("tool")
 
         # Assert
         assert found is not None
-        assert found == Path(r"C:\Windows\System32\cmd.exe").resolve()
+        assert found == fake_sys_tool.resolve()
 
     def test_returns_none_when_binary_not_found(self, tmp_path: Path) -> None:
         # Arrange
@@ -86,6 +99,186 @@ class TestBinaryLocator:
 
         # Assert
         assert found is None
+
+    def test_skip_if_missing_binaries_skips_when_unavailable(self, tmp_path: Path) -> None:
+        from tests.conftest import skip_if_missing_binaries
+
+        locator = BinaryLocator(bin_dir=tmp_path / "bin")
+
+        with patch.object(locator, "locate", return_value=None):
+            with pytest.raises(pytest.skip.Exception, match="ffmpeg"):
+                skip_if_missing_binaries(DEP_KEY_FFMPEG, locator=locator)
+
+        present_path = tmp_path / "ffmpeg"
+        with patch.object(locator, "locate", return_value=present_path):
+            skip_if_missing_binaries(DEP_KEY_FFMPEG, locator=locator)
+
+    def test_bin_name_constants_are_extensionless(self) -> None:
+        assert BIN_NAME_FFMPEG == "ffmpeg"
+        assert BIN_NAME_FFPROBE == "ffprobe"
+        assert BIN_NAME_FPCALC == "fpcalc"
+        assert BIN_NAME_WINGET == "winget"
+
+    def test_windows_appends_exe_first_and_falls_back_to_exact_name(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(sys, "platform", "win32")
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+
+        ffmpeg_exe = bin_dir / "ffmpeg.exe"
+        ffmpeg_exe.write_text("exe", encoding="utf-8")
+        ffmpeg_exe.chmod(0o755)
+        ffmpeg_plain = bin_dir / "ffmpeg"
+        ffmpeg_plain.write_text("plain", encoding="utf-8")
+        ffmpeg_plain.chmod(0o755)
+
+        fallback_tool = bin_dir / "customtool"
+        fallback_tool.write_text("plain", encoding="utf-8")
+        fallback_tool.chmod(0o755)
+
+        locator = BinaryLocator(bin_dir=bin_dir)
+
+        with patch("shutil.which", return_value=None):
+            assert locator.locate("ffmpeg") == ffmpeg_exe.resolve()
+            assert locator.locate("ffmpeg.exe") == ffmpeg_exe.resolve()
+            assert locator.locate("customtool") == fallback_tool.resolve()
+
+    def test_posix_strips_exe_and_refuses_windows_exe_files(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(sys, "platform", "linux")
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+
+        # Even if a Windows PE binary has executable bits (e.g., WSL/NTFS), POSIX must ignore it
+        win_fpcalc = bin_dir / "fpcalc.exe"
+        win_fpcalc.write_text("MZ", encoding="utf-8")
+
+        # Non-executable POSIX file must also be skipped
+        non_exec_ffmpeg = bin_dir / "ffmpeg"
+        non_exec_ffmpeg.write_text("#!/bin/sh\n", encoding="utf-8")
+
+        executable_paths: set[Path] = {win_fpcalc.resolve()}
+        real_access = os.access
+
+        def _fake_access(path: str | bytes | os.PathLike[str], mode: int) -> bool:
+            if mode == os.X_OK:
+                return Path(os.fsdecode(path)).resolve() in executable_paths
+            return real_access(path, mode)
+
+        monkeypatch.setattr(os, "access", _fake_access)
+
+        locator = BinaryLocator(bin_dir=bin_dir)
+
+        with patch("shutil.which", return_value=None):
+            assert locator.locate("fpcalc.exe") is None
+            assert locator.locate("fpcalc") is None
+            assert locator.locate("ffmpeg") is None
+
+        # Once an executable POSIX binary exists, both "fpcalc.exe" and "fpcalc" resolve to it
+        posix_fpcalc = bin_dir / "fpcalc"
+        posix_fpcalc.write_text("#!/bin/sh\n", encoding="utf-8")
+        executable_paths.add(posix_fpcalc.resolve())
+
+        with patch("shutil.which", return_value=None):
+            assert locator.locate("fpcalc.exe") == posix_fpcalc.resolve()
+            assert locator.locate("fpcalc") == posix_fpcalc.resolve()
+
+    @pytest.mark.skipif(
+        sys.platform == "win32",
+        reason="NTFS does not enforce POSIX chmod execute bits for os.access(..., os.X_OK).",
+    )
+    def test_posix_real_filesystem_execute_bit_permissions(self, tmp_path: Path) -> None:
+        """Verify real POSIX chmod(0o644)/chmod(0o755) permissions against real os.access."""
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+
+        non_exec_ffmpeg = bin_dir / "ffmpeg"
+        non_exec_ffmpeg.write_text("#!/bin/sh\n", encoding="utf-8")
+        non_exec_ffmpeg.chmod(0o644)
+
+        locator = BinaryLocator(bin_dir=bin_dir)
+
+        with patch("shutil.which", return_value=None):
+            assert locator.locate("ffmpeg") is None
+
+        non_exec_ffmpeg.chmod(0o755)
+
+        with patch("shutil.which", return_value=None):
+            assert locator.locate("ffmpeg") == non_exec_ffmpeg.resolve()
+
+    @pytest.mark.parametrize("platform_name", ["win32", "linux"])
+    @pytest.mark.parametrize("raw_name", ["", "   ", ".exe", "  .EXE  "])
+    def test_empty_whitespace_or_bare_exe_returns_none_without_lookup(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        platform_name: str,
+        raw_name: str,
+    ) -> None:
+        monkeypatch.setattr(sys, "platform", platform_name)
+        locator = BinaryLocator(bin_dir=tmp_path / "bin")
+
+        with patch("shutil.which") as mock_which:
+            assert locator.locate(raw_name) is None
+            mock_which.assert_not_called()
+
+    def test_frozen_meipass_search_priority(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(sys, "platform", "linux")
+
+        workspace_bin = tmp_path / "workspace_bin"
+        workspace_bin.mkdir()
+        meipass_root = tmp_path / "meipass"
+        meipass_bin = meipass_root / "bin"
+        meipass_bin.mkdir(parents=True)
+        cwd_root = tmp_path / "cwd"
+        cwd_bin = cwd_root / "bin"
+        cwd_bin.mkdir(parents=True)
+        path_bin = tmp_path / "path_bin"
+        path_bin.mkdir()
+
+        def _make_exec(directory: Path, name: str) -> Path:
+            target = directory / name
+            target.write_text("#!/bin/sh\n", encoding="utf-8")
+            target.chmod(0o755)
+            return target
+
+        ws_tool = _make_exec(workspace_bin, "tool")
+        mei_tool = _make_exec(meipass_bin, "tool")
+        cwd_tool = _make_exec(cwd_bin, "tool")
+        sys_tool = _make_exec(path_bin, "tool")
+
+        monkeypatch.chdir(cwd_root)
+        monkeypatch.setattr(sys, "frozen", True, raising=False)
+        monkeypatch.setattr(sys, "_MEIPASS", str(meipass_root), raising=False)
+
+        locator = BinaryLocator(bin_dir=workspace_bin)
+
+        with patch("shutil.which", return_value=str(sys_tool)):
+            # 1. bin_dir overrides _MEIPASS/bin
+            assert locator.locate("tool") == ws_tool.resolve()
+
+            # 2. _MEIPASS/bin overrides CWD bin/ and PATH
+            ws_tool.unlink()
+            assert locator.locate("tool") == mei_tool.resolve()
+
+            # 3. CWD bin/ overrides PATH when _MEIPASS/bin lacks tool
+            mei_tool.unlink()
+            assert locator.locate("tool") == cwd_tool.resolve()
+
+            # 4. PATH fallback when all local dirs lack tool
+            cwd_tool.unlink()
+            assert locator.locate("tool") == sys_tool.resolve()
+
+        # Non-frozen mode ignores _MEIPASS/bin even if present
+        mei_only = _make_exec(meipass_bin, "mei_only")
+        assert mei_only.is_file()
+        monkeypatch.setattr(sys, "frozen", False, raising=False)
+        with patch("shutil.which", return_value=None):
+            assert locator.locate("mei_only") is None
 
 
 class TestAudfprintIntegrityAndCompatibility:
@@ -426,21 +619,104 @@ class TestDependencyDoctorService:
             (af_dir / req_file).write_text("# empty stub", encoding="utf-8")
         assert incomplete_doctor.check_audfprint().state == DependencyState.BROKEN
 
-        # 4. Integrity markers present, but `--version` probe fails -> BROKEN
+        # 4. Integrity markers present, verify `--version` probe exit codes and exceptions
         for req_file in AUDFPRINT_REQUIRED_FILES:
-            markers = AUDFPRINT_INTEGRITY_MARKERS.get(req_file, ())
-            content = "\n".join(markers) if markers else "# valid"
+            marker = AUDFPRINT_INTEGRITY_MARKERS.get(req_file)
+            content = marker if marker else "# valid"
             (af_dir / req_file).write_text(content, encoding="utf-8")
 
+        # 4a. Zero exit code -> OK with extracted version
         with patch.object(
             runner,
             "run",
             return_value=ProcessResult(
-                returncode=1, stdout="", stderr="ImportError: broken", command=("python",)),
-        ):
-            probe_failed = incomplete_doctor.check_audfprint()
-        assert probe_failed.state == DependencyState.BROKEN
+                returncode=0, stdout="20150406\n", stderr="", command=("python",)
+            ),
+        ) as mock_run_ok:
+            probe_ok = incomplete_doctor.check_audfprint()
+        mock_run_ok.assert_called_once()
+        assert probe_ok.state == DependencyState.OK
+        assert probe_ok.version == "20150406"
 
-        with patch.object(runner, "run", side_effect=RuntimeError("probe crashed")):
+        # 4b. Non-zero exit code with stderr -> BROKEN with code and stderr
+        with patch.object(
+            runner,
+            "run",
+            return_value=ProcessResult(
+                returncode=1, stdout="", stderr="ImportError: broken", command=("python",)
+            ),
+        ) as mock_run_err:
+            probe_failed = incomplete_doctor.check_audfprint()
+        mock_run_err.assert_called_once()
+        assert probe_failed.state == DependencyState.BROKEN
+        assert "1" in probe_failed.details
+        assert "ImportError: broken" in probe_failed.details
+
+        # 4c. Non-zero exit code with empty stderr -> BROKEN with stdout fallback
+        with patch.object(
+            runner,
+            "run",
+            return_value=ProcessResult(
+                returncode=2, stdout="usage error", stderr="", command=("python",)
+            ),
+        ) as mock_run_stdout:
+            probe_stdout_err = incomplete_doctor.check_audfprint()
+        mock_run_stdout.assert_called_once()
+        assert probe_stdout_err.state == DependencyState.BROKEN
+        assert "2" in probe_stdout_err.details
+        assert "usage error" in probe_stdout_err.details
+
+        # 4d. Non-zero exit code with empty stderr and stdout -> BROKEN with non-empty details
+        with patch.object(
+            runner,
+            "run",
+            return_value=ProcessResult(
+                returncode=3, stdout="", stderr="", command=("python",)
+            ),
+        ) as mock_run_empty:
+            probe_empty_err = incomplete_doctor.check_audfprint()
+        mock_run_empty.assert_called_once()
+        assert probe_empty_err.state == DependencyState.BROKEN
+        assert "3" in probe_empty_err.details
+        assert probe_empty_err.details.strip() != ""
+
+        # 4e. Subprocess exception -> BROKEN
+        with patch.object(runner, "run", side_effect=RuntimeError("probe crashed")) as mock_run_exc:
             probe_crashed = incomplete_doctor.check_audfprint()
+        mock_run_exc.assert_called_once()
         assert probe_crashed.state == DependencyState.BROKEN
+        assert "probe crashed" in probe_crashed.details
+
+    def test_check_audfprint_frozen_meipass_resolution_and_probe_dispatch(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Verify frozen DependencyDoctorService resolves _MEIPASS audfprint dir and uses worker flag."""
+        runner = SilentProcessRunner()
+        locator = BinaryLocator()
+
+        meipass = tmp_path / "meipass"
+        monkeypatch.setattr(sys, "frozen", True, raising=False)
+        monkeypatch.setattr(sys, "_MEIPASS", str(meipass), raising=False)
+
+        # 1. Missing bundled audfprint dir under _MEIPASS -> MISSING
+        missing_doctor = DependencyDoctorService(binary_locator=locator, process_runner=runner)
+        expected_af_dir = (meipass / "src" / "core" / "fingerprinter" / "audfprint").resolve()
+        assert missing_doctor.audfprint_dir == expected_af_dir
+        assert missing_doctor.check_audfprint().state == DependencyState.MISSING
+
+        # 2. Populated bundled audfprint dir -> probe runs [sys.executable, "--audfprint-worker", "--version"]
+        expected_af_dir.mkdir(parents=True)
+        for req_file in AUDFPRINT_REQUIRED_FILES:
+            marker = AUDFPRINT_INTEGRITY_MARKERS.get(req_file)
+            (expected_af_dir / req_file).write_text(marker or "# valid", encoding="utf-8")
+
+        with patch.object(
+            runner,
+            "run",
+            return_value=ProcessResult(returncode=0, stdout="20150406\n", stderr="", command=("exe",)),
+        ) as mock_run:
+            status = missing_doctor.check_audfprint()
+
+        assert status.state == DependencyState.OK
+        cmd = mock_run.call_args.args[0]
+        assert cmd == [sys.executable, "--audfprint-worker", "--version"]

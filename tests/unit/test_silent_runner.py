@@ -49,6 +49,58 @@ class TestSilentProcessRunner:
         assert result.is_success is True
         assert test_unicode in result.stdout
 
+    @patch("subprocess.Popen")
+    def test_spawn_subprocess_injects_utf8_env_overriding_inherited_locale(
+        self, mock_popen: MagicMock
+    ) -> None:
+        """Verify child processes receive UTF-8 env vars even when host env sets a legacy codepage."""
+        runner = SilentProcessRunner()
+        mock_proc = MagicMock()
+        mock_proc.pid = 9998
+        mock_proc.communicate.return_value = ("", "")
+        mock_proc.returncode = 0
+        mock_popen.return_value = mock_proc
+
+        with patch.dict(
+            "os.environ",
+            {"PYTHONUTF8": "0", "PYTHONIOENCODING": "cp1252"},
+            clear=False,
+        ):
+            runner.run(["dummy_cmd"], timeout=5.0)
+
+        mock_popen.assert_called_once()
+        _, kwargs = mock_popen.call_args
+        assert kwargs["env"]["PYTHONUTF8"] == "1"
+        assert kwargs["env"]["PYTHONIOENCODING"] == "utf-8"
+
+    @patch("subprocess.Popen")
+    def test_spawn_subprocess_honors_explicit_caller_env_overrides(
+        self, mock_popen: MagicMock
+    ) -> None:
+        """Verify explicit caller env overrides take precedence over injected UTF-8 defaults."""
+        runner = SilentProcessRunner()
+        mock_proc = MagicMock()
+        mock_proc.pid = 9997
+        mock_proc.communicate.return_value = ("", "")
+        mock_proc.returncode = 0
+        mock_popen.return_value = mock_proc
+
+        runner.run(
+            ["dummy_cmd"],
+            env={
+                "PYTHONUTF8": "0",
+                "PYTHONIOENCODING": "latin-1",
+                "ASTERISMO_TEST_KEY": "custom_value",
+            },
+            timeout=5.0,
+        )
+
+        mock_popen.assert_called_once()
+        _, kwargs = mock_popen.call_args
+        assert kwargs["env"]["PYTHONUTF8"] == "0"
+        assert kwargs["env"]["PYTHONIOENCODING"] == "latin-1"
+        assert kwargs["env"]["ASTERISMO_TEST_KEY"] == "custom_value"
+
     def test_run_captures_stderr_on_nonzero_exit(self) -> None:
         # Arrange
         runner = SilentProcessRunner()
@@ -95,8 +147,23 @@ class TestSilentProcessRunner:
         mock_proc.returncode = 0
         mock_popen.return_value = mock_proc
 
+        class _FakeStartupInfo:
+            def __init__(self) -> None:
+                self.dwFlags = 0
+                self.wShowWindow = 0
+
+        fake_startf_useshowwindow = 0x00000001
+
         # Act
-        with patch("sys.platform", "win32"):
+        with (
+            patch("sys.platform", "win32"),
+            patch("subprocess.STARTUPINFO", _FakeStartupInfo, create=True),
+            patch(
+                "subprocess.STARTF_USESHOWWINDOW",
+                fake_startf_useshowwindow,
+                create=True,
+            ),
+        ):
             runner.run(["dummy_cmd"], timeout=5.0)
 
         # Assert
@@ -106,7 +173,7 @@ class TestSilentProcessRunner:
         startupinfo = kwargs["startupinfo"]
         assert startupinfo is not None
         assert startupinfo.wShowWindow == WIN32_SW_HIDE
-        assert startupinfo.dwFlags & subprocess.STARTF_USESHOWWINDOW
+        assert startupinfo.dwFlags & fake_startf_useshowwindow
 
     def test_terminate_all_terminates_registered_processes(self) -> None:
         # Arrange
@@ -218,3 +285,53 @@ class TestSilentProcessRunner:
         assert elapsed < 2.0
         assert result.returncode != 0
         assert len(runner._active_processes) == 0
+
+    def test_terminate_all_releases_lock_uses_shared_grace_and_reaps_survivors(self) -> None:
+        """Verify terminate_all releases _lock before waiting, shares one grace deadline, and kills/reaps survivors."""
+        runner = SilentProcessRunner()
+        lock_was_free_during_wait: list[bool] = []
+        terminated_order: list[int] = []
+
+        def _make_stub_proc(pid: int, *, ignores_term: bool) -> MagicMock:
+            proc = MagicMock()
+            proc.pid = pid
+            proc.poll.return_value = None
+
+            def _terminate() -> None:
+                terminated_order.append(pid)
+
+            def _wait(timeout: float | None = None) -> int:
+                acquired = runner._lock.acquire(blocking=False)
+                lock_was_free_during_wait.append(acquired)
+                if acquired:
+                    runner._lock.release()
+                if ignores_term and proc.kill.call_count == 0:
+                    time.sleep(min(0.05, timeout or 0.05))
+                    raise subprocess.TimeoutExpired(cmd="stub", timeout=timeout or 0.0)
+                return -9 if ignores_term else 0
+
+            proc.terminate.side_effect = _terminate
+            proc.wait.side_effect = _wait
+            return proc
+
+        p1 = _make_stub_proc(101, ignores_term=True)
+        p2 = _make_stub_proc(102, ignores_term=True)
+        p3 = _make_stub_proc(103, ignores_term=False)
+        runner._active_processes[101] = p1
+        runner._active_processes[102] = p2
+        runner._active_processes[103] = p3
+
+        started = time.monotonic()
+        runner.terminate_all(grace_timeout=0.12)
+        elapsed = time.monotonic() - started
+
+        assert len(runner._active_processes) == 0
+        assert set(terminated_order) == {101, 102, 103}
+        assert all(lock_was_free_during_wait), "_lock must be released before waiting on processes"
+        assert elapsed < 0.5
+        # Survivors were force-killed and reaped via wait(timeout=0.5)
+        p1.kill.assert_called_once()
+        p2.kill.assert_called_once()
+        p3.kill.assert_not_called()
+        assert p1.wait.call_count >= 2
+        assert p2.wait.call_count >= 2

@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+import gc
 import json
 from pathlib import Path
 import threading
@@ -20,9 +23,11 @@ from src.core.config.models import (
 )
 from src.core.database.connection import DatabaseError, DatabaseManager
 from src.core.database.migrations import (
+    ALL_MIGRATIONS,
     MIGRATION_V1,
     Migration,
     MigrationManager,
+    _split_sql_statements,
 )
 from src.core.database.settings_repository import SettingsRepository
 
@@ -412,3 +417,495 @@ def test_database_manager_nested_transactions_roll_back_atomically(
             "from_worker", "committed_1", "committed_2"]
     finally:
         db.close()
+
+
+class TestSplitSqlStatements:
+    """Unit tests for the SQLite-aware SQL statement splitter."""
+
+    def test_split_sql_empty_and_comments_only(self) -> None:
+        """Whitespace, bare semicolons, and comment-only scripts yield no statements."""
+        assert _split_sql_statements("") == []
+        assert _split_sql_statements("   \n\t  ") == []
+        assert _split_sql_statements(";;;") == []
+        assert _split_sql_statements("-- just a line comment\n") == []
+        assert _split_sql_statements("/* block comment; with; semicolons */") == []
+
+    def test_split_sql_single_and_multiline_statements(self) -> None:
+        """Splits single-line, multi-line, and multiple statements on the same line."""
+        sql = """
+        CREATE TABLE a (id INTEGER PRIMARY KEY);
+        CREATE TABLE b (
+            id INTEGER PRIMARY KEY,
+            name TEXT NOT NULL
+        );
+        INSERT INTO a VALUES (1); INSERT INTO b VALUES (1, 'ok');
+        """
+        stmts = _split_sql_statements(sql)
+        assert len(stmts) == 4
+        assert stmts[0] == "CREATE TABLE a (id INTEGER PRIMARY KEY);"
+        assert stmts[1].startswith("CREATE TABLE b (")
+        assert stmts[1].endswith(");")
+        assert stmts[2] == "INSERT INTO a VALUES (1);"
+        assert stmts[3] == "INSERT INTO b VALUES (1, 'ok');"
+
+    def test_split_sql_ignores_semicolons_and_quotes_in_comments(self) -> None:
+        """Line (--) and block (/* ... */) comments with semicolons/quotes do not split statements."""
+        sql = """
+        -- Create table; don't split on 'quotes' or ; semicolons
+        CREATE TABLE items (
+            id INTEGER PRIMARY KEY, -- inline comment; 'unclosed quote in comment
+            /* block comment; with "quotes" and ; semicolons */
+            val TEXT NOT NULL
+        );
+        -- Trailing comment after final statement; ignored
+        /* Trailing block comment */
+        """
+        stmts = _split_sql_statements(sql)
+        assert len(stmts) == 1
+        assert "CREATE TABLE items" in stmts[0]
+        assert stmts[0].endswith(");")
+
+    def test_split_sql_handles_single_quoted_literals_with_escaped_quotes(self) -> None:
+        """Single-quoted string literals with doubled '' escapes and embedded semicolons stay intact."""
+        sql = (
+            "INSERT INTO notes (body) VALUES ('hello; it''s a ; test');\n"
+            "INSERT INTO notes (body) VALUES ('second; ''quoted'' value');"
+        )
+        stmts = _split_sql_statements(sql)
+        assert stmts == [
+            "INSERT INTO notes (body) VALUES ('hello; it''s a ; test');",
+            "INSERT INTO notes (body) VALUES ('second; ''quoted'' value');",
+        ]
+
+    def test_split_sql_handles_quoted_identifiers(self) -> None:
+        """Double-quoted, bracketed [...], and backtick `...` identifiers with quotes/semicolons stay intact."""
+        sql = (
+            'CREATE TABLE "semi; ""quoted"" tbl" ('
+            '[col; with \'quote\'] TEXT, '
+            '`back``tick; col` INTEGER'
+            ');\n'
+            'CREATE INDEX "idx;1" ON "semi; ""quoted"" tbl"([col; with \'quote\']);'
+        )
+        stmts = _split_sql_statements(sql)
+        assert len(stmts) == 2
+        assert stmts[0].startswith('CREATE TABLE "semi; ""quoted"" tbl"')
+        assert stmts[1].startswith('CREATE INDEX "idx;1"')
+
+    def test_split_sql_preserves_create_trigger_begin_end_block(self) -> None:
+        """Compound CREATE TRIGGER ... BEGIN ...; END; blocks are kept as a single statement."""
+        sql = """
+        CREATE TABLE audit (msg TEXT);
+        CREATE TRIGGER trg_items_insert AFTER INSERT ON items
+        BEGIN
+            INSERT INTO audit (msg) VALUES ('inserted; item');
+            INSERT INTO audit (msg) VALUES ('done');
+        END;
+        CREATE INDEX idx_audit_msg ON audit(msg);
+        """
+        stmts = _split_sql_statements(sql)
+        assert len(stmts) == 3
+        assert stmts[0] == "CREATE TABLE audit (msg TEXT);"
+        assert stmts[1].startswith("CREATE TRIGGER trg_items_insert")
+        assert stmts[1].endswith("END;")
+        assert stmts[2] == "CREATE INDEX idx_audit_msg ON audit(msg);"
+
+    def test_split_sql_emits_trailing_semicolonless_statement(self) -> None:
+        """A valid trailing statement without a final semicolon is emitted at EOF."""
+        sql = "CREATE TABLE a (id INT);\nINSERT INTO a VALUES (1)"
+        stmts = _split_sql_statements(sql)
+        assert stmts == [
+            "CREATE TABLE a (id INT);",
+            "INSERT INTO a VALUES (1)",
+        ]
+
+    def test_split_sql_emits_malformed_or_unterminated_trailing_sql(self) -> None:
+        """Malformed or unterminated trailing SQL at EOF is emitted rather than silently dropped."""
+        unterminated_literal = "CREATE TABLE a (id INT); INSERT INTO a VALUES ('unclosed"
+        stmts_lit = _split_sql_statements(unterminated_literal)
+        assert stmts_lit == [
+            "CREATE TABLE a (id INT);",
+            "INSERT INTO a VALUES ('unclosed",
+        ]
+
+        incomplete_trigger = (
+            "CREATE TABLE a (id INT);\n"
+            "CREATE TRIGGER trg AFTER INSERT ON a BEGIN INSERT INTO a VALUES (1);"
+        )
+        stmts_trg = _split_sql_statements(incomplete_trigger)
+        assert len(stmts_trg) == 2
+        assert stmts_trg[0] == "CREATE TABLE a (id INT);"
+        assert stmts_trg[1].startswith("CREATE TRIGGER trg")
+
+
+class TestAtomicMigrations:
+    """Verify multi-statement migrations apply and roll back atomically."""
+
+    @pytest.mark.parametrize("use_memory", [False, True], ids=["file_wal", "memory"])
+    def test_apply_all_rolls_back_atomically_on_mid_migration_failure(
+        self, tmp_path: Path, use_memory: bool
+    ) -> None:
+        """A failing statement mid-migration rolls back prior DDL/DML and keeps current_version unchanged."""
+        target: Path | str = MEMORY_DB_TARGET if use_memory else tmp_path / "atomic_apply.db"
+        db = DatabaseManager(target)
+        try:
+            failing_v2 = Migration(
+                version=2,
+                name="failing_v2",
+                up_sql="""
+                CREATE TABLE partial_table (id INTEGER PRIMARY KEY, label TEXT NOT NULL);
+                INSERT INTO partial_table (label) VALUES ('should_not_persist');
+                CREATE INDEX idx_broken ON nonexistent_table(col);
+                """,
+                down_sql="DROP TABLE IF EXISTS partial_table;",
+            )
+            manager = MigrationManager(db, migrations=(MIGRATION_V1, failing_v2))
+
+            with pytest.raises(DatabaseError, match="Migration 2"):
+                manager.apply_all()
+
+            assert manager.current_version() == 1
+            table_row = db.query_one(
+                "SELECT count(*) AS cnt FROM sqlite_master WHERE type='table' AND name='partial_table';"
+            )
+            assert table_row is not None
+            assert table_row["cnt"] == 0
+        finally:
+            db.close()
+
+    @pytest.mark.parametrize("use_memory", [False, True], ids=["file_wal", "memory"])
+    def test_apply_all_rolls_back_atomically_on_malformed_eof_sql(
+        self, tmp_path: Path, use_memory: bool
+    ) -> None:
+        """Malformed/unterminated trailing SQL at EOF raises DatabaseError and rolls back prior DDL."""
+        target: Path | str = MEMORY_DB_TARGET if use_memory else tmp_path / "atomic_eof.db"
+        db = DatabaseManager(target)
+        try:
+            malformed_v2 = Migration(
+                version=2,
+                name="malformed_eof_v2",
+                up_sql=(
+                    "CREATE TABLE eof_table (id INTEGER PRIMARY KEY, val TEXT);\n"
+                    "INSERT INTO eof_table (val) VALUES ('unterminated_literal"
+                ),
+                down_sql="DROP TABLE IF EXISTS eof_table;",
+            )
+            manager = MigrationManager(db, migrations=(MIGRATION_V1, malformed_v2))
+
+            with pytest.raises(DatabaseError, match="Migration 2"):
+                manager.apply_all()
+
+            assert manager.current_version() == 1
+            table_row = db.query_one(
+                "SELECT count(*) AS cnt FROM sqlite_master WHERE type='table' AND name='eof_table';"
+            )
+            assert table_row is not None
+            assert table_row["cnt"] == 0
+        finally:
+            db.close()
+
+    @pytest.mark.parametrize("use_memory", [False, True], ids=["file_wal", "memory"])
+    def test_rollback_to_rolls_back_atomically_on_mid_down_sql_failure(
+        self, tmp_path: Path, use_memory: bool
+    ) -> None:
+        """A failing statement mid-rollback restores previously dropped tables and preserves current_version."""
+        target: Path | str = MEMORY_DB_TARGET if use_memory else tmp_path / "atomic_rollback.db"
+        db = DatabaseManager(target)
+        try:
+            v2_with_broken_down = Migration(
+                version=2,
+                name="broken_rollback_v2",
+                up_sql="""
+                CREATE TABLE keep_me (id INTEGER PRIMARY KEY, payload TEXT NOT NULL);
+                INSERT INTO keep_me (payload) VALUES ('important_data');
+                """,
+                down_sql="""
+                DROP TABLE keep_me;
+                DROP TABLE nonexistent_table_without_if_exists;
+                """,
+            )
+            manager = MigrationManager(db, migrations=(MIGRATION_V1, v2_with_broken_down))
+            assert manager.apply_all() == 2
+            assert manager.current_version() == 2
+
+            with pytest.raises(DatabaseError, match="Rollback of migration 2"):
+                manager.rollback_to(1)
+
+            assert manager.current_version() == 2
+            row = db.query_one("SELECT payload FROM keep_me;")
+            assert row is not None
+            assert row["payload"] == "important_data"
+        finally:
+            db.close()
+
+    @pytest.mark.parametrize("use_memory", [False, True], ids=["file_wal", "memory"])
+    def test_all_migrations_v1_to_v3_and_trigger_migration_roundtrip(
+        self, tmp_path: Path, use_memory: bool
+    ) -> None:
+        """Existing V1-V3 migrations and compound trigger migrations apply and roll back cleanly."""
+        target: Path | str = MEMORY_DB_TARGET if use_memory else tmp_path / "all_migrations.db"
+        db = DatabaseManager(target)
+        try:
+            v4_trigger = Migration(
+                version=4,
+                name="trigger_test_v4",
+                up_sql="""
+                CREATE TABLE trigger_audit (id INTEGER PRIMARY KEY, msg TEXT NOT NULL);
+                CREATE TRIGGER trg_settings_audit AFTER INSERT ON app_settings
+                BEGIN
+                    INSERT INTO trigger_audit (msg) VALUES ('added; ' || NEW.key);
+                END;
+                """,
+                down_sql="""
+                DROP TRIGGER IF EXISTS trg_settings_audit;
+                DROP TABLE IF EXISTS trigger_audit;
+                """,
+            )
+            manager = MigrationManager(db, migrations=(*ALL_MIGRATIONS, v4_trigger))
+
+            assert manager.apply_all() == 4
+            assert manager.current_version() == 4
+
+            db.execute(
+                "INSERT INTO app_settings (key, value_json) VALUES (?, ?);",
+                ("theme", '"dark"'),
+            )
+            audit = db.query_one("SELECT msg FROM trigger_audit;")
+            assert audit is not None
+            assert audit["msg"] == "added; theme"
+
+            assert manager.rollback_to(0) == 4
+            assert manager.current_version() == 0
+            remaining_tables = db.query_all(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name != 'schema_migrations' AND name NOT LIKE 'sqlite_%';"
+            )
+            assert remaining_tables == []
+        finally:
+            db.close()
+
+    def test_apply_all_and_rollback_never_use_executescript(
+        self, in_memory_db: DatabaseManager, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Migrations execute per-statement via conn.execute() and never call conn.executescript()."""
+        original_transaction = in_memory_db.transaction
+        executed_sql: list[str] = []
+
+        class _NoExecuteScriptProxy:
+            def __init__(self, inner: object) -> None:
+                self._inner = inner
+
+            def execute(self, sql: str, *args: object, **kwargs: object) -> object:
+                executed_sql.append(sql)
+                return self._inner.execute(sql, *args, **kwargs)  # type: ignore[attr-defined]
+
+            def executescript(self, _sql: str) -> object:
+                raise AssertionError("MigrationManager must not call conn.executescript()")
+
+            def __getattr__(self, name: str) -> object:
+                return getattr(self._inner, name)
+
+        @contextmanager
+        def _guarded_transaction() -> Iterator[_NoExecuteScriptProxy]:
+            with original_transaction() as conn:
+                yield _NoExecuteScriptProxy(conn)
+
+        monkeypatch.setattr(in_memory_db, "transaction", _guarded_transaction)
+
+        manager = MigrationManager(in_memory_db, migrations=ALL_MIGRATIONS)
+        assert manager.apply_all() == len(ALL_MIGRATIONS)
+        assert manager.current_version() == ALL_MIGRATIONS[-1].version
+        assert manager.rollback_to(0) == len(ALL_MIGRATIONS)
+        assert manager.current_version() == 0
+        # Verify multi-statement migrations were split into individual conn.execute() calls
+        assert any("CREATE TABLE IF NOT EXISTS harvest_queue" in s for s in executed_sql)
+        assert any("CREATE INDEX IF NOT EXISTS idx_pklz_catalog_prefix" in s for s in executed_sql)
+
+
+class TestConnectionLifecycle:
+    """Unit tests for bounded per-thread SQLite connection cleanup and context management."""
+
+    def test_close_thread_connection_releases_only_calling_thread(
+        self, tmp_path: Path
+    ) -> None:
+        """Closing a worker thread's connection decrements count and leaves other threads intact."""
+        db = DatabaseManager(tmp_path / "thread_release.db")
+        try:
+            db.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, val TEXT);")
+            assert db.open_connection_count == 1
+            assert db.is_connected is True
+
+            worker_connected = threading.Event()
+            allow_worker_close = threading.Event()
+            worker_closed = threading.Event()
+            worker_result: list[bool] = []
+            worker_errors: list[Exception] = []
+
+            def worker() -> None:
+                try:
+                    db.execute("INSERT INTO items (val) VALUES (?);", ("from_worker",))
+                    assert db.is_connected is True
+                    worker_connected.set()
+                    allow_worker_close.wait(timeout=5.0)
+                    closed = db.close_thread_connection()
+                    worker_result.append(closed)
+                    assert db.is_connected is False
+                    # Second call on already-closed thread is a safe no-op
+                    assert db.close_thread_connection() is False
+                except Exception as exc:
+                    worker_errors.append(exc)
+                finally:
+                    worker_closed.set()
+
+            thread = threading.Thread(target=worker)
+            thread.start()
+            assert worker_connected.wait(timeout=5.0)
+            assert db.open_connection_count == 2
+
+            allow_worker_close.set()
+            assert worker_closed.wait(timeout=5.0)
+            thread.join(timeout=5.0)
+
+            assert not worker_errors
+            assert worker_result == [True]
+            assert db.open_connection_count == 1
+            # Main thread's connection remains usable
+            row = db.query_one("SELECT val FROM items;")
+            assert row is not None
+            assert row["val"] == "from_worker"
+        finally:
+            db.close()
+        assert db.open_connection_count == 0
+
+    def test_close_thread_connection_rejects_active_transaction(
+        self, tmp_path: Path
+    ) -> None:
+        """Calling close_thread_connection() inside an active transaction raises DatabaseError."""
+        db = DatabaseManager(tmp_path / "mid_tx_close.db")
+        try:
+            db.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, val TEXT);")
+            with db.transaction():
+                db.execute("INSERT INTO items (val) VALUES (?);", ("pending",))
+                with pytest.raises(DatabaseError, match="transaction is active"):
+                    db.close_thread_connection()
+                # Connection must still be alive and tracked inside the transaction
+                assert db.open_connection_count == 1
+                assert db.is_connected is True
+
+            # After transaction commits cleanly, close_thread_connection() succeeds
+            assert db.close_thread_connection() is True
+            assert db.open_connection_count == 0
+            # Re-connecting reads the committed row
+            row = db.query_one("SELECT val FROM items;")
+            assert row is not None
+            assert row["val"] == "pending"
+        finally:
+            db.close()
+
+    def test_close_thread_connection_noop_for_memory_and_unconnected(
+        self, tmp_path: Path
+    ) -> None:
+        """In-memory managers and unconnected threads return False without closing shared state."""
+        mem_db = DatabaseManager(MEMORY_DB_TARGET)
+        try:
+            mem_db.execute("CREATE TABLE t (x INT);")
+            mem_db.execute("INSERT INTO t VALUES (42);")
+            assert mem_db.open_connection_count == 1
+            assert mem_db.close_thread_connection() is False
+            assert mem_db.open_connection_count == 1
+            row = mem_db.query_one("SELECT x FROM t;")
+            assert row is not None and row["x"] == 42
+        finally:
+            mem_db.close()
+
+        file_db = DatabaseManager(tmp_path / "unconnected.db")
+        try:
+            assert file_db.open_connection_count == 0
+            assert file_db.close_thread_connection() is False
+        finally:
+            file_db.close()
+
+    def test_context_manager_closes_all_connections(self, tmp_path: Path) -> None:
+        """DatabaseManager supports with-statement context management and closes on exit."""
+        db_file = tmp_path / "ctx_mgr.db"
+        with DatabaseManager(db_file) as db:
+            db.execute("CREATE TABLE ctx (val TEXT);")
+            db.execute("INSERT INTO ctx VALUES ('ok');")
+            assert db.open_connection_count == 1
+
+        assert db.open_connection_count == 0
+        assert db.is_connected is False
+
+    def test_ephemeral_threads_and_pool_auto_cleanup_connections(
+        self, tmp_path: Path
+    ) -> None:
+        """Short-lived threading.Thread and ThreadPoolExecutor workers release connections on exit."""
+        db = DatabaseManager(tmp_path / "ephemeral_cleanup.db")
+        try:
+            db.execute("CREATE TABLE events (id INTEGER PRIMARY KEY, worker TEXT);")
+            assert db.open_connection_count == 1
+
+            # 1. Short-lived threading.Thread workers
+            def thread_worker(idx: int) -> None:
+                db.execute("INSERT INTO events (worker) VALUES (?);", (f"t-{idx}",))
+
+            threads = [threading.Thread(target=thread_worker, args=(i,)) for i in range(6)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=5.0)
+            threads.clear()
+            gc.collect()
+
+            assert db.open_connection_count == 1
+
+            # 2. ThreadPoolExecutor workers
+            def pool_worker(idx: int) -> None:
+                db.execute("INSERT INTO events (worker) VALUES (?);", (f"p-{idx}",))
+
+            with ThreadPoolExecutor(max_workers=4) as executor:
+                list(executor.map(pool_worker, range(8)))
+            gc.collect()
+
+            assert db.open_connection_count == 1
+            total = db.query_one("SELECT count(*) AS cnt FROM events;")
+            assert total is not None and total["cnt"] == 14
+        finally:
+            db.close()
+        assert db.open_connection_count == 0
+
+    def test_cross_thread_close_is_idempotent(self, tmp_path: Path) -> None:
+        """Calling close() repeatedly from another thread with active worker finalizers is safe."""
+        db = DatabaseManager(tmp_path / "idempotent_close.db")
+        db.execute("CREATE TABLE probe (x INT);")
+
+        worker_ready = threading.Event()
+        release_worker = threading.Event()
+
+        def worker() -> None:
+            db.execute("INSERT INTO probe VALUES (1);")
+            worker_ready.set()
+            release_worker.wait(timeout=5.0)
+
+        t = threading.Thread(target=worker)
+        t.start()
+        assert worker_ready.wait(timeout=5.0)
+        assert db.open_connection_count == 2
+
+        close_errors: list[Exception] = []
+
+        def closer() -> None:
+            try:
+                db.close()
+                db.close()
+            except Exception as exc:
+                close_errors.append(exc)
+
+        c = threading.Thread(target=closer)
+        c.start()
+        c.join(timeout=5.0)
+        assert not close_errors
+        assert db.open_connection_count == 0
+
+        release_worker.set()
+        t.join(timeout=5.0)
+        gc.collect()
+        assert db.open_connection_count == 0

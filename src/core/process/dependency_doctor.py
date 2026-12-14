@@ -38,6 +38,10 @@ from src.core.config.constants import (
     WINGET_FFMPEG_PACKAGE_ID,
 )
 from src.core.config.models import DependencyState, DependencyStatus
+from src.core.fingerprinter.audfprint_runtime import (
+    build_audfprint_command,
+    resolve_audfprint_dir,
+)
 from src.core.process.binary_locator import BinaryLocator
 from src.core.process.runner import ProcessResult, SilentProcessRunner
 
@@ -56,10 +60,7 @@ class DependencyDoctorService:
         if audfprint_dir:
             self._audfprint_dir = audfprint_dir.resolve()
         else:
-            self._audfprint_dir = (
-                Path(__file__).resolve().parent.parent /
-                "fingerprinter" / "audfprint"
-            )
+            self._audfprint_dir = resolve_audfprint_dir()
 
     @property
     def binary_locator(self) -> BinaryLocator:
@@ -155,23 +156,34 @@ class DependencyDoctorService:
                     details=f"Could not read '{fname}': {err}",
                 )
 
-        # 3. Verify probe execution via python -m
-        audfprint_py = self._audfprint_dir / "audfprint.py"
+        # 3. Verify probe execution via frozen-safe command
         try:
+            probe_cmd = build_audfprint_command(
+                ["--version"],
+                audfprint_dir=self._audfprint_dir,
+            )
             result = self._runner.run(
-                [sys.executable, str(audfprint_py), "--version"],
+                probe_cmd,
                 timeout=AUDFPRINT_PROBE_TIMEOUT_SEC,
             )
-            # audfprint --version prints version or docopt string
-            ver_text = (result.stdout or result.stderr).strip()
-            first_line = ver_text.splitlines(
-            )[0] if ver_text else "audfprint vendored"
+            if result.is_success or result.returncode == 0:
+                # audfprint --version prints version or docopt string
+                ver_text = (result.stdout or result.stderr).strip()
+                first_line = ver_text.splitlines(
+                )[0] if ver_text else "audfprint vendored"
+                return DependencyStatus(
+                    name=DEP_KEY_AUDFPRINT,
+                    state=DependencyState.OK,
+                    path=self._audfprint_dir,
+                    version=first_line,
+                    details="Vendored and patched successfully",
+                )
+            err_detail = (result.stderr or result.stdout).strip() or "no error output"
             return DependencyStatus(
                 name=DEP_KEY_AUDFPRINT,
-                state=DependencyState.OK,
+                state=DependencyState.BROKEN,
                 path=self._audfprint_dir,
-                version=first_line,
-                details="Vendored and patched successfully",
+                details=f"Probe exited with code {result.returncode}: {err_detail}",
             )
         except Exception as exc:
             return DependencyStatus(

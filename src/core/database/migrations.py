@@ -158,6 +158,109 @@ ALL_MIGRATIONS: tuple[Migration, ...] = (
     MIGRATION_V1, MIGRATION_V2, MIGRATION_V3)
 
 
+def _split_sql_statements(sql: str) -> list[str]:
+    """Split a SQLite script into individual executable statements.
+
+    Tracks SQLite lexical contexts (single-quoted literals, double-quoted,
+    bracketed, and backticked identifiers, plus ``--`` and ``/* ... */``
+    comments) and validates semicolon boundaries with
+    ``sqlite3.complete_statement()`` so compound blocks such as
+    ``CREATE TRIGGER ... BEGIN ...; END;`` are kept intact.
+
+    Any non-empty, non-comment remainder at EOF (whether a valid semicolon-less
+    statement or malformed/unterminated SQL) is emitted as a final statement so
+    ``conn.execute()`` either executes it or raises ``sqlite3.Error``.
+    """
+    statements: list[str] = []
+    buf: list[str] = []
+    has_sql_token = False
+    length = len(sql)
+    i = 0
+
+    while i < length:
+        ch = sql[i]
+
+        # Line comment: -- ... \n
+        if ch == "-" and i + 1 < length and sql[i + 1] == "-":
+            start = i
+            i += 2
+            while i < length and sql[i] != "\n":
+                i += 1
+            if i < length:
+                i += 1
+            buf.append(sql[start:i])
+            continue
+
+        # Block comment: /* ... */
+        if ch == "/" and i + 1 < length and sql[i + 1] == "*":
+            start = i
+            i += 2
+            while i + 1 < length and not (sql[i] == "*" and sql[i + 1] == "/"):
+                i += 1
+            if i + 1 < length:
+                i += 2
+            else:
+                i = length
+            buf.append(sql[start:i])
+            continue
+
+        # Single-quoted literal, double-quoted or backticked identifier (doubled escape)
+        if ch in ("'", '"', "`"):
+            quote = ch
+            has_sql_token = True
+            start = i
+            i += 1
+            while i < length:
+                if sql[i] == quote:
+                    i += 1
+                    if i < length and sql[i] == quote:
+                        i += 1
+                        continue
+                    break
+                i += 1
+            buf.append(sql[start:i])
+            continue
+
+        # Bracketed identifier: [...]
+        if ch == "[":
+            has_sql_token = True
+            start = i
+            i += 1
+            while i < length and sql[i] != "]":
+                i += 1
+            if i < length:
+                i += 1
+            buf.append(sql[start:i])
+            continue
+
+        # Statement terminator candidate outside quotes/comments
+        if ch == ";":
+            if not has_sql_token:
+                buf.clear()
+                i += 1
+                continue
+            buf.append(ch)
+            candidate = "".join(buf).strip()
+            if sqlite3.complete_statement(candidate):
+                statements.append(candidate)
+                buf.clear()
+                has_sql_token = False
+            i += 1
+            continue
+
+        if not ch.isspace():
+            has_sql_token = True
+        buf.append(ch)
+        i += 1
+
+    if has_sql_token:
+        remainder = "".join(buf).strip()
+        if remainder:
+            statements.append(remainder)
+
+    return statements
+
+
 class MigrationManager:
     """Executes schema migrations in transactional sequence."""
 
@@ -202,7 +305,8 @@ class MigrationManager:
             if migration.version > current:
                 with self._db.transaction() as conn:
                     try:
-                        conn.executescript(migration.up_sql)
+                        for stmt in _split_sql_statements(migration.up_sql):
+                            conn.execute(stmt)
                         conn.execute(
                             "INSERT INTO schema_migrations (version, name) VALUES (?, ?)",
                             (migration.version, migration.name),
@@ -228,7 +332,8 @@ class MigrationManager:
             if migration.version <= current and migration.version > target_version:
                 with self._db.transaction() as conn:
                     try:
-                        conn.executescript(migration.down_sql)
+                        for stmt in _split_sql_statements(migration.down_sql):
+                            conn.execute(stmt)
                         conn.execute(
                             "DELETE FROM schema_migrations WHERE version = ?",
                             (migration.version,),

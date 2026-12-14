@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import time
 from PySide6.QtCore import Qt, Slot
 from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import (
@@ -19,10 +20,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from src.core.config.constants import APP_NAME, APP_VERSION
+from src.core.config.constants import APP_NAME, APP_VERSION, WORKER_SHUTDOWN_TIMEOUT_MS
 from src.core.config.models import AppSettings, ThemeMode
 from src.core.config.secrets_store import SecretsStore
 from src.core.database.settings_repository import SettingsRepository
+from src.core.process.binary_locator import BinaryLocator
 from src.core.process.dependency_doctor import DependencyDoctorService
 from src.core.process.runner import SilentProcessRunner
 from src.ui.components.log_console import LogConsole
@@ -63,6 +65,7 @@ class MainWindow(QMainWindow):
         catalog_repo: CatalogRepository | None = None,
         matcher_service: LocalMatcherService | None = None,
         candidate_reconciler: CandidateReconciler | None = None,
+        binary_locator: BinaryLocator | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -71,6 +74,11 @@ class MainWindow(QMainWindow):
         self._secrets_store = secrets_store
         self._doctor_service = doctor_service
         self._process_runner = process_runner
+        self._binary_locator = (
+            binary_locator
+            if binary_locator is not None
+            else getattr(doctor_service, "binary_locator", None)
+        )
         self._harvester_service = harvester_service
         self._catalog_service = catalog_service
         self._scanner_view = scanner_view
@@ -164,6 +172,8 @@ class MainWindow(QMainWindow):
                 reconciler=self._candidate_reconciler,
                 settings_repo=self._settings_repo,
                 secrets_store=self._secrets_store,
+                process_runner=self._process_runner,
+                binary_locator=self._binary_locator,
                 parent=self._view_stack,
             )
             self._scanner_placeholder = None
@@ -278,7 +288,13 @@ class MainWindow(QMainWindow):
         app = QApplication.instance()
         if app:
             app.setStyleSheet(build_stylesheet(settings.theme))
-        if self._doctor_service and self._doctor_service.binary_locator:
+        if self._binary_locator is not None:
+            self._binary_locator.bin_dir = settings.paths.bin_dir
+        if (
+            self._doctor_service
+            and self._doctor_service.binary_locator
+            and self._doctor_service.binary_locator is not self._binary_locator
+        ):
             self._doctor_service.binary_locator.bin_dir = settings.paths.bin_dir
         if self._catalog_view is not None:
             self._catalog_view.set_archive_dir(settings.paths.db_dir)
@@ -288,10 +304,36 @@ class MainWindow(QMainWindow):
         self._status_bar.showMessage("Settings saved successfully.", 3000)
 
     def closeEvent(self, event: QCloseEvent) -> None:
-        """Ensure all child processes and worker tasks are safely terminated before window closure."""
+        """Ensure all child processes and worker threads are safely stopped before window closure."""
         self._log_console.append_log(
-            "Closing application, terminating active subprocesses...")
+            "Closing application, stopping active workers and subprocesses...")
+        deadline = time.monotonic() + (WORKER_SHUTDOWN_TIMEOUT_MS / 1000.0)
+
+        views = [
+            view
+            for view in (self._harvester_view, self._catalog_view, self._scanner_view)
+            if view is not None
+        ]
+
+        # 1. Request cooperative cancellation on all active views first
+        for view in views:
+            request_cancel = getattr(view, "request_cancel", None)
+            if callable(request_cancel):
+                request_cancel()
+
+        # 2. Terminate active subprocesses on app runner and distinct doctor runner
         self._process_runner.terminate_all()
+        doctor_runner = getattr(self._doctor_service, "process_runner", None)
+        if doctor_runner is not None and doctor_runner is not self._process_runner:
+            doctor_runner.terminate_all()
+
+        # 3. Wait boundedly on each view's background QThread within shared deadline
+        for view in views:
+            shutdown_worker = getattr(view, "shutdown_worker", None)
+            if callable(shutdown_worker):
+                remaining_ms = max(0, int((deadline - time.monotonic()) * 1000))
+                shutdown_worker(remaining_ms)
+
         event.accept()
 
     @property

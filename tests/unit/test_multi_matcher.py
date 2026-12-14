@@ -915,3 +915,94 @@ def test_multi_matcher_preserves_local_and_cloud_matches_and_variation_tags_acro
         )
 
     asyncio.run(_run())
+
+
+def test_multi_matcher_propagates_runner_locator_and_guards_autospec(
+    candidate_repo: CandidateRepository,
+    tmp_path: Path,
+) -> None:
+    """Verify MultiEngineMatcherService injects runner/locator and ignores autospec child mocks."""
+    from unittest.mock import create_autospec
+    from src.core.process.binary_locator import BinaryLocator
+    from src.core.process.runner import SilentProcessRunner
+
+    shared_runner = SilentProcessRunner()
+    shared_locator = BinaryLocator(bin_dir=tmp_path / "custom_bin")
+
+    # 1. Explicit runner/locator propagate into default VariationSynthesizerService
+    svc_explicit = MultiEngineMatcherService(
+        candidate_repo=candidate_repo,
+        runner=shared_runner,
+        locator=shared_locator,
+    )
+    assert svc_explicit.synthesizer.runner is shared_runner
+    assert svc_explicit.synthesizer.locator is shared_locator
+
+    # 2. Real LocalMatcherService runner/locator are reused when explicit args are omitted
+    real_local = LocalMatcherService(
+        candidate_repo=candidate_repo,
+        locator=shared_locator,
+        runner=shared_runner,
+    )
+    assert real_local.runner is shared_runner
+    assert real_local.locator is shared_locator
+
+    svc_from_local = MultiEngineMatcherService(
+        candidate_repo=candidate_repo,
+        local_matcher=real_local,
+    )
+    assert svc_from_local.synthesizer.runner is shared_runner
+    assert svc_from_local.synthesizer.locator is shared_locator
+
+    # 3. Autospec LocalMatcherService child mocks must NOT be used as runner/locator fallbacks
+    autospec_local = create_autospec(LocalMatcherService, instance=True)
+    svc_from_autospec = MultiEngineMatcherService(
+        candidate_repo=candidate_repo,
+        local_matcher=autospec_local,
+    )
+    assert isinstance(svc_from_autospec.synthesizer.runner, SilentProcessRunner)
+    assert isinstance(svc_from_autospec.synthesizer.locator, BinaryLocator)
+    assert svc_from_autospec.synthesizer.runner is not autospec_local.runner
+    assert svc_from_autospec.synthesizer.locator is not autospec_local.locator
+
+
+def test_local_matcher_extract_hashes_refreshes_path_with_pathsep_split(
+    candidate_repo: CandidateRepository,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify LocalMatcherService.extract_hashes refreshes ffmpeg dir in PATH using split(os.pathsep)."""
+    import os
+    from src.core.process.binary_locator import BinaryLocator
+    from src.core.process.runner import SilentProcessRunner
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    # Path that contains str(bin_dir) as a substring but is NOT an exact PATH entry
+    unrelated_superdir = str(bin_dir) + "_extra"
+    monkeypatch.setenv("PATH", unrelated_superdir)
+
+    locator = BinaryLocator(bin_dir=tmp_path / "empty_initially")
+    local = LocalMatcherService(
+        candidate_repo=candidate_repo,
+        locator=locator,
+        runner=SilentProcessRunner(),
+    )
+
+    # Now update bin_dir and create executable ffmpeg after __init__
+    ffmpeg_bin = bin_dir / "ffmpeg"
+    ffmpeg_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+    ffmpeg_bin.chmod(0o755)
+    locator.bin_dir = bin_dir
+
+    audio = tmp_path / "clip.wav"
+    audio.write_bytes(b"RIFF")
+
+    mock_analyzer = MagicMock()
+    mock_analyzer.wavfile2hashes.return_value = [(1, 2)]
+    with patch("audfprint_analyze.Analyzer", return_value=mock_analyzer):
+        hashes = local.extract_hashes(audio)
+
+    assert len(hashes) == 1
+    path_entries = os.environ.get("PATH", "").split(os.pathsep)
+    assert str(bin_dir.resolve()) in path_entries

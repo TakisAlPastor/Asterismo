@@ -2,16 +2,30 @@
 
 from __future__ import annotations
 
+import multiprocessing
 import sys
 from pathlib import Path
-from PySide6.QtWidgets import QApplication
+from typing import Sequence
 
 from src.core.config.constants import (
     APP_NAME,
+    AUDFPRINT_WORKER_FLAG,
     SECRETS_FILENAME,
     STATE_DB_FILENAME,
     STATE_DIRNAME,
 )
+
+# Early headless worker gate: must execute before importing PySide6, UI, or SQLite
+# so frozen audfprint subprocesses never initialize Qt or open asterismo_state.db.
+if __name__ == "__main__":
+    multiprocessing.freeze_support()
+    if len(sys.argv) > 1 and sys.argv[1] == AUDFPRINT_WORKER_FLAG:
+        from src.core.fingerprinter.audfprint_runtime import run_audfprint_worker
+
+        sys.exit(run_audfprint_worker(sys.argv[2:]))
+
+from PySide6.QtWidgets import QApplication
+
 from src.core.config.models import WorkspacePaths
 
 from src.core.config.secrets_store import SecretsStore
@@ -35,102 +49,126 @@ from src.ui.main_window import MainWindow
 from src.ui.theme import build_stylesheet
 
 
-def bootstrap_application(base_dir: Path | None = None) -> tuple[QApplication, MainWindow]:
-    """Initialize core databases, services, and MainWindow shell."""
+def _bootstrap_with_resources(
+    base_dir: Path | None = None,
+) -> tuple[QApplication, MainWindow, DatabaseManager]:
+    """Initialize core databases, services, and MainWindow, wiring deterministic DB shutdown."""
     if base_dir is None:
         if getattr(sys, "frozen", False):
             base_dir = Path(sys.executable).resolve().parent
         else:
             base_dir = Path(__file__).resolve().parent.parent
 
-    # 1. Initialize Database and run migrations (V1, V2)
+    # 1. Initialize Database and run migrations (V1, V2, V3)
     state_dir = base_dir.resolve() / STATE_DIRNAME
     db_file = state_dir / STATE_DB_FILENAME
 
     db_manager = DatabaseManager(db_file)
-    migration_manager = MigrationManager(db_manager)
-    migration_manager.apply_all()
+    try:
+        migration_manager = MigrationManager(db_manager)
+        migration_manager.apply_all()
 
-    # 2. Instantiate repositories and load application settings
-    settings_repo = SettingsRepository(db=db_manager, base_dir=base_dir)
-    harvest_repo = HarvestRepository(db=db_manager)
-    catalog_repo = CatalogRepository(db=db_manager)
-    secrets_store = SecretsStore(base_dir / SECRETS_FILENAME)
-    app_settings = settings_repo.load()
+        # 2. Instantiate repositories and load application settings
+        settings_repo = SettingsRepository(db=db_manager, base_dir=base_dir)
+        harvest_repo = HarvestRepository(db=db_manager)
+        catalog_repo = CatalogRepository(db=db_manager)
+        secrets_store = SecretsStore(base_dir / SECRETS_FILENAME)
+        app_settings = settings_repo.load()
 
-    # 3. Ensure configured active workspace directories exist
-    app_settings.paths.ensure_directories()
+        # 3. Ensure configured active workspace directories exist
+        app_settings.paths.ensure_directories()
 
-    process_runner = SilentProcessRunner()
-    binary_locator = BinaryLocator(bin_dir=app_settings.paths.bin_dir)
-    doctor_service = DependencyDoctorService(
-        binary_locator=binary_locator,
-        process_runner=process_runner,
-    )
+        process_runner = SilentProcessRunner()
+        doctor_process_runner = SilentProcessRunner()
+        binary_locator = BinaryLocator(bin_dir=app_settings.paths.bin_dir)
+        doctor_service = DependencyDoctorService(
+            binary_locator=binary_locator,
+            process_runner=doctor_process_runner,
+        )
 
-    audio_splitter = AudioSplitterService(
-        runner=process_runner,
-        locator=binary_locator,
-    )
-    builder_service = FingerprintBuilderService(
-        runner=process_runner,
-        locator=binary_locator,
-        catalog_repo=catalog_repo,
-    )
-    web_crawler = WebDirectoryCrawler()
+        audio_splitter = AudioSplitterService(
+            runner=process_runner,
+            locator=binary_locator,
+        )
+        builder_service = FingerprintBuilderService(
+            runner=process_runner,
+            locator=binary_locator,
+            catalog_repo=catalog_repo,
+        )
+        web_crawler = WebDirectoryCrawler()
 
-    harvester_service = HarvesterService(
-        harvest_repo=harvest_repo,
-        catalog_repo=catalog_repo,
-        settings_repo=settings_repo,
-        splitter=audio_splitter,
-        builder=builder_service,
-        crawler=web_crawler,
-    )
-    catalog_service = CatalogService(
-        catalog_repo=catalog_repo,
-        builder=builder_service,
-    )
-    candidate_repo = CandidateRepository(db=db_manager)
-    candidate_reconciler = CandidateReconciler(
-        candidate_repo=candidate_repo,
-        splitter=audio_splitter,
-    )
-    matcher_service = LocalMatcherService(
-        candidate_repo=candidate_repo,
-        locator=binary_locator,
-        runner=process_runner,
-    )
-    # 4. Initialize Qt Application
-    app = QApplication.instance()
-    if app is None:
-        app = QApplication(sys.argv)
-    app.setApplicationName(APP_NAME)
-    app.setStyleSheet(build_stylesheet(app_settings.theme))
+        harvester_service = HarvesterService(
+            harvest_repo=harvest_repo,
+            catalog_repo=catalog_repo,
+            settings_repo=settings_repo,
+            splitter=audio_splitter,
+            builder=builder_service,
+            crawler=web_crawler,
+        )
+        catalog_service = CatalogService(
+            catalog_repo=catalog_repo,
+            builder=builder_service,
+        )
+        candidate_repo = CandidateRepository(db=db_manager)
+        candidate_reconciler = CandidateReconciler(
+            candidate_repo=candidate_repo,
+            splitter=audio_splitter,
+        )
+        matcher_service = LocalMatcherService(
+            candidate_repo=candidate_repo,
+            locator=binary_locator,
+            runner=process_runner,
+        )
+        # 4. Initialize Qt Application
+        app = QApplication.instance()
+        if app is None:
+            app = QApplication(sys.argv)
+        app.setApplicationName(APP_NAME)
+        app.setStyleSheet(build_stylesheet(app_settings.theme))
 
-    # 5. Build Main Window
-    window = MainWindow(
-        base_dir=base_dir,
-        settings_repo=settings_repo,
-        secrets_store=secrets_store,
-        doctor_service=doctor_service,
-        process_runner=process_runner,
-        harvester_service=harvester_service,
-        catalog_service=catalog_service,
-        candidate_repo=candidate_repo,
-        catalog_repo=catalog_repo,
-        matcher_service=matcher_service,
-        candidate_reconciler=candidate_reconciler,
-    )
+        # 5. Build Main Window
+        window = MainWindow(
+            base_dir=base_dir,
+            settings_repo=settings_repo,
+            secrets_store=secrets_store,
+            doctor_service=doctor_service,
+            process_runner=process_runner,
+            harvester_service=harvester_service,
+            catalog_service=catalog_service,
+            candidate_repo=candidate_repo,
+            catalog_repo=catalog_repo,
+            matcher_service=matcher_service,
+            candidate_reconciler=candidate_reconciler,
+            binary_locator=binary_locator,
+        )
 
+        app.aboutToQuit.connect(db_manager.close)
+        return app, window, db_manager
+    except Exception:
+        db_manager.close()
+        raise
+
+
+def bootstrap_application(base_dir: Path | None = None) -> tuple[QApplication, MainWindow]:
+    """Initialize core databases, services, and MainWindow shell."""
+    app, window, _ = _bootstrap_with_resources(base_dir=base_dir)
     return app, window
 
 
-def main() -> int:
-    """Run GUI desktop event loop."""
-    app, window = bootstrap_application()
-    window.show()
-    return app.exec()
+def main(argv: Sequence[str] | None = None) -> int:
+    """Run GUI desktop event loop or headless audfprint worker mode."""
+    effective_argv = list(sys.argv[1:] if argv is None else argv)
+    if effective_argv and effective_argv[0] == AUDFPRINT_WORKER_FLAG:
+        from src.core.fingerprinter.audfprint_runtime import run_audfprint_worker
+
+        return run_audfprint_worker(effective_argv[1:])
+
+    app, window, db_manager = _bootstrap_with_resources()
+    try:
+        window.show()
+        return app.exec()
+    finally:
+        db_manager.close()
 
 
 if __name__ == "__main__":

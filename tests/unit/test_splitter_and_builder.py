@@ -1,6 +1,8 @@
 """Unit tests for AudioSplitterService and FingerprintBuilderService."""
 from __future__ import annotations
 
+import os
+import sys
 import threading
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -539,6 +541,95 @@ def test_builder_subprocess_multipart_merge_and_failures(tmp_path: Path) -> None
     assert mock_runner.run_streaming.call_count == 2
     assert mock_runner.run.call_count == 1
     assert list(work_dir.glob("*.part*")) == []
+
+
+def test_builder_subprocess_frozen_single_and_multipart_commands_and_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify frozen build_batch_subprocess uses --audfprint-worker, PYTHONUNBUFFERED=1, and omits PYTHONPATH."""
+    mock_runner = MagicMock(spec=SilentProcessRunner)
+    mock_locator = MagicMock(spec=BinaryLocator)
+    mock_locator.locate.return_value = None
+    service = FingerprintBuilderService(runner=mock_runner, locator=mock_locator)
+
+    meipass = tmp_path / "meipass"
+    (meipass / "src" / "core" / "fingerprinter" / "audfprint").mkdir(parents=True)
+
+    # First verify source mode has no trailing os.pathsep when PYTHONPATH is empty
+    monkeypatch.setattr(sys, "frozen", False, raising=False)
+    monkeypatch.delenv("PYTHONPATH", raising=False)
+
+    work_dir = tmp_path / "work"
+    single_audio = tmp_path / "s0.wav"
+    single_audio.write_bytes(b"RIFF")
+    single_out = tmp_path / "out" / "source_single.pklz"
+
+    captured_source_envs: list[dict[str, str]] = []
+
+    def _run_source_streaming(cmd, on_stdout_line=None, **kwargs):
+        captured_source_envs.append(kwargs["env"])
+        Path(cmd[cmd.index("--dbase") + 1]).write_bytes(b"PKLZ")
+        return ProcessResult(returncode=0, stdout="", stderr="", command=tuple(cmd))
+
+    mock_runner.run_streaming.side_effect = _run_source_streaming
+    with patch("hash_table.HashTable", return_value=MagicMock(names=["s0.wav"])):
+        service.build_batch_subprocess([single_audio], single_out, work_dir=work_dir, parts=1)
+
+    assert captured_source_envs[0]["PYTHONUNBUFFERED"] == "1"
+    assert not captured_source_envs[0]["PYTHONPATH"].endswith(os.pathsep)
+
+    # Now simulate frozen mode for single-part and multi-part (>= 16 tracks + newmerge)
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "_MEIPASS", str(meipass), raising=False)
+    monkeypatch.delenv("PYTHONPATH", raising=False)
+
+    frozen_cmds: list[list[str]] = []
+    frozen_envs: list[dict[str, str]] = []
+
+    def _run_frozen_streaming(cmd, on_stdout_line=None, **kwargs):
+        frozen_cmds.append(list(cmd))
+        frozen_envs.append(kwargs["env"])
+        Path(cmd[cmd.index("--dbase") + 1]).write_bytes(b"PKLZ")
+        return ProcessResult(returncode=0, stdout="", stderr="", command=tuple(cmd))
+
+    def _run_frozen_merge(cmd, **kwargs):
+        frozen_cmds.append(list(cmd))
+        frozen_envs.append(kwargs["env"])
+        Path(cmd[cmd.index("--dbase") + 1]).write_bytes(b"MERGED")
+        return ProcessResult(returncode=0, stdout="", stderr="", command=tuple(cmd))
+
+    mock_runner.run_streaming.side_effect = _run_frozen_streaming
+    mock_runner.run.side_effect = _run_frozen_merge
+
+    # Single-part frozen
+    frozen_single_out = tmp_path / "out" / "frozen_single.pklz"
+    with patch("hash_table.HashTable", return_value=MagicMock(names=["s0.wav"])):
+        service.build_batch_subprocess([single_audio], frozen_single_out, work_dir=work_dir, parts=1)
+
+    assert frozen_cmds[0][:3] == [sys.executable, "--audfprint-worker", "new"]
+    assert "-u" not in frozen_cmds[0]
+    assert not any("audfprint.py" in part for part in frozen_cmds[0])
+    assert frozen_envs[0]["PYTHONUNBUFFERED"] == "1"
+    assert "PYTHONPATH" not in frozen_envs[0]
+
+    # Multi-part frozen (16 tracks, 2 parts + newmerge)
+    frozen_cmds.clear()
+    frozen_envs.clear()
+    tracks = [tmp_path / f"track_{i:02d}.wav" for i in range(16)]
+    for t in tracks:
+        t.write_bytes(b"RIFF")
+    frozen_multi_out = tmp_path / "out" / "frozen_multi.pklz"
+    with patch("hash_table.HashTable", return_value=MagicMock(names=["track_00.wav"])):
+        service.build_batch_subprocess(tracks, frozen_multi_out, work_dir=work_dir, parts=2)
+
+    assert len(frozen_cmds) == 3  # 2 parts + 1 newmerge
+    for cmd, env in zip(frozen_cmds, frozen_envs):
+        assert cmd[:2] == [sys.executable, "--audfprint-worker"]
+        assert "-u" not in cmd
+        assert not any("audfprint.py" in part for part in cmd)
+        assert env["PYTHONUNBUFFERED"] == "1"
+        assert "PYTHONPATH" not in env
+    assert any(cmd[2] == "newmerge" for cmd in frozen_cmds)
 
 
 def test_builder_inspect_pklz_errors_and_empty_or_cancelled_batches(tmp_path: Path) -> None:

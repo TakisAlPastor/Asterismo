@@ -20,12 +20,60 @@ from pathlib import Path
 import sqlite3
 import threading
 from typing import TypeVar
+import weakref
 
 _T = TypeVar("_T")
 
 
 class DatabaseError(RuntimeError):
     """Domain exception raised when database operations fail."""
+
+
+def _safe_close_connection(conn: sqlite3.Connection) -> None:
+    """Roll back any uncommitted state and close a SQLite connection safely."""
+    try:
+        conn.rollback()
+    except sqlite3.Error:
+        pass
+    try:
+        conn.close()
+    except sqlite3.Error:
+        pass
+
+
+def _finalize_thread_connection(
+    conn: sqlite3.Connection,
+    open_connections: set[sqlite3.Connection],
+    lock: threading.RLock,
+) -> None:
+    """Release and close a thread-local SQLite connection when its thread exits."""
+    with lock:
+        if conn not in open_connections:
+            return
+        open_connections.discard(conn)
+    _safe_close_connection(conn)
+
+
+class _ThreadConnectionSlot:
+    """Weak-referenceable holder binding a thread-local connection to its exit finalizer."""
+
+    __slots__ = ("conn", "finalizer", "__weakref__")
+
+    def __init__(
+        self,
+        conn: sqlite3.Connection,
+        open_connections: set[sqlite3.Connection],
+        lock: threading.RLock,
+    ) -> None:
+        self.conn = conn
+        # weakref.finalize holds only a weak reference to self (no reference cycle)
+        self.finalizer = weakref.finalize(
+            self,
+            _finalize_thread_connection,
+            conn,
+            open_connections,
+            lock,
+        )
 
 
 class DatabaseManager:
@@ -55,14 +103,21 @@ class DatabaseManager:
         """Check if an active connection exists for the current context."""
         if self._is_memory:
             return self._memory_conn is not None
-        return getattr(self._local, "conn", None) is not None
+        return getattr(self._local, "slot", None) is not None
+
+    @property
+    def open_connection_count(self) -> int:
+        """Return the number of currently tracked open SQLite connections."""
+        with self._lock:
+            return len(self._open_connections)
 
     @property
     def _conn(self) -> sqlite3.Connection | None:
         """Compatibility accessor returning connection for current thread or memory DB."""
         if self._is_memory:
             return self._memory_conn
-        return getattr(self._local, "conn", None)
+        slot: _ThreadConnectionSlot | None = getattr(self._local, "slot", None)
+        return slot.conn if slot is not None else None
 
     def _create_connection(self) -> sqlite3.Connection:
         """Instantiate a new SQLite connection with configured PRAGMAs applied."""
@@ -110,13 +165,15 @@ class DatabaseManager:
                 self._memory_conn = conn
                 return conn
 
-        conn = getattr(self._local, "conn", None)
-        if conn is not None:
-            return conn
+        slot: _ThreadConnectionSlot | None = getattr(self._local, "slot", None)
+        if slot is not None:
+            return slot.conn
 
         with self._lock:
             conn = self._create_connection()
-            self._local.conn = conn
+            self._local.slot = _ThreadConnectionSlot(
+                conn, self._open_connections, self._lock
+            )
             return conn
 
     @contextmanager
@@ -211,16 +268,58 @@ class DatabaseManager:
         """Query multiple rows using parameterized values."""
         return self._run_query(sql, params, lambda cursor: cursor.fetchall())
 
-    def close(self) -> None:
-        """Close connection if open."""
+    def close_thread_connection(self) -> bool:
+        """Close and untrack the calling thread's file-backed SQLite connection.
+
+        Returns True if a thread-local connection was closed, or False for
+        in-memory databases or threads without an open connection. Raises
+        DatabaseError if called while a transaction is active on this thread.
+        """
+        if self._is_memory:
+            return False
+
+        slot: _ThreadConnectionSlot | None = getattr(self._local, "slot", None)
+        if slot is None:
+            return False
+
+        depth, _ = self._get_tx_state()
+        if depth > 0:
+            raise DatabaseError(
+                "Cannot close thread SQLite connection while a transaction is active."
+            )
+
+        slot.finalizer.detach()
+        self._local.slot = None
+        self._set_tx_state(0, False)
+
         with self._lock:
-            for conn in list(self._open_connections):
-                try:
-                    conn.close()
-                except sqlite3.Error:
-                    pass
+            was_tracked = slot.conn in self._open_connections
+            self._open_connections.discard(slot.conn)
+
+        if was_tracked:
+            _safe_close_connection(slot.conn)
+        return was_tracked
+
+    def close(self) -> None:
+        """Close all tracked SQLite connections safely and idempotently."""
+        with self._lock:
+            conns = list(self._open_connections)
             self._open_connections.clear()
             self._memory_conn = None
             self._memory_tx_depth = 0
             self._memory_tx_aborted = False
+            old_local = self._local
             self._local = threading.local()
+
+        for conn in conns:
+            _safe_close_connection(conn)
+        # Release old_local outside the lock so any thread-local finalizer never re-enters self._lock
+        del old_local
+
+    def __enter__(self) -> DatabaseManager:
+        """Enter context manager and return self."""
+        return self
+
+    def __exit__(self, exc_type: object, exc_val: object, exc_tb: object) -> None:
+        """Close all tracked connections when exiting context manager."""
+        self.close()

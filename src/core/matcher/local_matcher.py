@@ -13,7 +13,7 @@ import numpy as np
 
 from src.core.config.constants import (
     AUDFPRINT_DEFAULT_DENSITY,
-    DEP_KEY_FFMPEG,
+    BIN_NAME_FFMPEG,
     LOCAL_MATCH_DOMINANCE_RATIO,
     LOCAL_MATCH_EARLY_STOP_THRESHOLD,
     LOCAL_MATCH_MAX_ALIGNMENTS_PER_ID,
@@ -55,19 +55,34 @@ class LocalMatcherService:
         self._runner = runner or SilentProcessRunner()
         self._ensure_environment()
 
+    @property
+    def runner(self) -> SilentProcessRunner:
+        """Configured subprocess runner."""
+        return self._runner
+
+    @property
+    def locator(self) -> BinaryLocator:
+        """Configured external binary locator."""
+        return self._locator
+
     def _ensure_environment(self) -> None:
         """Prepend ffmpeg directory to system PATH for audio_read compatibility."""
         ensure_audfprint_importable()
-        ffmpeg_path = self._locator.locate(DEP_KEY_FFMPEG)
+        ffmpeg_path = self._locator.locate(BIN_NAME_FFMPEG)
         if ffmpeg_path is not None:
             bin_dir = str(ffmpeg_path.parent)
-            if bin_dir not in os.environ.get("PATH", ""):
-                os.environ["PATH"] = f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"
+            current_path = os.environ.get("PATH", "")
+            path_entries = current_path.split(os.pathsep) if current_path else []
+            if bin_dir not in path_entries:
+                os.environ["PATH"] = (
+                    f"{bin_dir}{os.pathsep}{current_path}" if current_path else bin_dir
+                )
 
     def extract_hashes(
         self, audio_path: Path, density: float = AUDFPRINT_DEFAULT_DENSITY
     ) -> np.ndarray:
         """Extract acoustic landmark hashes for a candidate recording."""
+        self._ensure_environment()
         import audfprint_analyze  # type: ignore[import-not-found]
 
         resolved_path = audio_path.resolve()

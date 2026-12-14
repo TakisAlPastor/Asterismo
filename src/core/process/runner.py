@@ -21,6 +21,9 @@ from typing import Callable, Mapping, Sequence
 from src.core.config.constants import (
     DEFAULT_SUBPROCESS_TIMEOUT_SEC,
     ENCODING_ERROR_POLICY,
+    ENV_PYTHONIOENCODING,
+    ENV_PYTHONUTF8,
+    ENV_PYTHONUTF8_ENABLED,
     STREAM_POLL_INTERVAL_SECONDS,
     UTF8_ENCODING,
     WIN32_CREATE_NO_WINDOW,
@@ -70,6 +73,8 @@ class SilentProcessRunner:
             startupinfo.wShowWindow = WIN32_SW_HIDE
 
         run_env = os.environ.copy()
+        run_env[ENV_PYTHONUTF8] = ENV_PYTHONUTF8_ENABLED
+        run_env[ENV_PYTHONIOENCODING] = UTF8_ENCODING
         if env:
             run_env.update(env)
 
@@ -255,12 +260,39 @@ class SilentProcessRunner:
             except OSError:
                 pass
 
-    def terminate_all(self) -> None:
-        """Terminate all currently active processes managed by this runner."""
+    def terminate_all(self, grace_timeout: float = 1.0) -> None:
+        """Terminate all currently active processes managed by this runner without holding _lock."""
         with self._lock:
-            pids = list(self._active_processes.keys())
-            for pid in pids:
-                proc = self._active_processes.get(pid)
-                if proc and proc.poll() is None:
-                    self._kill_process(proc)
+            procs = list(self._active_processes.values())
             self._active_processes.clear()
+
+        # Pass 1: send graceful termination signal to all running processes
+        alive: list[subprocess.Popen[str]] = []
+        for proc in procs:
+            try:
+                if proc.poll() is None:
+                    proc.terminate()
+                    alive.append(proc)
+            except OSError:
+                pass
+
+        # Wait against a single shared monotonic grace deadline across all alive processes
+        deadline = time.monotonic() + max(0.0, grace_timeout)
+        survivors: list[subprocess.Popen[str]] = []
+        for proc in alive:
+            try:
+                if proc.poll() is not None:
+                    continue
+                remaining = max(0.0, deadline - time.monotonic())
+                proc.wait(timeout=remaining)
+            except (subprocess.TimeoutExpired, OSError):
+                survivors.append(proc)
+
+        # Pass 2: force-kill and reap any processes that survived the grace period
+        for proc in survivors:
+            try:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=0.5)
+            except (subprocess.TimeoutExpired, OSError):
+                pass

@@ -58,6 +58,9 @@ from src.core.matcher.candidate_reconciler import CandidateReconciler
 from src.core.matcher.local_matcher import LocalMatcherService
 from src.core.matcher.multi_matcher import MultiEngineMatcherService
 from src.core.notifications import DiscordWebhookService, ReportExporterService
+from src.core.process.binary_locator import BinaryLocator
+from src.core.process.runner import SilentProcessRunner
+from src.core.config.constants import WORKER_SHUTDOWN_TIMEOUT_MS
 from src.ui.theme import (
     CARD_BORDER_RADIUS,
     FONT_SIZE_BODY,
@@ -68,6 +71,11 @@ from src.ui.theme import (
     LAYOUT_MARGIN_STD,
     LAYOUT_SPACING_SMALL,
     LAYOUT_SPACING_STD,
+)
+from src.ui.workers.lifecycle import (
+    finalize_finished_qthread,
+    is_thread_running,
+    shutdown_qthread,
 )
 from src.ui.workers.matcher_worker import LocalMatcherWorker, MatcherWorker
 
@@ -95,6 +103,8 @@ class ScannerView(QWidget):
         reconciler: CandidateReconciler,
         settings_repo: SettingsRepository,
         secrets_store: SecretsStore | None = None,
+        process_runner: SilentProcessRunner | None = None,
+        binary_locator: BinaryLocator | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -104,6 +114,8 @@ class ScannerView(QWidget):
         self._reconciler = reconciler
         self._settings_repo = settings_repo
         self._secrets_store = secrets_store
+        self._process_runner = process_runner
+        self._binary_locator = binary_locator
         self._multi_matcher: MultiEngineMatcherService | None = (
             matcher_service if isinstance(
                 matcher_service, MultiEngineMatcherService) else None
@@ -455,7 +467,7 @@ class ScannerView(QWidget):
         if self._multi_matcher:
             for adapter in self._multi_matcher.cloud_adapters:
                 if getattr(adapter, "engine_name", None) == ENGINE_NAME_AUDIOTAG:
-                    is_exhausted = getattr(adapter, "quota_exhausted", False)
+                    is_exhausted = bool(getattr(adapter, "is_quota_exhausted", False))
                     break
 
         has_audiotag = bool(
@@ -543,10 +555,23 @@ class ScannerView(QWidget):
         if isinstance(self._matcher_service, MultiEngineMatcherService):
             return self._matcher_service
 
-        settings = self._settings_repo.load() if self._settings_repo else None
-        bin_dir = settings.paths.bin_dir if settings else None
-        from src.core.process.binary_locator import BinaryLocator
-        locator = BinaryLocator(bin_dir)
+        locator = self._binary_locator
+        if locator is None:
+            cand_locator = getattr(self._matcher_service, "locator", None)
+            if isinstance(cand_locator, BinaryLocator):
+                locator = cand_locator
+            else:
+                settings = self._settings_repo.load() if self._settings_repo else None
+                bin_dir = settings.paths.bin_dir if settings else None
+                locator = BinaryLocator(bin_dir)
+
+        runner = self._process_runner
+        if runner is None:
+            cand_runner = getattr(self._matcher_service, "runner", None)
+            if isinstance(cand_runner, SilentProcessRunner):
+                runner = cand_runner
+            else:
+                runner = SilentProcessRunner()
 
         secrets = self._secrets_store.load() if self._secrets_store else None
         cloud_adapters: list[RecognitionEngine] = [ShazamAdapter()]
@@ -554,6 +579,7 @@ class ScannerView(QWidget):
             cloud_adapters.append(
                 AcoustIDAdapter(
                     api_key=secrets.acoustid_api_key.strip(),
+                    runner=runner,
                     locator=locator,
                 )
             )
@@ -561,6 +587,7 @@ class ScannerView(QWidget):
             cloud_adapters.append(
                 AudioTagAdapter(
                     api_key=secrets.audiotag_api_key.strip(),
+                    runner=runner,
                     locator=locator,
                 )
             )
@@ -574,6 +601,8 @@ class ScannerView(QWidget):
             candidate_repo=self._candidate_repo,
             local_matcher=local_matcher,
             cloud_adapters=cloud_adapters,
+            runner=runner,
+            locator=locator,
         )
         return self._multi_matcher
 
@@ -930,7 +959,7 @@ class ScannerView(QWidget):
     @Slot()
     def start_scan(self) -> None:
         """Initiate background acoustic matching worker across configured engines."""
-        if self._worker_thread is not None and self._worker_thread.isRunning():
+        if is_thread_running(self._worker_thread):
             return
 
         selected_candidates = self.get_selected_candidates()
@@ -1014,7 +1043,6 @@ class ScannerView(QWidget):
         self._worker.scan_completed.connect(self._on_scan_completed)
         self._worker.finished.connect(self._worker_thread.quit)
         self._worker.finished.connect(self._worker.deleteLater)
-        self._worker_thread.finished.connect(self._worker_thread.deleteLater)
         self._worker_thread.finished.connect(self._on_worker_teardown)
 
         self._worker_thread.start()
@@ -1025,6 +1053,47 @@ class ScannerView(QWidget):
         if self._worker is not None:
             self._worker.cancel()
             self._status_label.setText("Cancelling scan...")
+
+    def request_cancel(self) -> None:
+        """Request cooperative cancellation of active scan worker without altering UI if idle."""
+        if self._worker is not None and is_thread_running(self._worker_thread):
+            self._worker.cancel()
+
+    def shutdown_worker(self, timeout_ms: int = WORKER_SHUTDOWN_TIMEOUT_MS) -> bool:
+        """Stop active MatcherWorker thread boundedly before window teardown."""
+        self.request_cancel()
+        thread = self._worker_thread
+        worker = self._worker
+
+        def _disconnect() -> None:
+            if worker is not None:
+                for sig, slot in (
+                    (worker.status_changed, self._status_label.setText),
+                    (worker.progress_updated, self._on_worker_progress),
+                    (worker.variation_progress, self._on_variation_progress),
+                    (worker.log_emitted, self.log_requested),
+                    (worker.candidate_completed, self._on_candidate_completed),
+                    (worker.scan_completed, self._on_scan_completed),
+                ):
+                    try:
+                        sig.disconnect(slot)
+                    except RuntimeError:
+                        pass
+            if thread is not None:
+                try:
+                    thread.finished.disconnect(self._on_worker_teardown)
+                except RuntimeError:
+                    pass
+
+        stopped = shutdown_qthread(
+            thread,
+            worker,
+            timeout_ms=timeout_ms,
+            disconnect_signals=_disconnect,
+        )
+        self._worker = None
+        self._worker_thread = None
+        return stopped
 
     @Slot(str, str)
     def _on_variation_progress(self, filename: str, variation_label: str) -> None:
@@ -1052,8 +1121,10 @@ class ScannerView(QWidget):
     @Slot()
     def _on_worker_teardown(self) -> None:
         """Restore button states when worker terminates."""
+        thread = self._worker_thread
         self._worker = None
         self._worker_thread = None
+        finalize_finished_qthread(thread)
         self._btn_start_scan.setEnabled(True)
         self._btn_cancel_scan.setEnabled(False)
         self._progress_bar.setVisible(False)

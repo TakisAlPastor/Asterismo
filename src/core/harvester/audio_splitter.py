@@ -11,11 +11,11 @@ from typing import Callable, Sequence
 import threading
 
 from src.core.config.constants import (
+    BIN_NAME_FFMPEG,
+    BIN_NAME_FFPROBE,
     DEFAULT_PROBE_WORKER_COUNT,
     DEFAULT_SPLIT_SEGMENT_SECONDS,
     DEFAULT_SPLIT_THRESHOLD_SECONDS,
-    DEP_KEY_FFMPEG,
-    DEP_KEY_FFPROBE,
     FFMPEG_SLICE_TIMEOUT_SEC,
     FFPROBE_TIMEOUT_SEC,
     PART_FILE_SUFFIX,
@@ -126,7 +126,7 @@ class AudioSplitterService:
 
     def probe_duration(self, file_path: Path) -> float | None:
         """Probe audio duration in seconds using ffprobe. Returns None if unreadable."""
-        ffprobe_path = self._locator.locate(DEP_KEY_FFPROBE)
+        ffprobe_path = self._locator.locate(BIN_NAME_FFPROBE)
         if ffprobe_path is None:
             raise AudioSplitterError(
                 "ffprobe binary not found on local bin or system PATH.")
@@ -192,7 +192,7 @@ class AudioSplitterService:
         if length <= 0:
             return False
 
-        ffmpeg_path = self._locator.locate(DEP_KEY_FFMPEG)
+        ffmpeg_path = self._locator.locate(BIN_NAME_FFMPEG)
         if ffmpeg_path is None:
             raise AudioSplitterError(
                 "ffmpeg binary not found on local bin or system PATH.")

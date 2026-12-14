@@ -6,9 +6,39 @@ from typing import Iterator
 from PySide6.QtWidgets import QApplication
 import pytest
 
-from src.core.config.constants import MEMORY_DB_TARGET
+from src.core.config.constants import (
+    DEP_KEY_FFMPEG,
+    DEP_KEY_FFPROBE,
+    MEMORY_DB_TARGET,
+)
 from src.core.database.connection import DatabaseManager
 from src.core.database.migrations import ALL_MIGRATIONS, MigrationManager
+from src.core.process.binary_locator import BinaryLocator
+
+
+def skip_if_missing_binaries(
+    *binary_keys: str,
+    locator: BinaryLocator | None = None,
+) -> None:
+    """Skip the active test cleanly when any required external binary is unavailable."""
+    active_locator = locator or BinaryLocator()
+    missing = [key for key in binary_keys if active_locator.locate(key) is None]
+    if missing:
+        pytest.skip(
+            f"Required external binary not available in test environment: {', '.join(missing)}"
+        )
+
+
+@pytest.fixture
+def require_ffmpeg() -> None:
+    """Skip test if ffmpeg is unavailable in local bin/ or system PATH."""
+    skip_if_missing_binaries(DEP_KEY_FFMPEG)
+
+
+@pytest.fixture
+def require_ffmpeg_and_ffprobe() -> None:
+    """Skip test if ffmpeg or ffprobe is unavailable in local bin/ or system PATH."""
+    skip_if_missing_binaries(DEP_KEY_FFMPEG, DEP_KEY_FFPROBE)
 
 
 @pytest.fixture(scope="session")
