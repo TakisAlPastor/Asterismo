@@ -454,3 +454,23 @@ def test_ytdlp_adapter_download_cancellation(tmp_path: Path) -> None:
                 tmp_path,
                 cancel_event=cancel_event,
             )
+
+
+def test_ytdlp_adapter_ffmpeg_location_configured_omitted_and_overridable() -> None:
+    """Verify YtDlpAdapter emits ffmpeg_location when set, omits when None, and allows extra_opts override."""
+    bundled_dir = Path("/bundle/_internal/bin")
+    adapter_with_ffmpeg = YtDlpAdapter(ffmpeg_location=bundled_dir)
+    opts_with_ffmpeg = adapter_with_ffmpeg._build_opts()
+    assert opts_with_ffmpeg["ffmpeg_location"] == str(bundled_dir)
+
+    adapter_default = YtDlpAdapter()
+    opts_default = adapter_default._build_opts()
+    assert "ffmpeg_location" not in opts_default
+
+    override_path = "/custom/override/bin"
+    adapter_override = YtDlpAdapter(
+        ffmpeg_location=bundled_dir,
+        extra_opts={"ffmpeg_location": override_path},
+    )
+    opts_override = adapter_override._build_opts()
+    assert opts_override["ffmpeg_location"] == override_path

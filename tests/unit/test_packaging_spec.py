@@ -311,3 +311,33 @@ def test_asterismo_spec_execution_posix_bundles_audfprint_and_posix_binaries(
     # POSIX binaries: executable ffmpeg + libfoo.so.1.2 + libbar.dylib; no .exe/.DLL/.BAT/dotfiles/README
     bin_names = {Path(src).name for src, dest in binaries if dest == "bin"}
     assert bin_names == {"ffmpeg", "libfoo.so.1.2", "libbar.dylib"}
+
+
+def test_asterismo_spec_disables_upx_and_bundles_third_party_licenses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify upx=False on EXE and COLLECT, and THIRD_PARTY_LICENSES.txt enters datas targeting '.'."""
+    _, tree = _parse_spec_tree()
+
+    exe_call = _find_calls_by_name(tree, "EXE")[0]
+    exe_upx = _get_keyword_value(exe_call, "upx")
+    assert isinstance(exe_upx, ast.Constant) and exe_upx.value is False, "EXE must set upx=False"
+
+    collect_call = _find_calls_by_name(tree, "COLLECT")[0]
+    collect_upx = _get_keyword_value(collect_call, "upx")
+    assert isinstance(collect_upx, ast.Constant) and collect_upx.value is False, (
+        "COLLECT must set upx=False"
+    )
+
+    spec_root = _populate_spec_fixture(tmp_path)
+    licenses_file = spec_root / "packaging" / "THIRD_PARTY_LICENSES.txt"
+    licenses_file.parent.mkdir(parents=True, exist_ok=True)
+    licenses_file.write_text("Third-party notices\n", encoding="utf-8")
+    monkeypatch.setattr(sys, "platform", "linux")
+
+    captured = _execute_spec_with_stubs(spec_root)
+    datas: list[tuple[str, str]] = captured["analysis_kwargs"]["datas"]
+    binaries: list[tuple[str, str]] = captured["analysis_kwargs"]["binaries"]
+
+    assert (str(licenses_file), ".") in datas
+    assert not any("THIRD_PARTY_LICENSES.txt" in src for src, _ in binaries)

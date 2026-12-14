@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Asterismo
+Comment=Unified desktop audio research, acoustic fingerprinting, and multi-engine lostwave identification suite
+Exec=Asterismo
+Icon=asterismo
+Categories=AudioVideo;Audio;Utility;
+Terminal=false
+StartupNotify=true

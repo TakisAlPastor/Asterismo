@@ -1,0 +1,207 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    name: Build Windows (x64 Portable)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv and Python 3.12
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          python-version: "3.12"
+
+      - name: Resolve release version
+        shell: pwsh
+        run: |
+          if ("${{ github.ref }}".StartsWith("refs/tags/v")) {
+            $version = "${{ github.ref_name }}"
+          } else {
+            $shortSha = "${{ github.sha }}".Substring(0, 7)
+            $version = "dev-$shortSha"
+          }
+          "RELEASE_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Provision and verify pinned Windows external binaries
+        run: uv run --no-project python scripts/fetch_binaries.py --platform win-x64 --verify
+
+      - name: Sync packaging dependencies
+        run: uv sync --frozen --group packaging
+
+      - name: Build PyInstaller bundle
+        run: uv run --frozen --no-sync pyinstaller asterismo.spec --clean --noconfirm
+
+      - name: Smoke-test frozen Windows bundle
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          & dist\Asterismo\Asterismo.exe --audfprint-worker --version
+          if ($LASTEXITCODE -ne 0) {
+            throw "Frozen audfprint worker smoke check failed with exit code $LASTEXITCODE"
+          }
+          $requiredFiles = @(
+            "dist\Asterismo\_internal\bin\ffmpeg.exe",
+            "dist\Asterismo\_internal\bin\ffprobe.exe",
+            "dist\Asterismo\_internal\bin\fpcalc.exe",
+            "dist\Asterismo\_internal\THIRD_PARTY_LICENSES.txt"
+          )
+          foreach ($file in $requiredFiles) {
+            if (-not (Test-Path $file -PathType Leaf)) {
+              throw "Missing expected bundled file: $file"
+            }
+          }
+
+      - name: Package Windows portable zip
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path release-assets | Out-Null
+          $zipPath = "release-assets\Asterismo-$env:RELEASE_VERSION-windows-x64-portable.zip"
+          Compress-Archive -Path "dist\Asterismo" -DestinationPath $zipPath -Force
+
+      - name: Upload Windows release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-x64
+          path: release-assets/*.zip
+          if-no-files-found: error
+
+  build-linux:
+    name: Build Linux (x86_64 tar.gz & AppImage)
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv and Python 3.12
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          python-version: "3.12"
+
+      - name: Install headless Qt XCB and OpenGL system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libegl1 \
+            libgl1 \
+            libxkbcommon0 \
+            libdbus-1-3 \
+            libxcb-cursor0 \
+            libxcb-icccm4 \
+            libxcb-image0 \
+            libxcb-keysyms1 \
+            libxcb-randr0 \
+            libxcb-render-util0 \
+            libxcb-shape0 \
+            libxcb-xinerama0 \
+            libxcb-xkb1
+
+      - name: Resolve release version
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            echo "RELEASE_VERSION=${GITHUB_REF_NAME}" >> "$GITHUB_ENV"
+          else
+            echo "RELEASE_VERSION=dev-${GITHUB_SHA::7}" >> "$GITHUB_ENV"
+          fi
+
+      - name: Provision and verify pinned static Linux external binaries
+        run: uv run --no-project python scripts/fetch_binaries.py --platform linux-x64 --verify
+
+      - name: Sync packaging dependencies
+        run: uv sync --frozen --group packaging
+
+      - name: Build PyInstaller bundle
+        run: uv run --frozen --no-sync pyinstaller asterismo.spec --clean --noconfirm
+
+      - name: Smoke-test frozen Linux bundle
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          set -euo pipefail
+          ./dist/Asterismo/Asterismo --audfprint-worker --version
+          for bin_file in ffmpeg ffprobe fpcalc; do
+            test -x "dist/Asterismo/_internal/bin/${bin_file}"
+          done
+          test -f "dist/Asterismo/_internal/THIRD_PARTY_LICENSES.txt"
+
+      - name: Package Linux portable tar.gz
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          tar -C dist -czf "release-assets/Asterismo-${RELEASE_VERSION}-linux-x86_64.tar.gz" Asterismo
+
+      - name: Build Linux AppImage
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+          ARCH: x86_64
+        run: |
+          set -euo pipefail
+          rm -rf AppDir
+          mkdir -p AppDir/usr/bin
+          cp -a dist/Asterismo/. AppDir/usr/bin/
+          install -m 0755 packaging/linux/AppRun AppDir/AppRun
+          install -m 0644 packaging/linux/asterismo.desktop AppDir/asterismo.desktop
+          install -m 0644 packaging/linux/asterismo.svg AppDir/asterismo.svg
+          ln -sf asterismo.svg AppDir/.DirIcon
+
+          curl -fsSL -o appimagetool-x86_64.AppImage \
+            https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x appimagetool-x86_64.AppImage
+          ./appimagetool-x86_64.AppImage AppDir "release-assets/Asterismo-${RELEASE_VERSION}-x86_64.AppImage"
+          chmod +x "release-assets/Asterismo-${RELEASE_VERSION}-x86_64.AppImage"
+
+      - name: Upload Linux release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-x86_64
+          path: |
+            release-assets/*.tar.gz
+            release-assets/*.AppImage
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    runs-on: ubuntu-latest
+    needs: [build-windows, build-linux]
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: release-assets
+        run: |
+          set -euo pipefail
+          sha256sum Asterismo-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh release create "${GITHUB_REF_NAME}" \
+            release-assets/* \
+            --title "Asterismo ${GITHUB_REF_NAME}" \
+            --generate-notes

@@ -1,0 +1,63 @@
+{
+  "schema_version": 1,
+  "platforms": {
+    "win-x64": {
+      "archives": [
+        {
+          "name": "ffmpeg",
+          "version": "9.1 (n9.1-7-gb19b76de55, autobuild-2026-11-30-12-45)",
+          "url": "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45/ffmpeg-n9.1-7-gb19b76de55-win64-gpl-9.1.zip",
+          "sha256": "9eed0a1d7afe36f2ecb44c03104a545c62ef87cc017f7d862ea18bffe0204a14",
+          "format": "zip",
+          "extract": {
+            "bin/ffmpeg.exe": "ffmpeg.exe",
+            "bin/ffprobe.exe": "ffprobe.exe"
+          },
+          "license": "GPL-3.0-or-later",
+          "source_url": "https://github.com/BtbN/FFmpeg-Builds/releases/tag/autobuild-2026-11-30-12-45"
+        },
+        {
+          "name": "fpcalc",
+          "version": "1.6.2",
+          "url": "https://github.com/acoustid/chromaprint/releases/download/v1.6.2/chromaprint-fpcalc-1.6.2-windows-x86_64.zip",
+          "sha256": "b74369726676670af3ab0eadff45f960cf969fdf4a87a971ba37eaf8d530e874",
+          "format": "zip",
+          "extract": {
+            "fpcalc.exe": "fpcalc.exe"
+          },
+          "license": "LGPL-2.1-or-later / MIT",
+          "source_url": "https://github.com/acoustid/chromaprint/releases/tag/v1.6.2"
+        }
+      ]
+    },
+    "linux-x64": {
+      "archives": [
+        {
+          "name": "ffmpeg",
+          "version": "9.1 (n9.1-7-gb19b76de55, autobuild-2026-11-30-12-45)",
+          "url": "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45/ffmpeg-n9.1-7-gb19b76de55-linux64-gpl-9.1.tar.xz",
+          "sha256": "1baa4ab43583a6c9882e7c7e61ed3bf16f8f09254c9a4265d616c30fe1fdf173",
+          "format": "tar.xz",
+          "extract": {
+            "bin/ffmpeg": "ffmpeg",
+            "bin/ffprobe": "ffprobe"
+          },
+          "license": "GPL-3.0-or-later",
+          "source_url": "https://github.com/BtbN/FFmpeg-Builds/releases/tag/autobuild-2026-11-30-12-45"
+        },
+        {
+          "name": "fpcalc",
+          "version": "1.6.2",
+          "url": "https://github.com/acoustid/chromaprint/releases/download/v1.6.2/chromaprint-fpcalc-1.6.2-linux-x86_64.tar.gz",
+          "sha256": "c968ad4a0821592a79b158fb2e1f46cbe0a22a0a1dbc0743c67d68e75d15d2bb",
+          "format": "tar.gz",
+          "extract": {
+            "fpcalc": "fpcalc"
+          },
+          "license": "LGPL-2.1-or-later / MIT",
+          "source_url": "https://github.com/acoustid/chromaprint/releases/tag/v1.6.2"
+        }
+      ]
+    }
+  }
+}

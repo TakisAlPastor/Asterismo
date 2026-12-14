@@ -15,6 +15,7 @@ from src.core.config.constants import (
     BACKOFF_INITIAL_SECONDS,
     BACKOFF_MAX_SECONDS,
     BACKOFF_MULTIPLIER,
+    BIN_NAME_FFMPEG,
     COMMENT_LINE_PREFIX,
     DEFAULT_BATCH_SIZE,
     MAX_QUEUE_LINKS,
@@ -98,12 +99,7 @@ class HarvesterService:
         self._splitter = splitter
         self._builder = builder
         self._crawler = crawler or WebDirectoryCrawler()
-        self._ytdlp_factory = ytdlp_factory or (
-            lambda cookies, impersonate: YtDlpAdapter(
-                cookie_source=cookies,
-                impersonate_target=impersonate,
-            )
-        )
+        self._ytdlp_factory = ytdlp_factory or self._default_ytdlp_factory
 
         self._pause_gate = threading.Event()
         self._pause_gate.set()  # set() = running, clear() = paused
@@ -113,6 +109,22 @@ class HarvesterService:
         self._lock = threading.Lock()
         self._backoff_lock = threading.Lock()
         self._backoff_until = 0.0
+
+    def _default_ytdlp_factory(
+        self,
+        cookies: BrowserCookieSource,
+        impersonate: str,
+    ) -> YtDlpAdapter:
+        """Create a YtDlpAdapter wired with the BinaryLocator-resolved FFmpeg directory."""
+        locator = getattr(self._splitter, "locator", None) or getattr(
+            self._splitter, "_locator", None
+        )
+        ffmpeg_path = locator.locate(BIN_NAME_FFMPEG) if locator is not None else None
+        return YtDlpAdapter(
+            cookie_source=cookies,
+            impersonate_target=impersonate,
+            ffmpeg_location=ffmpeg_path.parent if ffmpeg_path is not None else None,
+        )
 
     # --------------------------------------------------------------------------
     # Lifecycle State Machine Controls
