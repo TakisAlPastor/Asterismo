@@ -159,6 +159,8 @@ def test_temporary_variation_lifecycle(dummy_audio_file: Path, tmp_path: Path) -
     )
 
     def _fake_run(cmd, timeout=None):
+        if "-filters" in cmd:
+            return ProcessResult(returncode=0, stdout="rubberband", stderr="", command=tuple(cmd))
         out_path = Path(cmd[-1])
         out_path.write_bytes(b"TEMP_WAV")
         return ProcessResult(returncode=0, stdout="", stderr="", command=tuple(cmd))
@@ -196,6 +198,8 @@ def test_iterate_ephemeral_variations(dummy_audio_file: Path, tmp_path: Path) ->
     )
 
     def _fake_run(cmd, timeout=None):
+        if "-filters" in cmd:
+            return ProcessResult(returncode=0, stdout="rubberband", stderr="", command=tuple(cmd))
         out_path = Path(cmd[-1])
         out_path.write_bytes(b"TEMP_WAV")
         return ProcessResult(returncode=0, stdout="", stderr="", command=tuple(cmd))
@@ -235,6 +239,8 @@ def test_iterate_ephemeral_variations_cancellation(dummy_audio_file: Path, tmp_p
     )
 
     def _fake_run(cmd, timeout=None):
+        if "-filters" in cmd:
+            return ProcessResult(returncode=0, stdout="rubberband", stderr="", command=tuple(cmd))
         out_path = Path(cmd[-1])
         out_path.write_bytes(b"TEMP_WAV")
         return ProcessResult(returncode=0, stdout="", stderr="", command=tuple(cmd))
@@ -260,3 +266,173 @@ def test_iterate_ephemeral_variations_cancellation(dummy_audio_file: Path, tmp_p
 
     # Confirm all temp files were purged
     assert len(list(tmp_path.glob("*.wav"))) == 0
+
+
+def test_has_rubberband_filter_probes_and_caches_by_path_and_mtime(tmp_path: Path) -> None:
+    """Verify has_rubberband_filter probes ffmpeg -filters once per (path, mtime_ns) and re-probes on mtime change."""
+    mock_runner = MagicMock()
+    mock_locator = MagicMock()
+    ffmpeg_exe = tmp_path / "ffmpeg"
+    ffmpeg_exe.write_bytes(b"v1")
+
+    mock_runner.run.return_value = ProcessResult(
+        returncode=0,
+        stdout=" ... rubberband        A->A      Apply time-stretching\n",
+        stderr="",
+        command=(str(ffmpeg_exe), "-filters"),
+    )
+
+    service = VariationSynthesizerService(
+        runner=mock_runner, locator=mock_locator, workspace_temp_dir=tmp_path
+    )
+
+    # First probe hits runner
+    assert service.has_rubberband_filter(ffmpeg_exe) is True
+    assert mock_runner.run.call_count == 1
+    assert mock_runner.run.call_args[0][0] == [str(ffmpeg_exe), "-filters"]
+
+    # Second call with same file and mtime uses cache
+    assert service.has_rubberband_filter(ffmpeg_exe) is True
+    assert mock_runner.run.call_count == 1
+
+    # Bump mtime to simulate binary replacement -> cache invalidated, re-probed
+    import os
+
+    st = ffmpeg_exe.stat()
+    os.utime(ffmpeg_exe, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+    mock_runner.run.return_value = ProcessResult(
+        returncode=0,
+        stdout=" ... atempo            A->A      Adjust audio tempo\n",
+        stderr="",
+        command=(str(ffmpeg_exe), "-filters"),
+    )
+
+    assert service.has_rubberband_filter(ffmpeg_exe) is False
+    assert mock_runner.run.call_count == 2
+
+
+def test_synthesize_semitone_falls_back_when_rubberband_unavailable(
+    dummy_audio_file: Path, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Verify semitone_pitch falls back to asetrate+atempo+aresample and logs a warning when rubberband is absent."""
+    mock_runner = MagicMock()
+    mock_locator = MagicMock()
+    ffmpeg_exe = tmp_path / "ffmpeg"
+    ffmpeg_exe.write_bytes(b"fake-ffmpeg")
+    mock_locator.locate.return_value = ffmpeg_exe
+
+    synth_commands: list[list[str]] = []
+
+    def _fake_run(cmd, timeout=None):
+        if "-filters" in cmd:
+            return ProcessResult(
+                returncode=0,
+                stdout=" ... atempo            A->A      Adjust audio tempo\n",
+                stderr="",
+                command=tuple(cmd),
+            )
+        synth_commands.append(list(cmd))
+        out_path = Path(cmd[-1])
+        out_path.write_bytes(b"FALLBACK_WAV")
+        return ProcessResult(returncode=0, stdout="", stderr="", command=tuple(cmd))
+
+    mock_runner.run.side_effect = _fake_run
+    service = VariationSynthesizerService(
+        runner=mock_runner, locator=mock_locator, workspace_temp_dir=tmp_path
+    )
+
+    with caplog.at_level("WARNING"):
+        variation = service.synthesize_variation(
+            dummy_audio_file,
+            variation_type="semitone_pitch",
+            parameter_value=1.0,
+            use_rubberband=True,
+        )
+
+    assert variation.variation_path.exists()
+    assert len(synth_commands) == 1
+    filter_idx = synth_commands[0].index("-filter:a") + 1
+    filter_str = synth_commands[0][filter_idx]
+    assert "rubberband" not in filter_str
+    assert "asetrate=" in filter_str
+    assert "atempo=" in filter_str
+    assert "aresample=" in filter_str
+    assert any("rubberband" in rec.message.lower() for rec in caplog.records)
+
+
+def test_synthesize_semitone_uses_rubberband_and_caches_across_calls(
+    dummy_audio_file: Path, tmp_path: Path
+) -> None:
+    """Verify semitone_pitch probes once and uses rubberband across multiple variations."""
+    mock_runner = MagicMock()
+    mock_locator = MagicMock()
+    ffmpeg_exe = tmp_path / "ffmpeg"
+    ffmpeg_exe.write_bytes(b"fake-ffmpeg")
+    mock_locator.locate.return_value = ffmpeg_exe
+
+    probe_calls = 0
+    synth_filters: list[str] = []
+
+    def _fake_run(cmd, timeout=None):
+        nonlocal probe_calls
+        if "-filters" in cmd:
+            probe_calls += 1
+            return ProcessResult(
+                returncode=0,
+                stdout=" ... rubberband        A->A      Apply time-stretching\n",
+                stderr="",
+                command=tuple(cmd),
+            )
+        filter_idx = cmd.index("-filter:a") + 1
+        synth_filters.append(cmd[filter_idx])
+        Path(cmd[-1]).write_bytes(b"RB_WAV")
+        return ProcessResult(returncode=0, stdout="", stderr="", command=tuple(cmd))
+
+    mock_runner.run.side_effect = _fake_run
+    service = VariationSynthesizerService(
+        runner=mock_runner, locator=mock_locator, workspace_temp_dir=tmp_path
+    )
+
+    service.synthesize_variation(dummy_audio_file, "semitone_pitch", 1.0, use_rubberband=True)
+    service.synthesize_variation(dummy_audio_file, "semitone_pitch", -1.0, use_rubberband=True)
+
+    assert probe_calls == 1
+    assert len(synth_filters) == 2
+    assert all("rubberband=" in f for f in synth_filters)
+
+
+def test_synthesize_semitone_bypasses_probe_when_use_rubberband_false(
+    dummy_audio_file: Path, tmp_path: Path
+) -> None:
+    """Verify explicit use_rubberband=False skips ffmpeg -filters probe."""
+    mock_runner = MagicMock()
+    mock_locator = MagicMock()
+    ffmpeg_exe = tmp_path / "ffmpeg"
+    ffmpeg_exe.write_bytes(b"fake-ffmpeg")
+    mock_locator.locate.return_value = ffmpeg_exe
+
+    commands: list[list[str]] = []
+
+    def _fake_run(cmd, timeout=None):
+        commands.append(list(cmd))
+        Path(cmd[-1]).write_bytes(b"WAV")
+        return ProcessResult(returncode=0, stdout="", stderr="", command=tuple(cmd))
+
+    mock_runner.run.side_effect = _fake_run
+    service = VariationSynthesizerService(
+        runner=mock_runner, locator=mock_locator, workspace_temp_dir=tmp_path
+    )
+
+    service.synthesize_variation(
+        dummy_audio_file,
+        variation_type="semitone_pitch",
+        parameter_value=1.0,
+        use_rubberband=False,
+    )
+
+    assert len(commands) == 1
+    assert "-filters" not in commands[0]
+    filter_str = commands[0][commands[0].index("-filter:a") + 1]
+    assert "asetrate=" in filter_str
+    assert "atempo=" in filter_str
+    assert "aresample=" in filter_str

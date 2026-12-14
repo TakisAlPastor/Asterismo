@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+from collections.abc import Sequence
 from PySide6.QtCore import QObject, Signal, Slot
 
 from src.core.config.constants import (
@@ -18,7 +19,9 @@ from src.core.config.constants import (
     DEP_KEY_WINGET,
 )
 from src.core.config.models import DependencyStatus
+from src.core.process.binary_provisioner import ProvisioningCancelledError
 from src.core.process.dependency_doctor import DependencyDoctorService
+from src.ui import strings as ui_strings
 
 
 class DoctorWorker(QObject):
@@ -27,12 +30,20 @@ class DoctorWorker(QObject):
     # Typed Qt 6 signals
     log_emitted = Signal(str)
     check_completed = Signal(dict)
+    progress_updated = Signal(int, int, str)
     provision_completed = Signal(bool, str)
     finished = Signal()
 
-    def __init__(self, doctor_service: DependencyDoctorService) -> None:
+    def __init__(
+        self,
+        doctor_service: DependencyDoctorService,
+        download_components: Sequence[str] | None = None,
+    ) -> None:
         super().__init__()
         self._doctor = doctor_service
+        self._download_components: tuple[str, ...] | None = (
+            tuple(download_components) if download_components is not None else None
+        )
         self._cancel_event = threading.Event()
 
     def cancel(self) -> None:
@@ -137,6 +148,47 @@ class DoctorWorker(QObject):
                 err_msg = f"Failed to provision {package_id}: {exc}"
                 self.log_emitted.emit(err_msg)
                 self.provision_completed.emit(False, err_msg)
+        finally:
+            self.finished.emit()
+
+    @Slot()
+    @Slot(object)
+    def run_verified_download(self, components: Sequence[str] | None = None) -> None:
+        """Download, verify SHA-256, and atomically install missing external binaries."""
+        target_components = (
+            self._download_components if components is None else components
+        )
+        try:
+            if self._cancel_event.is_set():
+                self.log_emitted.emit(ui_strings.DOCTOR_LOG_DOWNLOAD_CANCELLED)
+                self.provision_completed.emit(False, ui_strings.DOCTOR_STATUS_CANCELLED)
+                return
+
+            self.log_emitted.emit(ui_strings.DOCTOR_LOG_START_DOWNLOAD)
+
+            def _on_progress(done: int, total: int | None, stage: str) -> None:
+                self.progress_updated.emit(done, -1 if total is None else total, stage)
+
+            installed = self._doctor.provision_verified_binaries(
+                components=target_components,
+                cancel_event=self._cancel_event,
+                progress_callback=_on_progress,
+                log_callback=self.log_emitted.emit,
+            )
+            names = ", ".join(p.name for p in installed)
+            self.log_emitted.emit(
+                ui_strings.DOCTOR_LOG_DOWNLOAD_SUCCESS_FMT.format(message=names)
+            )
+            self.provision_completed.emit(True, names)
+        except ProvisioningCancelledError:
+            self.log_emitted.emit(ui_strings.DOCTOR_LOG_DOWNLOAD_CANCELLED)
+            self.provision_completed.emit(False, ui_strings.DOCTOR_STATUS_CANCELLED)
+        except Exception as exc:
+            err_msg = str(exc)
+            self.log_emitted.emit(
+                ui_strings.DOCTOR_LOG_DOWNLOAD_FAILED_FMT.format(message=err_msg)
+            )
+            self.provision_completed.emit(False, err_msg)
         finally:
             self.finished.emit()
 

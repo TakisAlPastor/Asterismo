@@ -192,7 +192,6 @@ class TestSecurityAndExtraction:
                 platform_key="win-x64",
                 bin_dir=bin_dir,
                 manifest_path=manifest_path,
-                licenses_path=tmp_path / "THIRD_PARTY_LICENSES.txt",
                 downloader=fake_download,
             )
 
@@ -260,7 +259,7 @@ class TestSecurityAndExtraction:
             )
         assert not (tmp_path / "evil").exists()
 
-    def test_windows_provisioning_extracts_verified_binaries_and_licenses(
+    def test_windows_provisioning_extracts_verified_binaries_without_licenses_file(
         self, tmp_path: Path
     ) -> None:
         ffmpeg_zip = tmp_path / "ffmpeg.zip"
@@ -284,7 +283,6 @@ class TestSecurityAndExtraction:
             _build_valid_manifest(win_ffmpeg_sha=ffmpeg_sha, win_fpcalc_sha=fpcalc_sha),
         )
         bin_dir = tmp_path / "bin"
-        licenses_path = tmp_path / "THIRD_PARTY_LICENSES.txt"
 
         def fake_download(url: str, dest: Path) -> None:
             src = ffmpeg_zip if "ffmpeg" in url else fpcalc_zip
@@ -294,7 +292,6 @@ class TestSecurityAndExtraction:
             platform_key="win-x64",
             bin_dir=bin_dir,
             manifest_path=manifest_path,
-            licenses_path=licenses_path,
             downloader=fake_download,
         )
 
@@ -304,11 +301,8 @@ class TestSecurityAndExtraction:
         assert (bin_dir / "fpcalc.exe").read_bytes() == b"WIN-FPCALC"
         assert not (bin_dir / "README.txt").exists()
         assert not (bin_dir / ".staging").exists()
-        assert licenses_path.is_file()
-        lic_text = licenses_path.read_text(encoding="utf-8")
-        assert "GPL-3.0-or-later" in lic_text
-        assert "https://github.com/BtbN/FFmpeg-Builds" in lic_text
-        assert "https://github.com/acoustid/chromaprint" in lic_text
+        assert not hasattr(fb, "write_third_party_licenses")
+        assert not (tmp_path / "THIRD_PARTY_LICENSES.txt").exists()
 
     def test_linux_provisioning_extracts_tar_archives_with_0755_mode(
         self, tmp_path: Path
@@ -335,7 +329,6 @@ class TestSecurityAndExtraction:
             _build_valid_manifest(linux_ffmpeg_sha=ffmpeg_sha, linux_fpcalc_sha=fpcalc_sha),
         )
         bin_dir = tmp_path / "bin"
-        licenses_path = tmp_path / "THIRD_PARTY_LICENSES.txt"
 
         def fake_download(url: str, dest: Path) -> None:
             src = ffmpeg_tar if "ffmpeg" in url else fpcalc_tar
@@ -345,7 +338,6 @@ class TestSecurityAndExtraction:
             platform_key="linux-x64",
             bin_dir=bin_dir,
             manifest_path=manifest_path,
-            licenses_path=licenses_path,
             downloader=fake_download,
         )
 
@@ -388,7 +380,6 @@ class TestIdempotencyAndForce:
         (bin_dir / "ffmpeg").write_bytes(b"EXISTING-FFMPEG")
         (bin_dir / "ffprobe").write_bytes(b"EXISTING-FFPROBE")
         (bin_dir / "fpcalc").write_bytes(b"EXISTING-FPCALC")
-        licenses_path = tmp_path / "THIRD_PARTY_LICENSES.txt"
 
         download_calls: list[str] = []
 
@@ -401,7 +392,6 @@ class TestIdempotencyAndForce:
             platform_key="linux-x64",
             bin_dir=bin_dir,
             manifest_path=manifest_path,
-            licenses_path=licenses_path,
             force=False,
             downloader=fake_download,
         )
@@ -412,7 +402,6 @@ class TestIdempotencyAndForce:
             platform_key="linux-x64",
             bin_dir=bin_dir,
             manifest_path=manifest_path,
-            licenses_path=licenses_path,
             force=True,
             downloader=fake_download,
         )

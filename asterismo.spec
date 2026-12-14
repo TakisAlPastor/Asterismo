@@ -14,28 +14,10 @@ import sys
 block_cipher = None
 spec_root = Path(globals().get("SPECPATH", Path(__file__).parent if "__file__" in globals() else ".")).resolve()
 
-# 1. Collect external binaries filtered by target OS
-bin_dir = spec_root / "bin"
+# 1. Lean release: external OS binaries (ffmpeg, ffprobe, fpcalc) are provisioned on-demand
 binaries = []
-if bin_dir.is_dir():
-    for bin_file in sorted(bin_dir.iterdir()):
-        if not bin_file.is_file():
-            continue
-        suffix_lower = bin_file.suffix.lower()
-        if sys.platform == "win32":
-            if suffix_lower in {".exe", ".dll"}:
-                binaries.append((str(bin_file), "bin"))
-        else:
-            if bin_file.name.startswith("."):
-                continue
-            if suffix_lower in {".exe", ".dll", ".bat", ".cmd"}:
-                continue
-            suffixes_lower = [s.lower() for s in bin_file.suffixes]
-            is_shared_lib = ".so" in suffixes_lower or suffix_lower == ".dylib"
-            if is_shared_lib or os.access(bin_file, os.X_OK):
-                binaries.append((str(bin_file), "bin"))
 
-# 2. Collect assets and vendored audfprint Python source files (excluding __pycache__)
+# 2. Collect assets, vendored audfprint Python source files (excluding __pycache__), and manifest
 datas = []
 assets_dir = spec_root / "assets"
 if assets_dir.is_dir():
@@ -47,9 +29,9 @@ if audfprint_dir.is_dir():
         if py_file.is_file() and py_file.parent.name != "__pycache__":
             datas.append((str(py_file), "src/core/fingerprinter/audfprint"))
 
-third_party_licenses = spec_root / "packaging" / "THIRD_PARTY_LICENSES.txt"
-if third_party_licenses.is_file():
-    datas.append((str(third_party_licenses), "."))
+binaries_manifest = spec_root / "packaging" / "binaries.json"
+if binaries_manifest.is_file():
+    datas.append((str(binaries_manifest), "packaging"))
 
 # 3. Explicit hidden imports for dynamic imports and nested adapters
 hidden_imports = [
@@ -91,6 +73,7 @@ hidden_imports = [
     "src.core.database.candidate_repository",
     "src.core.process.runner",
     "src.core.process.binary_locator",
+    "src.core.process.binary_provisioner",
     "src.core.process.dependency_doctor",
     "src.core.harvester.audio_splitter",
     "src.core.harvester.service",
@@ -111,6 +94,7 @@ hidden_imports = [
     "src.core.notifications.discord_webhook",
     "src.core.notifications.report_exporter",
     "src.ui.main_window",
+    "src.ui.strings",
     "src.ui.theme",
     "src.ui.components.log_console",
     "src.ui.views.harvester_view",

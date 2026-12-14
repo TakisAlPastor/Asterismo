@@ -14,7 +14,9 @@ import importlib.util
 import os
 import shutil
 import sys
+import threading
 import zipfile
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Mapping
 
@@ -32,6 +34,7 @@ from src.core.config.constants import (
     DEP_KEY_FPCALC,
     DEP_KEY_PYTHON,
     DEP_KEY_WINGET,
+    FILTER_NAME_RUBBERBAND,
     REQUIRED_PYTHON_PACKAGES,
     UTF8_ENCODING,
     WINGET_CHROMAPRINT_PACKAGE_ID,
@@ -43,6 +46,12 @@ from src.core.fingerprinter.audfprint_runtime import (
     resolve_audfprint_dir,
 )
 from src.core.process.binary_locator import BinaryLocator
+from src.core.process.binary_provisioner import (
+    DEFAULT_BIN_DIR,
+    detect_platform,
+    is_platform_supported,
+    provision_binaries,
+)
 from src.core.process.runner import ProcessResult, SilentProcessRunner
 
 
@@ -94,12 +103,18 @@ class DependencyDoctorService:
                          for line in output.splitlines() if line.strip()]
                 if lines:
                     version_str = lines[0]
+                details = "Operational"
+                if key == DEP_KEY_FFMPEG:
+                    if self._check_ffmpeg_rubberband(path):
+                        details = "Operational (rubberband supported)"
+                    else:
+                        details = "Operational (fallback pitch-shift: rubberband not available)"
                 return DependencyStatus(
                     name=key,
                     state=DependencyState.OK,
                     path=path,
                     version=version_str,
-                    details="Operational",
+                    details=details,
                 )
             return DependencyStatus(
                 name=key,
@@ -114,6 +129,17 @@ class DependencyDoctorService:
                 path=path,
                 details=f"Execution check failed: {exc}",
             )
+
+    def _check_ffmpeg_rubberband(self, ffmpeg_path: Path) -> bool:
+        """Probe whether an operational FFmpeg executable supports the rubberband filter."""
+        try:
+            probe = self._runner.run([str(ffmpeg_path), "-filters"], timeout=10.0)
+            if probe.is_success or probe.returncode == 0:
+                combined = f"{probe.stdout or ''}\n{probe.stderr or ''}"
+                return FILTER_NAME_RUBBERBAND in combined
+        except Exception:
+            return False
+        return False
 
     def check_audfprint(self) -> DependencyStatus:
         """Verify presence, integrity patches, and execution of vendored audfprint."""
@@ -254,6 +280,45 @@ class DependencyDoctorService:
             "--accept-package-agreements",
         ]
         return self._runner.run(cmd, timeout=300.0)
+
+    def is_verified_download_supported(
+        self,
+        *,
+        manifest_path: Path | None = None,
+        platform_key: str | None = None,
+    ) -> bool:
+        """Return True when direct SHA-256-verified binary downloads are supported on this host."""
+        return is_platform_supported(
+            manifest_path=manifest_path,
+            platform_key=platform_key,
+        )
+
+    def provision_verified_binaries(
+        self,
+        components: Sequence[str] | None = None,
+        *,
+        bin_dir: Path | None = None,
+        manifest_path: Path | None = None,
+        platform_key: str | None = None,
+        force: bool = False,
+        cancel_event: threading.Event | None = None,
+        progress_callback: Callable[[int, int | None, str], None] | None = None,
+        log_callback: Callable[[str], None] | None = None,
+    ) -> list[Path]:
+        """Download, SHA-256-verify, and atomically install external binaries into ``bin_dir``."""
+        target_bin_dir = (bin_dir or self._locator.bin_dir or DEFAULT_BIN_DIR).resolve()
+        resolved_platform = platform_key or detect_platform()
+        return provision_binaries(
+            platform_key=resolved_platform,
+            bin_dir=target_bin_dir,
+            manifest_path=manifest_path,
+            components=components,
+            force=force,
+            verify=False,
+            cancel_event=cancel_event,
+            progress_callback=progress_callback,
+            log_callback=log_callback,
+        )
 
     def extract_verified_zip(
         self,

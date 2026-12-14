@@ -28,6 +28,8 @@ from src.core.process.runner import ProcessResult, SilentProcessRunner
 
 logger = logging.getLogger(__name__)
 
+FFMPEG_FILTER_PROBE_TIMEOUT_SEC = 10.0
+
 
 class VariationSynthesizerError(Exception):
     """Raised when audio permutation synthesis fails."""
@@ -75,6 +77,7 @@ class VariationSynthesizerService:
         )
         self._temp_dir.mkdir(parents=True, exist_ok=True)
         self._active_temp_files: set[Path] = set()
+        self._rubberband_cache: dict[tuple[Path, int | None], bool] = {}
         self._lock = threading.Lock()
 
     @property
@@ -139,6 +142,39 @@ class VariationSynthesizerService:
             )
         return ffmpeg_bin
 
+    def has_rubberband_filter(self, ffmpeg_bin: Path) -> bool:
+        """Return whether ``ffmpeg_bin`` advertises the ``rubberband`` filter, cached by (path, mtime_ns)."""
+        resolved = ffmpeg_bin.resolve()
+        try:
+            mtime_ns: int | None = resolved.stat().st_mtime_ns
+        except OSError:
+            mtime_ns = None
+
+        cache_key = (resolved, mtime_ns)
+        with self._lock:
+            cached = self._rubberband_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        supported = False
+        try:
+            result = self._runner.run(
+                [str(ffmpeg_bin), "-filters"],
+                timeout=FFMPEG_FILTER_PROBE_TIMEOUT_SEC,
+            )
+            if result.is_success or result.returncode == 0:
+                combined = f"{result.stdout or ''}\n{result.stderr or ''}"
+                supported = FILTER_NAME_RUBBERBAND in combined
+        except Exception as exc:
+            logger.warning(
+                "Failed to probe FFmpeg filters for '%s': %s", ffmpeg_bin, exc
+            )
+            supported = False
+
+        with self._lock:
+            self._rubberband_cache[cache_key] = supported
+        return supported
+
     def synthesize_variation(
         self,
         input_path: Path,
@@ -167,8 +203,17 @@ class VariationSynthesizerService:
             tag = f"drift_{parameter_value:+.2f}".replace(
                 ".", "_").replace("+", "p").replace("-", "m")
         elif variation_type == "semitone_pitch":
+            effective_rubberband = False
+            if use_rubberband:
+                effective_rubberband = self.has_rubberband_filter(ffmpeg_bin)
+                if not effective_rubberband:
+                    logger.warning(
+                        "FFmpeg '%s' lacks '%s' filter; falling back to asetrate+atempo+aresample.",
+                        ffmpeg_bin,
+                        FILTER_NAME_RUBBERBAND,
+                    )
             filter_str = self.build_semitone_filter(
-                parameter_value, use_rubberband=use_rubberband
+                parameter_value, use_rubberband=effective_rubberband
             )
             label = f"Pitch Shift ({parameter_value:+.1f} st)"
             tag = f"pitch_{parameter_value:+.1f}".replace(

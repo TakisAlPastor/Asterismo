@@ -35,9 +35,6 @@ jobs:
           }
           "RELEASE_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
-      - name: Provision and verify pinned Windows external binaries
-        run: uv run --no-project python scripts/fetch_binaries.py --platform win-x64 --verify
-
       - name: Sync packaging dependencies
         run: uv sync --frozen --group packaging
 
@@ -72,15 +69,18 @@ jobs:
           if ([string]::IsNullOrWhiteSpace($stdout)) {
             throw "Frozen audfprint worker smoke check produced empty stdout."
           }
-          $requiredFiles = @(
+          if (-not (Test-Path "dist\Asterismo\_internal\packaging\binaries.json" -PathType Leaf)) {
+            throw "Missing expected bundled manifest: dist\Asterismo\_internal\packaging\binaries.json"
+          }
+          $forbiddenFiles = @(
             "dist\Asterismo\_internal\bin\ffmpeg.exe",
             "dist\Asterismo\_internal\bin\ffprobe.exe",
             "dist\Asterismo\_internal\bin\fpcalc.exe",
             "dist\Asterismo\_internal\THIRD_PARTY_LICENSES.txt"
           )
-          foreach ($file in $requiredFiles) {
-            if (-not (Test-Path $file -PathType Leaf)) {
-              throw "Missing expected bundled file: $file"
+          foreach ($file in $forbiddenFiles) {
+            if (Test-Path $file) {
+              throw "Unexpected bundled file present in lean release: $file"
             }
           }
 
@@ -139,9 +139,6 @@ jobs:
             echo "RELEASE_VERSION=dev-${GITHUB_SHA::7}" >> "$GITHUB_ENV"
           fi
 
-      - name: Provision and verify pinned static Linux external binaries
-        run: uv run --no-project python scripts/fetch_binaries.py --platform linux-x64 --verify
-
       - name: Sync packaging dependencies
         run: uv sync --frozen --group packaging
 
@@ -154,10 +151,11 @@ jobs:
         run: |
           set -euo pipefail
           ./dist/Asterismo/Asterismo --audfprint-worker --version
+          test -f "dist/Asterismo/_internal/packaging/binaries.json"
           for bin_file in ffmpeg ffprobe fpcalc; do
-            test -x "dist/Asterismo/_internal/bin/${bin_file}"
+            ! test -e "dist/Asterismo/_internal/bin/${bin_file}"
           done
-          test -f "dist/Asterismo/_internal/THIRD_PARTY_LICENSES.txt"
+          ! test -e "dist/Asterismo/_internal/THIRD_PARTY_LICENSES.txt"
 
       - name: Package Linux portable tar.gz
         run: |

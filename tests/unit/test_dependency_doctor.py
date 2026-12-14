@@ -720,3 +720,208 @@ class TestDependencyDoctorService:
         assert status.state == DependencyState.OK
         cmd = mock_run.call_args.args[0]
         assert cmd == [sys.executable, "--audfprint-worker", "--version"]
+
+    def test_check_binary_ffmpeg_reports_rubberband_supported_and_fallback_as_ok(
+        self, tmp_path: Path
+    ) -> None:
+        """Operational FFmpeg reports OK with rubberband supported or fallback pitch-shift details."""
+        runner = SilentProcessRunner()
+        locator = BinaryLocator()
+        doctor = DependencyDoctorService(binary_locator=locator, process_runner=runner)
+        dummy_ffmpeg = tmp_path / "ffmpeg"
+        dummy_ffmpeg.write_text("#!/bin/sh\n", encoding="utf-8")
+
+        def _fake_run_with_rb(cmd, timeout=None):
+            if "-filters" in cmd:
+                return ProcessResult(
+                    returncode=0,
+                    stdout=" ... rubberband        A->A      Apply time-stretching\n",
+                    stderr="",
+                    command=tuple(cmd),
+                )
+            return ProcessResult(
+                returncode=0,
+                stdout="ffmpeg version 9.1\n",
+                stderr="",
+                command=tuple(cmd),
+            )
+
+        with patch.object(locator, "locate", return_value=dummy_ffmpeg):
+            with patch.object(runner, "run", side_effect=_fake_run_with_rb):
+                status_rb = doctor.check_binary(DEP_KEY_FFMPEG, BIN_NAME_FFMPEG, "-version")
+
+        assert status_rb.state == DependencyState.OK
+        assert status_rb.version == "ffmpeg version 9.1"
+        assert "rubberband supported" in status_rb.details.lower()
+
+        def _fake_run_without_rb(cmd, timeout=None):
+            if "-filters" in cmd:
+                return ProcessResult(
+                    returncode=0,
+                    stdout=" ... atempo            A->A      Adjust audio tempo\n",
+                    stderr="",
+                    command=tuple(cmd),
+                )
+            return ProcessResult(
+                returncode=0,
+                stdout="ffmpeg version 7.1\n",
+                stderr="",
+                command=tuple(cmd),
+            )
+
+        with patch.object(locator, "locate", return_value=dummy_ffmpeg):
+            with patch.object(runner, "run", side_effect=_fake_run_without_rb):
+                status_fb = doctor.check_binary(DEP_KEY_FFMPEG, BIN_NAME_FFMPEG, "-version")
+
+        assert status_fb.state == DependencyState.OK
+        assert status_fb.version == "ffmpeg version 7.1"
+        assert "fallback" in status_fb.details.lower()
+        assert "rubberband" in status_fb.details.lower()
+
+    def test_is_verified_download_supported_and_provision_delegation(
+        self, tmp_path: Path
+    ) -> None:
+        """DependencyDoctorService delegates verified binary downloads and platform checks."""
+        bin_dir = tmp_path / "bin"
+        locator = BinaryLocator(bin_dir=bin_dir)
+        runner = SilentProcessRunner()
+        doctor = DependencyDoctorService(binary_locator=locator, process_runner=runner)
+
+        with patch(
+            "src.core.process.dependency_doctor.is_platform_supported",
+            return_value=True,
+        ) as mock_supported:
+            assert doctor.is_verified_download_supported() is True
+            mock_supported.assert_called_once()
+
+        expected_installed = [bin_dir / "ffmpeg", bin_dir / "ffprobe"]
+        with (
+            patch(
+                "src.core.process.dependency_doctor.detect_platform",
+                return_value="linux-x64",
+            ),
+            patch(
+                "src.core.process.dependency_doctor.provision_binaries",
+                return_value=expected_installed,
+            ) as mock_provision,
+        ):
+            installed = doctor.provision_verified_binaries(components=["ffmpeg"])
+
+        assert installed == expected_installed
+        mock_provision.assert_called_once()
+        kwargs = mock_provision.call_args.kwargs
+        assert kwargs["platform_key"] == "linux-x64"
+        assert kwargs["bin_dir"] == bin_dir.resolve()
+        assert kwargs["components"] == ["ffmpeg"]
+
+
+class TestDependencyDoctorViewUI:
+    """UI tests for hybrid DependencyDoctorView actions, platform hints, and progress controls."""
+
+    def test_supported_linux_enables_download_and_shows_copyable_command(
+        self, qapp, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from src.ui.views.dependency_doctor_view import DependencyDoctorView
+
+        monkeypatch.setattr(sys, "platform", "linux")
+        doctor = MagicMock(spec=DependencyDoctorService)
+        doctor.is_verified_download_supported.return_value = True
+
+        view = DependencyDoctorView(doctor)
+        try:
+            view.on_check_completed(
+                {
+                    DEP_KEY_FFMPEG: DependencyStatus(
+                        name=DEP_KEY_FFMPEG, state=DependencyState.MISSING
+                    ),
+                    "ffprobe": DependencyStatus(
+                        name="ffprobe", state=DependencyState.MISSING
+                    ),
+                    DEP_KEY_FPCALC: DependencyStatus(
+                        name=DEP_KEY_FPCALC, state=DependencyState.OK
+                    ),
+                    DEP_KEY_WINGET: DependencyStatus(
+                        name=DEP_KEY_WINGET, state=DependencyState.MISSING
+                    ),
+                }
+            )
+
+            assert view._download_missing_btn.isEnabled() is True
+            assert view._cancel_download_btn.isHidden() is True
+            assert view._winget_ffmpeg_btn.isHidden() is True
+            assert view._native_cmd_bar.isHidden() is False
+            cmd_text = view._native_cmd_edit.text()
+            assert any(pm in cmd_text for pm in ("apt", "dnf", "pacman"))
+        finally:
+            view.close()
+
+    def test_windows_keeps_winget_enabled_and_hides_native_unix_bar(
+        self, qapp, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from src.ui.views.dependency_doctor_view import DependencyDoctorView
+
+        monkeypatch.setattr(sys, "platform", "win32")
+        doctor = MagicMock(spec=DependencyDoctorService)
+        doctor.is_verified_download_supported.return_value = True
+
+        view = DependencyDoctorView(doctor)
+        try:
+            view.on_check_completed(
+                {
+                    DEP_KEY_FFMPEG: DependencyStatus(
+                        name=DEP_KEY_FFMPEG, state=DependencyState.MISSING
+                    ),
+                    "ffprobe": DependencyStatus(
+                        name="ffprobe", state=DependencyState.MISSING
+                    ),
+                    DEP_KEY_FPCALC: DependencyStatus(
+                        name=DEP_KEY_FPCALC, state=DependencyState.MISSING
+                    ),
+                    DEP_KEY_WINGET: DependencyStatus(
+                        name=DEP_KEY_WINGET, state=DependencyState.OK
+                    ),
+                }
+            )
+
+            assert view._download_missing_btn.isEnabled() is True
+            assert view._winget_ffmpeg_btn.isHidden() is False
+            assert view._winget_ffmpeg_btn.isEnabled() is True
+            assert view._winget_fpcalc_btn.isEnabled() is True
+            assert view._native_cmd_bar.isHidden() is True
+        finally:
+            view.close()
+
+    def test_unsupported_macos_disables_download_with_tooltip_and_shows_brew_command(
+        self, qapp, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from src.ui.views.dependency_doctor_view import DependencyDoctorView
+
+        monkeypatch.setattr(sys, "platform", "darwin")
+        doctor = MagicMock(spec=DependencyDoctorService)
+        doctor.is_verified_download_supported.return_value = False
+
+        view = DependencyDoctorView(doctor)
+        try:
+            view.on_check_completed(
+                {
+                    DEP_KEY_FFMPEG: DependencyStatus(
+                        name=DEP_KEY_FFMPEG, state=DependencyState.MISSING
+                    ),
+                    "ffprobe": DependencyStatus(
+                        name="ffprobe", state=DependencyState.MISSING
+                    ),
+                    DEP_KEY_FPCALC: DependencyStatus(
+                        name=DEP_KEY_FPCALC, state=DependencyState.MISSING
+                    ),
+                    DEP_KEY_WINGET: DependencyStatus(
+                        name=DEP_KEY_WINGET, state=DependencyState.MISSING
+                    ),
+                }
+            )
+
+            assert view._download_missing_btn.isEnabled() is False
+            assert "windows" in view._download_missing_btn.toolTip().lower()
+            assert view._native_cmd_bar.isHidden() is False
+            assert "brew install" in view._native_cmd_edit.text()
+        finally:
+            view.close()

@@ -66,13 +66,13 @@ def test_release_workflow_triggers_and_least_privilege_permissions() -> None:
 
 
 def test_build_windows_job_invariants() -> None:
-    """build-windows runs on windows-latest, verifies binaries, builds, smoke-tests, and zips."""
+    """build-windows runs on windows-latest, omits build-time binaries, builds, smoke-tests, and zips."""
     content = _read_workflow()
     job = _extract_job_block(content, "build-windows")
 
     assert "runs-on: windows-latest" in job
     assert "contents: write" not in job
-    assert "scripts/fetch_binaries.py --platform win-x64 --verify" in job
+    assert "fetch_binaries.py" not in job
     assert "uv sync --frozen --group packaging" in job
     assert "pyinstaller asterismo.spec --clean --noconfirm" in job
     assert "--audfprint-worker --version" in job
@@ -81,23 +81,27 @@ def test_build_windows_job_invariants() -> None:
     assert "-RedirectStandardOutput" in job and "-RedirectStandardError" in job
     assert "$proc.ExitCode" in job
     assert "$LASTEXITCODE" not in job
+    assert r"dist\Asterismo\_internal\packaging\binaries.json" in job
     assert "ffmpeg.exe" in job and "ffprobe.exe" in job and "fpcalc.exe" in job
     assert "THIRD_PARTY_LICENSES.txt" in job
+    assert "Unexpected bundled file" in job
     assert "-windows-x64-portable.zip" in job
 
 
 def test_build_linux_job_invariants() -> None:
-    """build-linux runs on ubuntu-22.04, fetches static binaries, smoke-tests, and builds tar.gz + AppImage."""
+    """build-linux runs on ubuntu-22.04, omits build-time binaries, smoke-tests, and builds tar.gz + AppImage."""
     content = _read_workflow()
     job = _extract_job_block(content, "build-linux")
 
     assert "runs-on: ubuntu-22.04" in job
     assert "contents: write" not in job
-    assert "scripts/fetch_binaries.py --platform linux-x64 --verify" in job
+    assert "fetch_binaries.py" not in job
     assert "uv sync --frozen --group packaging" in job
     assert "pyinstaller asterismo.spec --clean --noconfirm" in job
     assert "--audfprint-worker --version" in job
+    assert "dist/Asterismo/_internal/packaging/binaries.json" in job
     assert "THIRD_PARTY_LICENSES.txt" in job
+    assert "! test -e" in job
     assert "-linux-x86_64.tar.gz" in job
     assert "-x86_64.AppImage" in job
     assert "APPIMAGE_EXTRACT_AND_RUN" in job

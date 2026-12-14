@@ -175,6 +175,8 @@ def test_asterismo_spec_hidden_imports_and_excludes() -> None:
         "src.core.fingerprinter.audfprint_runtime",
         "src.core.harvester.url_utils",
         "src.core.harvester.ytdlp_adapter",
+        "src.core.process.binary_provisioner",
+        "src.ui.strings",
         "src.ui.components.log_console",
         "src.ui.workers.lifecycle",
     )
@@ -199,6 +201,9 @@ def test_asterismo_spec_hidden_imports_and_excludes() -> None:
 
     assert "pytest" in excludes, "Test runner 'pytest' should remain excluded from packaged builds."
     assert "scipy" not in excludes, "'scipy' must NOT be excluded from packaged builds."
+    assert not any(
+        mod == "PySide6" or mod.startswith("PySide6.") for mod in excludes
+    ), "PySide6 submodules must NOT be pruned in asterismo.spec."
     for mod in ("PySide6", "numpy", "scipy", "joblib", "docopt", "psutil", "httpx", "shazamio", "yt_dlp", "curl_cffi", "sqlite3"):
         assert mod not in excludes, f"Core runtime module '{mod}' must not be excluded."
 
@@ -247,15 +252,20 @@ def _populate_spec_fixture(tmp_path: Path) -> Path:
     dylib.write_bytes(b"\xcf\xfa\xed\xfe")
     dylib.chmod(0o644)
 
+    packaging_dir = tmp_path / "packaging"
+    packaging_dir.mkdir(parents=True, exist_ok=True)
+    (packaging_dir / "binaries.json").write_text('{"schema_version": 1, "platforms": {}}\n', encoding="utf-8")
+
     return tmp_path
 
 
-def test_asterismo_spec_execution_win32_bundles_audfprint_and_windows_binaries(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("target_platform", ["win32", "linux", "darwin"])
+def test_asterismo_spec_execution_keeps_binaries_empty_and_bundles_audfprint_and_manifest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, target_platform: str
 ) -> None:
-    """Verify stub-executed asterismo.spec on win32 bundles audfprint *.py without __pycache__ and .exe/.dll."""
+    """Verify stub-executed asterismo.spec keeps binaries empty even when bin/ has executables and bundles packaging/binaries.json."""
     spec_root = _populate_spec_fixture(tmp_path)
-    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(sys, "platform", target_platform)
 
     captured = _execute_spec_with_stubs(spec_root)
     datas: list[tuple[str, str]] = captured["analysis_kwargs"]["datas"]
@@ -267,56 +277,18 @@ def test_asterismo_spec_execution_win32_bundles_audfprint_and_windows_binaries(
     assert ("hash_table.py", "src/core/fingerprinter/audfprint") in af_datas
     assert not any("__pycache__" in src or src.endswith(".pyc") for src, _ in datas)
 
-    # Windows binaries: case-insensitive .exe and .dll only
-    bin_names = {Path(src).name for src, dest in binaries if dest == "bin"}
-    assert bin_names == {"fpcalc.exe", "AVCODEC.DLL"}
+    # Lean release: binaries MUST remain empty even when local bin/ contains executables
+    assert binaries == []
+
+    # Pinned manifest is bundled under "packaging"
+    manifest_file = spec_root / "packaging" / "binaries.json"
+    assert (str(manifest_file), "packaging") in datas
 
 
-_POSIX_FIXTURE_EXECUTABLES: frozenset[str] = frozenset({
-    "ffmpeg",
-    "fpcalc.exe",
-    "helper.BAT",
-    ".hidden_exec",
-})
-
-
-def test_asterismo_spec_execution_posix_bundles_audfprint_and_posix_binaries(
+def test_asterismo_spec_disables_upx_and_omits_third_party_licenses(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Verify stub-executed asterismo.spec on POSIX excludes Windows files/dotfiles and collects executables + .so*/.dylib."""
-    is_windows_host = sys.platform == "win32"
-    spec_root = _populate_spec_fixture(tmp_path)
-    monkeypatch.setattr(sys, "platform", "linux")
-
-    if is_windows_host:
-        real_access = os.access
-
-        def _fake_access(path: str | bytes | os.PathLike[str], mode: int) -> bool:
-            if mode == os.X_OK:
-                return Path(os.fsdecode(path)).name in _POSIX_FIXTURE_EXECUTABLES
-            return real_access(path, mode)
-
-        monkeypatch.setattr(os, "access", _fake_access)
-
-    captured = _execute_spec_with_stubs(spec_root)
-    datas: list[tuple[str, str]] = captured["analysis_kwargs"]["datas"]
-    binaries: list[tuple[str, str]] = captured["analysis_kwargs"]["binaries"]
-
-    # Vendored audfprint *.py files bundled without __pycache__ / .pyc
-    af_datas = [(Path(src).name, dest) for src, dest in datas if dest == "src/core/fingerprinter/audfprint"]
-    assert ("audfprint.py", "src/core/fingerprinter/audfprint") in af_datas
-    assert ("hash_table.py", "src/core/fingerprinter/audfprint") in af_datas
-    assert not any("__pycache__" in src or src.endswith(".pyc") for src, _ in datas)
-
-    # POSIX binaries: executable ffmpeg + libfoo.so.1.2 + libbar.dylib; no .exe/.DLL/.BAT/dotfiles/README
-    bin_names = {Path(src).name for src, dest in binaries if dest == "bin"}
-    assert bin_names == {"ffmpeg", "libfoo.so.1.2", "libbar.dylib"}
-
-
-def test_asterismo_spec_disables_upx_and_bundles_third_party_licenses(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Verify upx=False on EXE and COLLECT, and THIRD_PARTY_LICENSES.txt enters datas targeting '.'."""
+    """Verify upx=False on EXE and COLLECT, binaries.json is bundled, and THIRD_PARTY_LICENSES.txt is omitted."""
     _, tree = _parse_spec_tree()
 
     exe_call = _find_calls_by_name(tree, "EXE")[0]
@@ -339,5 +311,6 @@ def test_asterismo_spec_disables_upx_and_bundles_third_party_licenses(
     datas: list[tuple[str, str]] = captured["analysis_kwargs"]["datas"]
     binaries: list[tuple[str, str]] = captured["analysis_kwargs"]["binaries"]
 
-    assert (str(licenses_file), ".") in datas
+    assert (str(spec_root / "packaging" / "binaries.json"), "packaging") in datas
+    assert not any("THIRD_PARTY_LICENSES.txt" in src for src, _ in datas)
     assert not any("THIRD_PARTY_LICENSES.txt" in src for src, _ in binaries)

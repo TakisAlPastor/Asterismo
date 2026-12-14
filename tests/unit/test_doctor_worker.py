@@ -1,201 +1,131 @@
-"""Unit tests for DoctorWorker background diagnostics and winget provisioning."""
+"""Unit tests for DoctorWorker verified binary downloads, cancellation, and QThread teardown."""
+
 from __future__ import annotations
 
+import threading
 from pathlib import Path
 from unittest.mock import MagicMock
 
-from PySide6.QtWidgets import QApplication
+import pytest
+from PySide6.QtCore import QCoreApplication, QThread
 
-from src.core.config.constants import (
-    BIN_NAME_FFMPEG,
-    BIN_NAME_FFPROBE,
-    BIN_NAME_FPCALC,
-    BIN_NAME_WINGET,
-    DEP_KEY_AUDFPRINT,
-    DEP_KEY_FFMPEG,
-    DEP_KEY_FFPROBE,
-    DEP_KEY_FPCALC,
-    DEP_KEY_PYTHON,
-    DEP_KEY_WINGET,
+from src.core.process.binary_provisioner import (
+    ChecksumMismatchError,
+    ProvisioningCancelledError,
 )
-from src.core.config.models import DependencyState, DependencyStatus
-from src.core.process.dependency_doctor import DependencyDoctorService
-from src.core.process.runner import ProcessResult
 from src.ui.workers.doctor_worker import DoctorWorker
+from src.ui.workers.lifecycle import shutdown_qthread
 
 
-def test_doctor_worker_diagnostics_emits_all_checks_and_handles_exception(
-    qapp: QApplication,
-) -> None:
-    """Verify run_diagnostics sweeps all 6 dependencies, emits logs, and handles service errors."""
-    mock_doctor = MagicMock(spec=DependencyDoctorService)
-    mock_doctor.check_binary.side_effect = lambda key, exe, arg: DependencyStatus(
-        name=key, state=DependencyState.OK, path=Path(f"/bin/{exe}"), version="1.0", details="Operational"
-    )
-    mock_doctor.check_audfprint.return_value = DependencyStatus(
-        name=DEP_KEY_AUDFPRINT, state=DependencyState.OK, details="Patched"
-    )
-    mock_doctor.check_python_packages.return_value = DependencyStatus(
-        name=DEP_KEY_PYTHON, state=DependencyState.OK, details="Installed"
-    )
-
-    worker = DoctorWorker(doctor_service=mock_doctor)
-    logs: list[str] = []
-    completed: list[dict] = []
-    finished: list[bool] = []
-
-    worker.log_emitted.connect(logs.append)
-    worker.check_completed.connect(completed.append)
-    worker.finished.connect(lambda: finished.append(True))
-
-    worker.run_diagnostics()
-
-    assert len(completed) == 1
-    results = completed[0]
-    assert set(results.keys()) == {
-        DEP_KEY_FFMPEG,
-        DEP_KEY_FFPROBE,
-        DEP_KEY_FPCALC,
-        DEP_KEY_AUDFPRINT,
-        DEP_KEY_PYTHON,
-        DEP_KEY_WINGET,
-    }
-    assert any("Diagnostic sweep complete." in line for line in logs)
-    assert finished == [True]
-
-    # Exception resilience: finished must still emit and error must be logged
-    logs.clear()
-    completed.clear()
-    finished.clear()
-    mock_doctor.check_binary.side_effect = RuntimeError("probe crashed")
-
-    worker.run_diagnostics()
-    assert completed == []
-    assert any("Error during diagnostic check: probe crashed" in line for line in logs)
-    assert finished == [True]
+@pytest.fixture(scope="module")
+def qt_app() -> QCoreApplication:
+    app = QCoreApplication.instance()
+    if app is None:
+        app = QCoreApplication([])
+    return app
 
 
-def test_doctor_worker_winget_provision_outcomes(qapp: QApplication) -> None:
-    """Verify winget provision signal emits success, failure returncode, and exception cleanly."""
-    mock_doctor = MagicMock(spec=DependencyDoctorService)
-    worker = DoctorWorker(doctor_service=mock_doctor)
+class TestDoctorWorkerVerifiedDownload:
+    """Tests for DoctorWorker.run_verified_download()."""
 
-    outcomes: list[tuple[bool, str]] = []
-    finished: list[bool] = []
-    worker.provision_completed.connect(lambda ok, msg: outcomes.append((ok, msg)))
-    worker.finished.connect(lambda: finished.append(True))
+    def test_run_verified_download_emits_progress_logs_and_completion(
+        self, qt_app: QCoreApplication, tmp_path: Path
+    ) -> None:
+        doctor = MagicMock()
 
-    # 1. Success
-    mock_doctor.provision_via_winget.return_value = ProcessResult(
-        returncode=0, stdout="Installed", stderr="", command=("winget",)
-    )
-    worker.run_winget_provision("Gyan.FFmpeg")
-    assert outcomes[-1][0] is True
-    assert "installed successfully" in outcomes[-1][1]
+        def fake_provision(**kwargs):
+            progress_cb = kwargs.get("progress_callback")
+            log_cb = kwargs.get("log_callback")
+            if log_cb:
+                log_cb("Downloading ffmpeg...")
+            if progress_cb:
+                progress_cb(512, 1024, "Downloading ffmpeg...")
+                progress_cb(1024, None, "Verifying SHA-256...")
+            return [tmp_path / "ffmpeg", tmp_path / "ffprobe"]
 
-    # 2. Non-zero return code
-    mock_doctor.provision_via_winget.return_value = ProcessResult(
-        returncode=1603, stdout="", stderr="Access denied", command=("winget",)
-    )
-    worker.run_winget_provision("Gyan.FFmpeg")
-    assert outcomes[-1][0] is False
-    assert "1603" in outcomes[-1][1]
+        doctor.provision_verified_binaries.side_effect = fake_provision
 
-    # 3. Exception thrown
-    mock_doctor.provision_via_winget.side_effect = RuntimeError("winget missing")
-    worker.run_winget_provision("Gyan.FFmpeg")
-    assert outcomes[-1][0] is False
-    assert "winget missing" in outcomes[-1][1]
+        worker = DoctorWorker(doctor)
+        progress_events: list[tuple[int, int, str]] = []
+        logs: list[str] = []
+        completed: list[tuple[bool, str]] = []
+        finished_flag: list[bool] = []
 
-    assert len(finished) == 3
+        worker.progress_updated.connect(lambda d, t, s: progress_events.append((d, t, s)))
+        worker.log_emitted.connect(logs.append)
+        worker.provision_completed.connect(lambda ok, msg: completed.append((ok, msg)))
+        worker.finished.connect(lambda: finished_flag.append(True))
 
+        worker.run_verified_download(["ffmpeg"])
 
-def test_doctor_worker_uses_extensionless_bin_name_constants(qapp: QApplication) -> None:
-    """Verify DoctorWorker invokes check_binary with canonical extensionless BIN_NAME_* constants."""
-    mock_doctor = MagicMock(spec=DependencyDoctorService)
-    mock_doctor.check_binary.side_effect = lambda key, exe, arg: DependencyStatus(
-        name=key, state=DependencyState.OK, path=Path(f"/bin/{exe}"), version="1.0", details="Operational"
-    )
-    mock_doctor.check_audfprint.return_value = DependencyStatus(
-        name=DEP_KEY_AUDFPRINT, state=DependencyState.OK, details="Patched"
-    )
-    mock_doctor.check_python_packages.return_value = DependencyStatus(
-        name=DEP_KEY_PYTHON, state=DependencyState.OK, details="Installed"
-    )
+        assert progress_events == [
+            (512, 1024, "Downloading ffmpeg..."),
+            (1024, -1, "Verifying SHA-256..."),
+        ]
+        assert any("Downloading ffmpeg" in msg for msg in logs)
+        assert len(completed) == 1
+        assert completed[0][0] is True
+        assert "ffmpeg" in completed[0][1]
+        assert finished_flag == [True]
 
-    worker = DoctorWorker(doctor_service=mock_doctor)
-    worker.run_diagnostics()
+    def test_run_verified_download_propagates_cancel_event_and_handles_cancellation(
+        self, qt_app: QCoreApplication
+    ) -> None:
+        doctor = MagicMock()
+        started = threading.Event()
 
-    recorded_calls = [call.args for call in mock_doctor.check_binary.call_args_list]
-    assert (DEP_KEY_FFMPEG, BIN_NAME_FFMPEG, "-version") in recorded_calls
-    assert (DEP_KEY_FFPROBE, BIN_NAME_FFPROBE, "-version") in recorded_calls
-    assert (DEP_KEY_FPCALC, BIN_NAME_FPCALC, "-v") in recorded_calls
-    assert (DEP_KEY_WINGET, BIN_NAME_WINGET, "--version") in recorded_calls
-    assert all(not str(args[1]).lower().endswith(".exe") for args in recorded_calls)
+        def fake_provision(**kwargs):
+            cancel_event: threading.Event = kwargs["cancel_event"]
+            started.set()
+            assert cancel_event.wait(timeout=2.0), "cancel_event was not set"
+            raise ProvisioningCancelledError("cancelled")
 
+        doctor.provision_verified_binaries.side_effect = fake_provision
 
-def test_doctor_worker_cancel_aborts_diagnostics_and_winget_provision(qapp: QApplication) -> None:
-    """Verify DoctorWorker.cancel() aborts diagnostics and winget provision without emitting completion signals."""
-    mock_doctor = MagicMock(spec=DependencyDoctorService)
-    worker = DoctorWorker(doctor_service=mock_doctor)
+        thread = QThread()
+        worker = DoctorWorker(doctor, download_components=["ffmpeg"])
+        worker.moveToThread(thread)
 
-    def _cancel_after_first_probe(key: str, exe: str, arg: str) -> DependencyStatus:
-        worker.cancel()
-        return DependencyStatus(name=key, state=DependencyState.OK, details="OK")
+        completed: list[tuple[bool, str]] = []
+        worker.provision_completed.connect(lambda ok, msg: completed.append((ok, msg)))
+        worker.finished.connect(thread.quit)
+        thread.started.connect(worker.run_verified_download)
 
-    mock_doctor.check_binary.side_effect = _cancel_after_first_probe
+        thread.start()
+        try:
+            assert started.wait(timeout=2.0)
+            worker.cancel()
+        finally:
+            stopped = shutdown_qthread(thread, worker, timeout_ms=2000)
+            qt_app.processEvents()
 
-    completed: list[dict] = []
-    finished: list[bool] = []
-    worker.check_completed.connect(completed.append)
-    worker.finished.connect(lambda: finished.append(True))
+        assert stopped is True
+        assert not thread.isRunning()
+        assert len(completed) == 1
+        assert completed[0][0] is False
+        assert "cancel" in completed[0][1].lower()
 
-    worker.run_diagnostics()
-    assert completed == []
-    assert finished == [True]
-    # Stopped after the first probe
-    assert mock_doctor.check_binary.call_count == 1
-    mock_doctor.check_audfprint.assert_not_called()
+    def test_run_verified_download_reports_checksum_or_network_errors(
+        self, qt_app: QCoreApplication
+    ) -> None:
+        doctor = MagicMock()
+        doctor.provision_verified_binaries.side_effect = ChecksumMismatchError(
+            "SHA-256 mismatch for ffmpeg.tar.xz"
+        )
 
-    # Pre-cancelled run_winget_provision skips provision_via_winget and provision_completed
-    worker2 = DoctorWorker(doctor_service=mock_doctor)
-    outcomes: list[tuple[bool, str]] = []
-    finished2: list[bool] = []
-    worker2.provision_completed.connect(lambda ok, msg: outcomes.append((ok, msg)))
-    worker2.finished.connect(lambda: finished2.append(True))
-    worker2.cancel()
-    worker2.run_winget_provision("Gyan.FFmpeg")
-    mock_doctor.provision_via_winget.assert_not_called()
-    assert outcomes == []
-    assert finished2 == [True]
+        worker = DoctorWorker(doctor)
+        completed: list[tuple[bool, str]] = []
+        logs: list[str] = []
+        finished_flag: list[bool] = []
 
-    # Cancelled mid-provision skips provision_completed
-    worker3 = DoctorWorker(doctor_service=mock_doctor)
-    outcomes3: list[tuple[bool, str]] = []
-    worker3.provision_completed.connect(lambda ok, msg: outcomes3.append((ok, msg)))
+        worker.log_emitted.connect(logs.append)
+        worker.provision_completed.connect(lambda ok, msg: completed.append((ok, msg)))
+        worker.finished.connect(lambda: finished_flag.append(True))
 
-    def _cancel_during_winget(_pkg: str) -> ProcessResult:
-        worker3.cancel()
-        return ProcessResult(returncode=0, stdout="ok", stderr="", command=("winget",))
+        worker.run_verified_download(["ffmpeg"])
 
-    mock_doctor.provision_via_winget.side_effect = _cancel_during_winget
-    worker3.run_winget_provision("Gyan.FFmpeg")
-    assert outcomes3 == []
-
-
-def test_doctor_view_shutting_down_blocks_late_thread_spawns(qapp: QApplication) -> None:
-    """Verify DependencyDoctorView._shutting_down blocks start_diagnostics, start_winget_provision, and on_provision_completed."""
-    from src.ui.views.dependency_doctor_view import DependencyDoctorView
-
-    mock_doctor = MagicMock(spec=DependencyDoctorService)
-    view = DependencyDoctorView(doctor_service=mock_doctor)
-    try:
-        view.shutdown_worker(timeout_ms=500)
-        assert view._shutting_down is True
-
-        view.on_provision_completed(True, "ok")
-        view.start_diagnostics()
-        view.start_winget_provision("Gyan.FFmpeg")
-        assert view._worker_thread is None
-    finally:
-        view.close()
+        assert len(completed) == 1
+        assert completed[0][0] is False
+        assert "SHA-256 mismatch" in completed[0][1]
+        assert any("SHA-256 mismatch" in line for line in logs)
+        assert finished_flag == [True]

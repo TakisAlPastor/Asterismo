@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QListWidget,
     QMainWindow,
+    QPushButton,
     QSplitter,
     QStackedWidget,
     QStatusBar,
@@ -20,15 +21,23 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from src.core.config.constants import APP_NAME, APP_VERSION, WORKER_SHUTDOWN_TIMEOUT_MS
+from src.core.config.constants import (
+    APP_NAME,
+    APP_VERSION,
+    BIN_NAME_FFMPEG,
+    BIN_NAME_FFPROBE,
+    WORKER_SHUTDOWN_TIMEOUT_MS,
+)
 from src.core.config.models import AppSettings, ThemeMode
 from src.core.config.secrets_store import SecretsStore
 from src.core.database.settings_repository import SettingsRepository
 from src.core.process.binary_locator import BinaryLocator
 from src.core.process.dependency_doctor import DependencyDoctorService
 from src.core.process.runner import SilentProcessRunner
+from src.ui import strings as ui_strings
 from src.ui.components.log_console import LogConsole
 from src.ui.theme import (
+    DARK_PALETTE,
     LOG_CONSOLE_DEFAULT_HEIGHT,
     LOG_CONSOLE_MIN_HEIGHT,
     SIDEBAR_FIXED_WIDTH,
@@ -37,6 +46,7 @@ from src.ui.theme import (
     build_stylesheet,
 )
 from src.ui.views.database_catalog_view import DatabaseCatalogView
+from src.ui.views.dependency_doctor_view import DependencyDoctorDialog
 from src.ui.views.harvester_view import HarvesterView
 from src.ui.views.scanner_view import ScannerView
 from src.ui.views.settings_view import SettingsView
@@ -90,6 +100,7 @@ class MainWindow(QMainWindow):
         self._init_window()
         self._init_layout()
         self._init_signals()
+        self.refresh_missing_binary_banner()
 
     def _init_window(self) -> None:
         self.setWindowTitle(
@@ -118,8 +129,17 @@ class MainWindow(QMainWindow):
         self._sidebar.addItems(nav_items)
         root_layout.addWidget(self._sidebar)
 
-        # 2. Main Content Area (Vertical Splitter: Top = Stacked Views, Bottom = LogConsole)
-        content_splitter = QSplitter(Qt.Orientation.Vertical, self)
+        # 2. Main Content Area (Optional Startup Banner + Vertical Splitter)
+        content_container = QWidget(self)
+        content_layout = QVBoxLayout(content_container)
+        content_layout.setContentsMargins(0, 0, 0, 0)
+        content_layout.setSpacing(0)
+
+        self._missing_binary_banner = self._create_missing_binary_banner(content_container)
+        self._missing_binary_banner.setVisible(False)
+        content_layout.addWidget(self._missing_binary_banner)
+
+        content_splitter = QSplitter(Qt.Orientation.Vertical, content_container)
 
         # Stacked Views Container
         self._view_stack = QStackedWidget(content_splitter)
@@ -208,7 +228,8 @@ class MainWindow(QMainWindow):
         content_splitter.setSizes(
             [WINDOW_MIN_HEIGHT - LOG_CONSOLE_DEFAULT_HEIGHT, LOG_CONSOLE_DEFAULT_HEIGHT])
 
-        root_layout.addWidget(content_splitter)
+        content_layout.addWidget(content_splitter, stretch=1)
+        root_layout.addWidget(content_container, stretch=1)
 
         # Status Bar
         self._status_bar = QStatusBar(self)
@@ -236,6 +257,71 @@ class MainWindow(QMainWindow):
 
         layout.addWidget(card)
         return widget
+
+    def _create_missing_binary_banner(self, parent: QWidget) -> QFrame:
+        """Create the non-blocking dismissible startup notice banner for missing binaries."""
+        banner = QFrame(parent)
+        banner.setObjectName("missingBinaryBanner")
+        banner.setStyleSheet(
+            f"#missingBinaryBanner {{ background-color: {DARK_PALETTE.status_missing}; "
+            "color: #ffffff; border-bottom: 1px solid rgba(255, 255, 255, 0.15); }"
+        )
+        banner_layout = QHBoxLayout(banner)
+        banner_layout.setContentsMargins(12, 8, 12, 8)
+        banner_layout.setSpacing(10)
+
+        self._missing_binary_label = QLabel("", banner)
+        self._missing_binary_label.setWordWrap(True)
+        self._missing_binary_label.setStyleSheet("color: #ffffff; font-weight: 600;")
+        banner_layout.addWidget(self._missing_binary_label, stretch=1)
+
+        self._open_doctor_banner_btn = QPushButton(
+            ui_strings.STARTUP_BANNER_BTN_SETUP, banner
+        )
+        self._open_doctor_banner_btn.clicked.connect(self.open_dependency_doctor)
+        banner_layout.addWidget(self._open_doctor_banner_btn)
+
+        self._dismiss_banner_btn = QPushButton(
+            ui_strings.STARTUP_BANNER_BTN_DISMISS, banner
+        )
+        self._dismiss_banner_btn.clicked.connect(
+            lambda: self._missing_binary_banner.setVisible(False)
+        )
+        banner_layout.addWidget(self._dismiss_banner_btn)
+
+        return banner
+
+    def refresh_missing_binary_banner(self) -> None:
+        """Check local bin_dir and system PATH for ffmpeg/ffprobe without spawning subprocesses."""
+        locator = self._binary_locator
+        if locator is None:
+            self._missing_binary_banner.setVisible(False)
+            return
+
+        missing: list[str] = []
+        if locator.locate(BIN_NAME_FFMPEG) is None:
+            missing.append(BIN_NAME_FFMPEG)
+        if locator.locate(BIN_NAME_FFPROBE) is None:
+            missing.append(BIN_NAME_FFPROBE)
+
+        if missing:
+            self._missing_binary_label.setText(
+                ui_strings.STARTUP_BANNER_MESSAGE_FMT.format(missing=", ".join(missing))
+            )
+            self._missing_binary_banner.setVisible(True)
+        else:
+            self._missing_binary_banner.setVisible(False)
+
+    @Slot()
+    def open_dependency_doctor(self) -> None:
+        """Open DependencyDoctorDialog and refresh the startup banner on close."""
+        dialog = DependencyDoctorDialog(
+            doctor_service=self._doctor_service, parent=self
+        )
+        dialog.doctor_view.log_requested.connect(self._log_console.append_log)
+        dialog.doctor_view.start_diagnostics()
+        dialog.exec()
+        self.refresh_missing_binary_banner()
 
     def _init_signals(self) -> None:
         self._sidebar.currentRowChanged.connect(self._on_navigation_changed)
@@ -301,6 +387,7 @@ class MainWindow(QMainWindow):
             self._catalog_view.refresh_catalog()
         if self._scanner_view is not None:
             self._scanner_view.reload_databases()
+        self.refresh_missing_binary_banner()
         self._status_bar.showMessage("Settings saved successfully.", 3000)
 
     def closeEvent(self, event: QCloseEvent) -> None:
