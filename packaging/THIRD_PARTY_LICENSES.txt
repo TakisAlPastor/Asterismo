@@ -1,0 +1,45 @@
+Asterismo Third-Party Bundled Binaries & License Notices
+========================================================
+
+Asterismo itself is licensed under the MIT License.
+Release distributions bundle unmodified external command-line executables
+invoked strictly as separate subprocesses. Attribution, versions, licenses,
+and upstream source locations for each bundled component are listed below.
+
+Platform: linux-x64
+-------------------
+Component : ffmpeg (ffmpeg, ffprobe)
+Version   : 9.1 (n9.1-7-gb19b76de55, autobuild-2026-11-30-12-45)
+License   : GPL-3.0-or-later
+Source URL: https://github.com/BtbN/FFmpeg-Builds/releases/tag/autobuild-2026-11-30-12-45
+Archive   : https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45/ffmpeg-n9.1-7-gb19b76de55-linux64-gpl-9.1.tar.xz
+SHA-256   : 1baa4ab43583a6c9882e7c7e61ed3bf16f8f09254c9a4265d616c30fe1fdf173
+
+Component : fpcalc (fpcalc)
+Version   : 1.6.2
+License   : LGPL-2.1-or-later / MIT
+Source URL: https://github.com/acoustid/chromaprint/releases/tag/v1.6.2
+Archive   : https://github.com/acoustid/chromaprint/releases/download/v1.6.2/chromaprint-fpcalc-1.6.2-linux-x86_64.tar.gz
+SHA-256   : c968ad4a0821592a79b158fb2e1f46cbe0a22a0a1dbc0743c67d68e75d15d2bb
+
+Platform: win-x64
+-----------------
+Component : ffmpeg (ffmpeg.exe, ffprobe.exe)
+Version   : 9.1 (n9.1-7-gb19b76de55, autobuild-2026-11-30-12-45)
+License   : GPL-3.0-or-later
+Source URL: https://github.com/BtbN/FFmpeg-Builds/releases/tag/autobuild-2026-11-30-12-45
+Archive   : https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45/ffmpeg-n9.1-7-gb19b76de55-win64-gpl-9.1.zip
+SHA-256   : 9eed0a1d7afe36f2ecb44c03104a545c62ef87cc017f7d862ea18bffe0204a14
+
+Component : fpcalc (fpcalc.exe)
+Version   : 1.6.2
+License   : LGPL-2.1-or-later / MIT
+Source URL: https://github.com/acoustid/chromaprint/releases/tag/v1.6.2
+Archive   : https://github.com/acoustid/chromaprint/releases/download/v1.6.2/chromaprint-fpcalc-1.6.2-windows-x86_64.zip
+SHA-256   : b74369726676670af3ab0eadff45f960cf969fdf4a87a971ba37eaf8d530e874
+
+License Text References
+-----------------------
+- GNU General Public License v3.0 (GPL-3.0-or-later): https://www.gnu.org/licenses/gpl-3.0.txt
+- GNU Lesser General Public License v2.1 (LGPL-2.1-or-later): https://www.gnu.org/licenses/old-licenses/lgpl-2.1.txt
+- MIT License: https://opensource.org/license/mit

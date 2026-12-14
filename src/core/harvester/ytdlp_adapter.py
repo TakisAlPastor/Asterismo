@@ -36,10 +36,12 @@ class YtDlpAdapter:
         cookie_source: BrowserCookieSource = BrowserCookieSource.NONE,
         impersonate_target: str = "",
         extra_opts: dict[str, Any] | None = None,
+        ffmpeg_location: Path | None = None,
     ) -> None:
         self._cookie_source = cookie_source
         self._impersonate_target = impersonate_target.strip()
         self._extra_opts = dict(extra_opts) if extra_opts else {}
+        self._ffmpeg_location = ffmpeg_location
 
     def _build_opts(
         self,
@@ -82,6 +84,9 @@ class YtDlpAdapter:
                     self._impersonate_target,
                     exc,
                 )
+
+        if self._ffmpeg_location is not None:
+            opts["ffmpeg_location"] = str(self._ffmpeg_location)
 
         opts.update(self._extra_opts)
         return opts

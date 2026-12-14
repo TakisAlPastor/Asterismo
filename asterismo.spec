@@ -47,6 +47,10 @@ if audfprint_dir.is_dir():
         if py_file.is_file() and py_file.parent.name != "__pycache__":
             datas.append((str(py_file), "src/core/fingerprinter/audfprint"))
 
+third_party_licenses = spec_root / "packaging" / "THIRD_PARTY_LICENSES.txt"
+if third_party_licenses.is_file():
+    datas.append((str(third_party_licenses), "."))
+
 # 3. Explicit hidden imports for dynamic imports and nested adapters
 hidden_imports = [
     # Qt / GUI bindings
@@ -159,7 +163,7 @@ exe = EXE(
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
-    upx=True,
+    upx=False,
     console=False,
     disable_windowed_traceback=False,
     argv_emulation=False,
@@ -175,7 +179,7 @@ coll = COLLECT(
     a.zipfiles,
     a.datas,
     strip=False,
-    upx=True,
+    upx=False,
     upx_exclude=[],
     name="Asterismo",
 )

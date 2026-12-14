@@ -68,7 +68,8 @@ asterismo_state.db-shm
 *.db
 *.db-wal
 *.db-shm
-bin/.staging/
+bin/*
+!bin/.gitkeep
 downloads/
 temp/
 output/

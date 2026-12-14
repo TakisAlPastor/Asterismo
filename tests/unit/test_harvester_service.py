@@ -553,3 +553,39 @@ def test_harvester_add_links_strips_comments_preserves_fragments_and_enforces_ca
     ])
     assert [t.raw_url for t in capped] == ["https://keep-me.example/one"]
     assert len(service.list_queue()) == MAX_QUEUE_LINKS
+
+
+def test_harvester_default_ytdlp_factory_propagates_bundled_ffmpeg_location(
+    memory_db: DatabaseManager, tmp_path: Path
+) -> None:
+    """Default ytdlp_factory passes BinaryLocator-resolved FFmpeg parent dir, or None when absent."""
+    from src.core.process.binary_locator import BinaryLocator
+    from src.core.process.runner import SilentProcessRunner
+
+    harvest_repo = HarvestRepository(memory_db)
+    catalog_repo = CatalogRepository(memory_db)
+    settings_repo = SettingsRepository(memory_db, base_dir=tmp_path)
+
+    mock_locator = MagicMock(spec=BinaryLocator)
+    resolved_ffmpeg = tmp_path / "_internal" / "bin" / "ffmpeg"
+    mock_locator.locate.return_value = resolved_ffmpeg
+    splitter = AudioSplitterService(runner=SilentProcessRunner(), locator=mock_locator)
+    builder = MagicMock(spec=FingerprintBuilderService)
+
+    service = HarvesterService(
+        harvest_repo=harvest_repo,
+        catalog_repo=catalog_repo,
+        settings_repo=settings_repo,
+        splitter=splitter,
+        builder=builder,
+    )
+
+    adapter = service._ytdlp_factory(BrowserCookieSource.NONE, "")
+    opts = adapter._build_opts()
+    assert opts["ffmpeg_location"] == str(resolved_ffmpeg.parent)
+
+    # When BinaryLocator cannot find ffmpeg, ffmpeg_location is omitted without error
+    mock_locator.locate.return_value = None
+    adapter_missing = service._ytdlp_factory(BrowserCookieSource.NONE, "")
+    opts_missing = adapter_missing._build_opts()
+    assert "ffmpeg_location" not in opts_missing

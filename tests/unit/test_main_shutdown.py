@@ -137,3 +137,107 @@ class TestMainShutdown:
 
         assert exit_code == 0
         bootstrap_mock.assert_not_called()
+
+
+class TestRuntimeBaseDirResolution:
+    """Verify AppImage-safe writable runtime base directory resolution."""
+
+    def test_frozen_linux_appimage_uses_xdg_data_home_when_set(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        xdg_dir = tmp_path / "custom-xdg"
+        monkeypatch.setattr(main_module.sys, "frozen", True, raising=False)
+        monkeypatch.setattr(main_module.sys, "platform", "linux")
+        monkeypatch.setattr(main_module.sys, "executable", "/tmp/.mount_Aster123/usr/bin/Asterismo")
+        monkeypatch.setenv("APPIMAGE", "/home/user/Applications/Asterismo.AppImage")
+        monkeypatch.setenv("XDG_DATA_HOME", str(xdg_dir))
+
+        resolved = main_module.resolve_runtime_base_dir()
+        assert resolved == (xdg_dir / main_module.APP_NAME).resolve()
+
+    @pytest.mark.parametrize("xdg_value", [None, "", "   "])
+    def test_frozen_linux_appimage_falls_back_to_home_local_share(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        xdg_value: str | None,
+    ) -> None:
+        fake_home = tmp_path / "home"
+        monkeypatch.setattr(main_module.sys, "frozen", True, raising=False)
+        monkeypatch.setattr(main_module.sys, "platform", "linux")
+        monkeypatch.setattr(main_module.sys, "executable", "/tmp/.mount_Aster123/usr/bin/Asterismo")
+        monkeypatch.setenv("APPIMAGE", "/home/user/Applications/Asterismo.AppImage")
+        if xdg_value is None:
+            monkeypatch.delenv("XDG_DATA_HOME", raising=False)
+        else:
+            monkeypatch.setenv("XDG_DATA_HOME", xdg_value)
+        monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+
+        resolved = main_module.resolve_runtime_base_dir()
+        assert resolved == (fake_home / ".local" / "share" / main_module.APP_NAME).resolve()
+
+    def test_frozen_windows_portable_uses_executable_parent_even_if_appimage_set(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        exe_path = tmp_path / "Asterismo" / "Asterismo.exe"
+        exe_path.parent.mkdir(parents=True)
+        monkeypatch.setattr(main_module.sys, "frozen", True, raising=False)
+        monkeypatch.setattr(main_module.sys, "platform", "win32")
+        monkeypatch.setattr(main_module.sys, "executable", str(exe_path))
+        monkeypatch.setenv("APPIMAGE", "/some/appimage")
+
+        resolved = main_module.resolve_runtime_base_dir()
+        assert resolved == exe_path.resolve().parent
+
+    @pytest.mark.parametrize("appimage_value", [None, "", "   "])
+    def test_frozen_non_appimage_linux_portable_uses_executable_parent(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        appimage_value: str | None,
+    ) -> None:
+        exe_path = tmp_path / "portable" / "Asterismo"
+        exe_path.parent.mkdir(parents=True)
+        monkeypatch.setattr(main_module.sys, "frozen", True, raising=False)
+        monkeypatch.setattr(main_module.sys, "platform", "linux")
+        monkeypatch.setattr(main_module.sys, "executable", str(exe_path))
+        if appimage_value is None:
+            monkeypatch.delenv("APPIMAGE", raising=False)
+        else:
+            monkeypatch.setenv("APPIMAGE", appimage_value)
+
+        resolved = main_module.resolve_runtime_base_dir()
+        assert resolved == exe_path.resolve().parent
+
+    def test_unfrozen_source_mode_resolves_repo_root_even_if_appimage_set(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setattr(main_module.sys, "frozen", False, raising=False)
+        monkeypatch.setenv("APPIMAGE", "/home/user/Applications/Asterismo.AppImage")
+
+        resolved = main_module.resolve_runtime_base_dir()
+        expected = Path(main_module.__file__).resolve().parent.parent
+        assert resolved == expected
+
+    def test_explicit_base_dir_skips_automatic_resolution(
+        self,
+        qapp: QApplication,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        resolver_mock = MagicMock(side_effect=AssertionError("should not be called"))
+        monkeypatch.setattr(main_module, "resolve_runtime_base_dir", resolver_mock)
+
+        app, window, db_manager = main_module._bootstrap_with_resources(base_dir=tmp_path)
+        try:
+            assert app is qapp
+            assert window is not None
+            resolver_mock.assert_not_called()
+        finally:
+            window.close()
+            db_manager.close()

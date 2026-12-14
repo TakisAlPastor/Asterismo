@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import multiprocessing
+import os
 import sys
 from pathlib import Path
 from typing import Sequence
@@ -49,15 +50,27 @@ from src.ui.main_window import MainWindow
 from src.ui.theme import build_stylesheet
 
 
+def resolve_runtime_base_dir() -> Path:
+    """Resolve the writable runtime base directory for source, portable, and AppImage launches."""
+    if not getattr(sys, "frozen", False):
+        return Path(__file__).resolve().parent.parent
+
+    # Linux AppImage mounts SquashFS read-only (/tmp/.mount_*), so store writable state in XDG data dir.
+    if sys.platform != "win32" and os.environ.get("APPIMAGE", "").strip():
+        xdg_data_home = os.environ.get("XDG_DATA_HOME", "").strip()
+        if xdg_data_home:
+            return (Path(xdg_data_home) / APP_NAME).resolve()
+        return (Path.home() / ".local" / "share" / APP_NAME).resolve()
+
+    return Path(sys.executable).resolve().parent
+
+
 def _bootstrap_with_resources(
     base_dir: Path | None = None,
 ) -> tuple[QApplication, MainWindow, DatabaseManager]:
     """Initialize core databases, services, and MainWindow, wiring deterministic DB shutdown."""
     if base_dir is None:
-        if getattr(sys, "frozen", False):
-            base_dir = Path(sys.executable).resolve().parent
-        else:
-            base_dir = Path(__file__).resolve().parent.parent
+        base_dir = resolve_runtime_base_dir()
 
     # 1. Initialize Database and run migrations (V1, V2, V3)
     state_dir = base_dir.resolve() / STATE_DIRNAME

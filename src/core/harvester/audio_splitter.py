@@ -124,6 +124,11 @@ class AudioSplitterService:
         self._runner = runner
         self._locator = locator
 
+    @property
+    def locator(self) -> BinaryLocator:
+        """Return the binary locator used for ffmpeg/ffprobe discovery."""
+        return self._locator
+
     def probe_duration(self, file_path: Path) -> float | None:
         """Probe audio duration in seconds using ffprobe. Returns None if unreadable."""
         ffprobe_path = self._locator.locate(BIN_NAME_FFPROBE)
