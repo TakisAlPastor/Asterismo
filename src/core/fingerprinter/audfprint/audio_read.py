@@ -45,6 +45,36 @@ except ImportError:
 
 HAVE_FFMPEG = True
 
+_AUDIO_STREAM_RE = re.compile(r"stream\s+#\d+:\d+.*audio:")
+_STDERR_TAIL_LINES = 20
+_STDERR_PREVIEW_CHARS = 500
+
+try:
+    from src.core.process.env_utils import (
+        sanitize_frozen_external_env as _sanitize_frozen_external_env,
+    )
+except ImportError:
+    def _sanitize_frozen_external_env(env):
+        """Stdlib fallback for standalone CLI invocation without repo root on sys.path."""
+        sanitized = dict(env)
+        if not getattr(sys, "frozen", False):
+            return sanitized
+        if sys.platform.startswith("linux"):
+            orig_ld = sanitized.get("LD_LIBRARY_PATH_ORIG")
+            if orig_ld is not None:
+                sanitized["LD_LIBRARY_PATH"] = orig_ld
+            else:
+                sanitized.pop("LD_LIBRARY_PATH", None)
+            sanitized["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+        elif sys.platform == "darwin":
+            orig_dyld = sanitized.get("DYLD_LIBRARY_PATH_ORIG")
+            if orig_dyld is not None:
+                sanitized["DYLD_LIBRARY_PATH"] = orig_dyld
+            else:
+                sanitized.pop("DYLD_LIBRARY_PATH", None)
+            sanitized["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+        return sanitized
+
 
 def wavread(filename):
     """Read in audio data from a wav file.  Return d, sr."""
@@ -199,7 +229,8 @@ class FFmpegAudioFile(object):
         if not os.path.isfile(filename):
             raise ValueError(filename + " not found.")
         # Added -vn at input and output level to prevent demuxer errors from embedded cover art
-        popen_args = ['ffmpeg', '-vn', '-i', filename, '-vn', '-f', 's16le']
+        ffmpeg_bin = os.environ.get("ASTERISMO_FFMPEG_BIN") or "ffmpeg"
+        popen_args = [ffmpeg_bin, '-vn', '-i', filename, '-vn', '-f', 's16le']
         self.channels = channels
         self.sample_rate = sample_rate
         if channels:
@@ -223,6 +254,7 @@ class FFmpegAudioFile(object):
             stderr=subprocess.PIPE,
             creationflags=creationflags,
             startupinfo=startupinfo,
+            env=_sanitize_frozen_external_env(os.environ),
         )
 
         # Start another thread to consume the standard output of the
@@ -233,9 +265,9 @@ class FFmpegAudioFile(object):
         # Read relevant information from stderr.
         try:
             self._get_info()
-        except Exception:
+        except Exception as exc:
             self.close()
-            raise ValueError("Error reading header info from " + filename)
+            raise ValueError("Error reading header info from " + filename + ": " + str(exc))
 
         # Start a separate thread to read the rest of the data from
         # stderr. This (a) avoids filling up the OS buffer and (b)
@@ -278,17 +310,27 @@ class FFmpegAudioFile(object):
         relevant information, and parses it.
         """
         out_parts = []
+        stderr_tail = []
         while True:
             line = self.proc.stderr.readline()
             if not line:
                 # EOF and data not found.
+                preview = " | ".join(stderr_tail)[-_STDERR_PREVIEW_CHARS:]
+                if preview:
+                    raise ValueError("stream info not found: " + preview)
                 raise ValueError("stream info not found")
 
             # In Python 3, result of reading from stderr is bytes.
             if isinstance(line, bytes):
                 line = line.decode('utf8', 'ignore')
 
-            line = line.strip().lower()
+            raw_stripped = line.strip()
+            if raw_stripped:
+                stderr_tail.append(raw_stripped)
+                if len(stderr_tail) > _STDERR_TAIL_LINES:
+                    stderr_tail.pop(0)
+
+            line = raw_stripped.lower()
 
             if 'no such file' in line:
                 raise IOError('file not found')
@@ -297,7 +339,7 @@ class FFmpegAudioFile(object):
                     raise ValueError()
             elif 'duration:' in line:
                 out_parts.append(line)
-            elif 'audio:' in line:
+            elif _AUDIO_STREAM_RE.search(line):
                 out_parts.append(line)
                 self._parse_info(''.join(out_parts))
                 break

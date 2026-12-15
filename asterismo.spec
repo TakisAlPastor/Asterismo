@@ -75,6 +75,7 @@ hidden_imports = [
     "src.core.process.binary_locator",
     "src.core.process.binary_provisioner",
     "src.core.process.dependency_doctor",
+    "src.core.process.env_utils",
     "src.core.harvester.audio_splitter",
     "src.core.harvester.service",
     "src.core.harvester.url_utils",

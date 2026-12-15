@@ -57,6 +57,7 @@ RAW_AUDIO_VARIATION_LABEL: str = "Raw Audio"
 MATCH_METADATA_VARIATION_KEY: str = "variation"
 AUDIO_EXTENSIONS_SUPPORTED: tuple[str, ...] = (
     ".mp3",
+    ".mp4",
     ".wav",
     ".ogg",
     ".flac",
@@ -64,6 +65,7 @@ AUDIO_EXTENSIONS_SUPPORTED: tuple[str, ...] = (
     ".aac",
     ".opus",
     ".wma",
+    ".webm",
 )
 
 # Harvester & Web Crawler Constants
@@ -160,6 +162,10 @@ ENV_PYTHONIOENCODING: str = "PYTHONIOENCODING"
 ENV_PYTHONUTF8_ENABLED: str = "1"
 ENV_LD_LIBRARY_PATH: str = "LD_LIBRARY_PATH"
 ENV_LD_LIBRARY_PATH_ORIG: str = "LD_LIBRARY_PATH_ORIG"
+ENV_DYLD_LIBRARY_PATH: str = "DYLD_LIBRARY_PATH"
+ENV_DYLD_LIBRARY_PATH_ORIG: str = "DYLD_LIBRARY_PATH_ORIG"
+ENV_PYINSTALLER_RESET_ENVIRONMENT: str = "PYINSTALLER_RESET_ENVIRONMENT"
+ENV_ASTERISMO_FFMPEG_BIN: str = "ASTERISMO_FFMPEG_BIN"
 
 # External Binary & Dependency Names
 DEP_KEY_FFMPEG: str = "ffmpeg"

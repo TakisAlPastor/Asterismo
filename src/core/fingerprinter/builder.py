@@ -35,6 +35,7 @@ from src.core.config.constants import (
     DEFAULT_BATCH_SIZE,
     DEFAULT_FP_WORKER_COUNT,
     DEP_KEY_PYTHON,
+    ENV_ASTERISMO_FFMPEG_BIN,
     PKLZ_EXTENSION,
     PKLZ_TEMP_SUFFIX,
     UTF8_ENCODING,
@@ -46,6 +47,7 @@ from src.core.fingerprinter.audfprint_runtime import (
     ensure_audfprint_importable,
 )
 from src.core.process.binary_locator import BinaryLocator
+from src.core.process.env_utils import extract_crossplatform_filename, prepend_path_dir
 from src.core.process.runner import SilentProcessRunner
 
 logger = logging.getLogger(__name__)
@@ -137,6 +139,13 @@ def resolve_unique_pklz_path(
     return target
 
 
+def _resolve_temp_pklz_path(output_pklz: Path) -> Path:
+    """Compute an atomic temporary build path with a single ``.pklz.tmp`` suffix."""
+    if output_pklz.suffix == PKLZ_EXTENSION:
+        return output_pklz.with_name(f"{output_pklz.stem}{PKLZ_TEMP_SUFFIX}")
+    return output_pklz.with_name(f"{output_pklz.name}.tmp")
+
+
 class FingerprintBuilderService:
     """Service orchestrating audfprint landmark extraction and .pklz database construction."""
 
@@ -152,27 +161,29 @@ class FingerprintBuilderService:
         ensure_audfprint_importable()
 
     @staticmethod
-    def _sanitize_hashtable_names(pklz_path: Path) -> None:
-        """Ensure all track names stored in the .pklz HashTable are clean filenames without directories."""
+    def _sanitize_hashtable_names(pklz_path: Path) -> int:
+        """Normalize track names in the .pklz HashTable to bare filenames and return total hashes."""
         ensure_audfprint_importable()
         import hash_table  # type: ignore[import-not-found]
 
         if not pklz_path.is_file():
-            return
+            return 0
         try:
             ht = hash_table.HashTable(str(pklz_path))
             changed = False
             for i in range(len(ht.names)):
                 if ht.names[i] is not None:
-                    clean = Path(str(ht.names[i])).name
+                    clean = extract_crossplatform_filename(str(ht.names[i]))
                     if clean != ht.names[i]:
                         ht.names[i] = clean
                         changed = True
             if changed:
                 ht.save(str(pklz_path))
+            return int(np.sum(ht.counts))
         except Exception as exc:
             logger.warning(
                 "Failed sanitizing hashtable track names in %s: %s", pklz_path.name, exc)
+            return 0
 
     def inspect_hashtable(
         self,
@@ -270,12 +281,11 @@ class FingerprintBuilderService:
         import audfprint_analyze  # type: ignore[import-not-found]
         import hash_table  # type: ignore[import-not-found]
 
-        # Ensure ffmpeg directory is prepended to PATH for audio_read
+        # Ensure ffmpeg directory is prepended to PATH and ASTERISMO_FFMPEG_BIN is set for audio_read
         ffmpeg_path = self._locator.locate(BIN_NAME_FFMPEG)
         if ffmpeg_path:
-            bin_dir = str(ffmpeg_path.parent)
-            if bin_dir not in os.environ.get("PATH", ""):
-                os.environ["PATH"] = f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"
+            os.environ["PATH"] = prepend_path_dir(os.environ, ffmpeg_path.parent)["PATH"]
+            os.environ[ENV_ASTERISMO_FFMPEG_BIN] = str(ffmpeg_path)
 
         analyzer = audfprint_analyze.Analyzer(density=density)
         analyzer.target_sr = sample_rate
@@ -293,7 +303,7 @@ class FingerprintBuilderService:
         total_files = len(audio_files)
 
         output_pklz.parent.mkdir(parents=True, exist_ok=True)
-        tmp_pklz = output_pklz.with_name(output_pklz.name + PKLZ_TEMP_SUFFIX)
+        tmp_pklz = _resolve_temp_pklz_path(output_pklz)
         if tmp_pklz.exists():
             tmp_pklz.unlink(missing_ok=True)
 
@@ -324,6 +334,13 @@ class FingerprintBuilderService:
                 raise FingerprintBuilderCancelledError(
                     "Fingerprinting cancelled before saving.")
 
+            total_hashes = int(np.sum(ht.counts))
+            if total_hashes <= 0:
+                raise FingerprintBuilderError(
+                    f"Compiled 0 acoustic hashes from {total_files} file(s) "
+                    f"({len(unreadable)} unreadable). Check that FFmpeg can decode the input audio."
+                )
+
             ht.save(str(tmp_pklz))
             os.replace(tmp_pklz, output_pklz)
             return output_pklz, unreadable, ht
@@ -347,7 +364,7 @@ class FingerprintBuilderService:
 
         work_dir.mkdir(parents=True, exist_ok=True)
         output_pklz.parent.mkdir(parents=True, exist_ok=True)
-        tmp_pklz = output_pklz.with_name(output_pklz.name + PKLZ_TEMP_SUFFIX)
+        tmp_pklz = _resolve_temp_pklz_path(output_pklz)
         if tmp_pklz.exists():
             tmp_pklz.unlink(missing_ok=True)
 
@@ -362,7 +379,8 @@ class FingerprintBuilderService:
             )
         ffmpeg_path = self._locator.locate(BIN_NAME_FFMPEG)
         if ffmpeg_path:
-            env["PATH"] = f"{ffmpeg_path.parent}{os.pathsep}{env.get('PATH', '')}"
+            env = prepend_path_dir(env, ffmpeg_path.parent)
+            env[ENV_ASTERISMO_FFMPEG_BIN] = str(ffmpeg_path)
 
         unreadable: list[Path] = []
         total_files = len(audio_files)
@@ -416,7 +434,13 @@ class FingerprintBuilderService:
                         f"audfprint failed with code {res.returncode}: {res.stderr or res.stdout}"
                     )
 
-                self._sanitize_hashtable_names(tmp_pklz)
+                total_hashes = self._sanitize_hashtable_names(tmp_pklz)
+                if total_hashes <= 0:
+                    tmp_pklz.unlink(missing_ok=True)
+                    raise FingerprintBuilderError(
+                        f"Compiled 0 acoustic hashes from {total_files} file(s) "
+                        f"({len(unreadable)} unreadable). Check that FFmpeg can decode the input audio."
+                    )
                 os.replace(tmp_pklz, output_pklz)
                 return output_pklz, unreadable
             finally:
@@ -513,7 +537,13 @@ class FingerprintBuilderService:
                         f"audfprint newmerge failed with code {merge_res.returncode}: {merge_res.stderr}"
                     )
 
-                self._sanitize_hashtable_names(tmp_pklz)
+                total_hashes = self._sanitize_hashtable_names(tmp_pklz)
+                if total_hashes <= 0:
+                    tmp_pklz.unlink(missing_ok=True)
+                    raise FingerprintBuilderError(
+                        f"Compiled 0 acoustic hashes from {total_files} file(s) "
+                        f"({len(unreadable)} unreadable). Check that FFmpeg can decode the input audio."
+                    )
                 os.replace(tmp_pklz, output_pklz)
                 return output_pklz, unreadable
             finally:

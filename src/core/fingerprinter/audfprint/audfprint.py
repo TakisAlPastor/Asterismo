@@ -141,7 +141,8 @@ def make_ht_from_list(analyzer, filelist, hashbits, depth, maxtime, pipe=None):
     # Add in the files
     for filename in filelist:
         hashes = analyzer.wavfile2hashes(filename)
-        ht.store(filename, hashes)
+        if len(hashes) > 0:
+            ht.store(filename, hashes)
     # Pass back to caller
     if pipe:
         pipe.send(ht)
@@ -188,8 +189,13 @@ def do_cmd(cmd, analyzer, hash_tab, filename_iter, matcher, outdir, type, report
             tothashes += nhash
             ix += 1
 
+        hashes_per_sec = (
+            tothashes / float(analyzer.soundfiletotaldur)
+            if analyzer.soundfiletotaldur > 0.0
+            else 0.0
+        )
         report(["Added " + str(tothashes) + " hashes "
-                + "(%.1f" % (tothashes / float(analyzer.soundfiletotaldur))
+                + "(%.1f" % hashes_per_sec
                 + " hashes/sec)"])
     elif cmd == 'remove':
         # Removing files from hash table.

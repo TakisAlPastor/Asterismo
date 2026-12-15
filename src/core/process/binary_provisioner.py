@@ -30,6 +30,8 @@ from collections.abc import Callable, Sequence
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from src.core.process.env_utils import sanitize_frozen_external_env
+
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 MANIFEST_REL_DIR = "packaging"
@@ -60,6 +62,8 @@ VERIFY_TIMEOUT_SECONDS = 30
 RUBBERBAND_FILTER_TOKEN = "rubberband"
 USER_AGENT = "Asterismo-BinaryProvisioner/1.0"
 STAGING_DIR_PREFIX = ".fetch_staging_"
+_WIN32_CREATE_NO_WINDOW = 0x08000000
+_WIN32_SW_HIDE = 0
 
 
 class ManifestError(ValueError):
@@ -427,15 +431,23 @@ def verify_binaries(
         ("fpcalc -v", [str(fpcalc_path), "-v"], None),
     ]
 
+    run_kwargs: dict[str, Any] = {
+        "capture_output": True,
+        "text": True,
+        "timeout": VERIFY_TIMEOUT_SECONDS,
+        "check": False,
+        "env": sanitize_frozen_external_env(os.environ),
+    }
+    if sys.platform == "win32":
+        startupinfo = subprocess.STARTUPINFO()
+        startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        startupinfo.wShowWindow = _WIN32_SW_HIDE
+        run_kwargs["creationflags"] = _WIN32_CREATE_NO_WINDOW
+        run_kwargs["startupinfo"] = startupinfo
+
     for label, cmd, required_substring in checks:
         try:
-            proc = runner(
-                cmd,
-                capture_output=True,
-                text=True,
-                timeout=VERIFY_TIMEOUT_SECONDS,
-                check=False,
-            )
+            proc = runner(cmd, **run_kwargs)
         except OSError as exc:
             raise VerificationError(f"Failed to execute {label}: {exc}") from exc
 

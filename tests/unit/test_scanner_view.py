@@ -347,3 +347,49 @@ def test_scanner_view_propagates_shared_runner_locator_and_guards_autospec(
     assert isinstance(active_fb.synthesizer.locator, BinaryLocator)
     assert active_fb.synthesizer.runner is not autospec_local.runner
     assert active_fb.synthesizer.locator is not autospec_local.locator
+
+
+def test_scanner_view_displays_bare_filename_for_windows_authored_track_on_posix(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    """ScannerView extracts bare filename from Windows backslash paths when rendering matches."""
+    from src.core.config.constants import ENGINE_NAME_AUDFPRINT
+    from src.core.config.models import ScanMatchRecord
+
+    cand_repo, cat_repo, matcher_service, reconciler, settings_repo = _create_mock_repos(tmp_path)
+    cand = ScanCandidateRecord(
+        id=7,
+        file_path=tmp_path / "query.mp3",
+        file_name="query.mp3",
+        relative_path="query.mp3",
+        file_size_bytes=512,
+        status=ScanCandidateStatus.SCANNED,
+    )
+    win_match = ScanMatchRecord(
+        id=1,
+        candidate_id=7,
+        engine=ENGINE_NAME_AUDFPRINT,
+        matched_track=r"C:\Users\demo\Music\win_track.mp3",
+        matched_database="archive-1.pklz",
+        aligned_hashes=25,
+        raw_hashes=40,
+        offset_seconds=3.5,
+        confidence=0.83,
+    )
+    cand_repo.list_candidates.return_value = [cand]
+    cand_repo.get_matches_for_candidate.return_value = [win_match]
+    cat_repo.list_entries.return_value = []
+
+    view = ScannerView(
+        candidate_repo=cand_repo,
+        catalog_repo=cat_repo,
+        matcher_service=matcher_service,
+        reconciler=reconciler,
+        settings_repo=settings_repo,
+    )
+    view._cand_table.selectRow(0)
+    qapp.processEvents()
+
+    assert view._matches_table.rowCount() == 1
+    assert view._matches_table.item(0, 1).text() == "win_track.mp3"
+    assert view._matches_table.item(0, 1).toolTip() == r"C:\Users\demo\Music\win_track.mp3"

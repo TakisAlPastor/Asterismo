@@ -202,3 +202,52 @@ def test_real_fingerprint_builder_multipart_subprocess(
     # Ensure intermediate parts were cleanly deleted
     assert not (work_dir / "multipart.part1.pklz").exists()
     assert not (work_dir / "multipart.part2.pklz").exists()
+
+
+def test_real_audio_read_under_simulated_frozen_linux_sanitizes_ld_library_path(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    require_ffmpeg: None,
+) -> None:
+    """Verify real ffmpeg decoding succeeds when frozen Linux LD_LIBRARY_PATH is simulated."""
+    import sys
+
+    ensure_audfprint_importable()
+    import audio_read
+
+    # Put the audio file inside a directory containing "audio:" on POSIX to test both fixes
+    if sys.platform.startswith("linux"):
+        audio_dir = tmp_path / "Audio: Tape 1"
+    else:
+        audio_dir = tmp_path / "audio_tape"
+    audio_dir.mkdir()
+    wav_path = _create_synthetic_wav(audio_dir / "clip.wav", duration_sec=2.0, freq_hz=440.0)
+
+    locator = BinaryLocator()
+    ffmpeg_bin = locator.locate(DEP_KEY_FFMPEG)
+    assert ffmpeg_bin is not None
+
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setenv("LD_LIBRARY_PATH", str(tmp_path / "fake_meipass_internal"))
+    monkeypatch.delenv("LD_LIBRARY_PATH_ORIG", raising=False)
+    monkeypatch.setenv("ASTERISMO_FFMPEG_BIN", str(ffmpeg_bin))
+
+    # Spy on Popen to confirm sanitized env is passed to real ffmpeg
+    captured_envs: list[dict[str, str] | None] = []
+    real_popen = audio_read.subprocess.Popen
+
+    def _spy_popen(*args, **kwargs):
+        captured_envs.append(kwargs.get("env"))
+        return real_popen(*args, **kwargs)
+
+    monkeypatch.setattr(audio_read.subprocess, "Popen", _spy_popen)
+
+    samples, sr = audio_read.audio_read(str(wav_path), sr=AUDFPRINT_DEFAULT_SAMPLERATE, channels=1)
+
+    assert sr == AUDFPRINT_DEFAULT_SAMPLERATE
+    assert len(samples) > 0
+    assert len(captured_envs) == 1
+    assert captured_envs[0] is not None
+    assert "LD_LIBRARY_PATH" not in captured_envs[0]
+    assert captured_envs[0].get("PYINSTALLER_RESET_ENVIRONMENT") == "1"

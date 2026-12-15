@@ -176,6 +176,7 @@ def test_asterismo_spec_hidden_imports_and_excludes() -> None:
         "src.core.harvester.url_utils",
         "src.core.harvester.ytdlp_adapter",
         "src.core.process.binary_provisioner",
+        "src.core.process.env_utils",
         "src.ui.strings",
         "src.ui.components.log_console",
         "src.ui.workers.lifecycle",

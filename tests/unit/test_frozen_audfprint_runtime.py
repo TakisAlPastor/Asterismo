@@ -1,233 +1,187 @@
-"""Unit tests for frozen-safe audfprint runtime resolution, commands, and headless worker."""
+"""Unit tests for cross-platform & frozen PyInstaller patches in vendored audfprint."""
+
 from __future__ import annotations
 
 import io
-import os
 import subprocess
 import sys
-import types
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
 
-from src.core.config import AUDFPRINT_WORKER_FLAG
-from src.core.fingerprinter.audfprint_runtime import (
-    build_audfprint_command,
-    ensure_audfprint_importable,
-    resolve_audfprint_dir,
-    run_audfprint_worker,
-)
+from src.core.fingerprinter.builder import ensure_audfprint_importable
 
 
-class _BrokenStream:
-    """Stream double whose reconfigure() and flush() raise configured errors."""
+def _import_audfprint_modules():
+    ensure_audfprint_importable()
+    import audfprint
+    import audfprint_analyze
+    import audfprint_match
+    import audio_read
+    import hash_table
 
-    def __init__(self, exc: Exception) -> None:
-        self._exc = exc
-        self.written: list[str] = []
-
-    def reconfigure(self, **kwargs: object) -> None:
-        raise self._exc
-
-    def write(self, data: str) -> int:
-        self.written.append(data)
-        return len(data)
-
-    def flush(self) -> None:
-        raise self._exc
+    return audfprint, audfprint_analyze, audfprint_match, audio_read, hash_table
 
 
-def test_resolve_audfprint_dir_source_vs_frozen(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Verify resolve_audfprint_dir uses repo source dir when unfrozen and _MEIPASS when frozen."""
-    monkeypatch.setattr(sys, "frozen", False, raising=False)
-    source_dir = resolve_audfprint_dir()
-    assert source_dir.is_dir()
-    assert (source_dir / "audfprint.py").is_file()
+class TestAudioReadFrozenAndParsing:
+    """Verify FFmpegAudioFile env sanitization, ASTERISMO_FFMPEG_BIN, and stderr parsing."""
 
-    meipass = tmp_path / "meipass_bundle"
-    monkeypatch.setattr(sys, "frozen", True, raising=False)
-    monkeypatch.setattr(sys, "_MEIPASS", str(meipass), raising=False)
-    expected_frozen = (meipass / "src" / "core" / "fingerprinter" / "audfprint").resolve()
-    assert resolve_audfprint_dir() == expected_frozen
+    def test_ffmpeg_audio_file_sanitizes_frozen_linux_env_and_honors_override(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _, _, _, audio_read, _ = _import_audfprint_modules()
+        dummy_audio = tmp_path / "clip.wav"
+        dummy_audio.write_bytes(b"RIFF0000WAVE")
 
+        monkeypatch.setattr(sys, "frozen", True, raising=False)
+        monkeypatch.setattr(sys, "platform", "linux")
+        monkeypatch.setenv("LD_LIBRARY_PATH", "/tmp/_MEI999/_internal")
+        monkeypatch.setenv("LD_LIBRARY_PATH_ORIG", "/usr/lib/host_orig")
+        monkeypatch.setenv("ASTERISMO_FFMPEG_BIN", "/custom/bin/ffmpeg")
 
-def test_build_audfprint_command_dev_vs_frozen(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Verify dev mode launches audfprint.py (with optional -u) and frozen mode uses worker flag."""
-    custom_dir = tmp_path / "af_dir"
+        stderr_lines = [
+            b"Input #0, wav, from '/tmp/clip.wav':\n",
+            b"  Duration: 00:00:03.00, bitrate: 176 kb/s\n",
+            b"  Stream #0:0: Audio: pcm_s16le, 11025 Hz, mono, s16, 176 kb/s\n",
+            b"",
+        ]
+        mock_proc = MagicMock()
+        mock_proc.stdout = io.BytesIO(b"")
+        mock_proc.stderr = io.BytesIO(b"".join(stderr_lines))
+        mock_proc.stdin = None
+        mock_proc.returncode = 0
 
-    monkeypatch.setattr(sys, "frozen", False, raising=False)
-    dev_cmd = build_audfprint_command(["--version"], audfprint_dir=custom_dir)
-    assert dev_cmd == [sys.executable, str(custom_dir / "audfprint.py"), "--version"]
+        with patch.object(audio_read.subprocess, "Popen", return_value=mock_proc) as mock_popen:
+            with audio_read.FFmpegAudioFile(str(dummy_audio), channels=1, sample_rate=11025) as f:
+                assert f.sample_rate == 11025
+                assert f.channels == 1
 
-    dev_unbuf = build_audfprint_command(
-        ["new", "--dbase", "x.pklz"], audfprint_dir=custom_dir, unbuffered=True
-    )
-    assert dev_unbuf == [
-        sys.executable,
-        "-u",
-        str(custom_dir / "audfprint.py"),
-        "new",
-        "--dbase",
-        "x.pklz",
-    ]
+        mock_popen.assert_called_once()
+        args, kwargs = mock_popen.call_args
+        assert args[0][0] == "/custom/bin/ffmpeg"
+        assert "env" in kwargs and kwargs["env"] is not None
+        assert kwargs["env"]["LD_LIBRARY_PATH"] == "/usr/lib/host_orig"
+        assert kwargs["env"]["PYINSTALLER_RESET_ENVIRONMENT"] == "1"
 
-    monkeypatch.setattr(sys, "frozen", True, raising=False)
-    frozen_cmd = build_audfprint_command(
-        ["new", "--dbase", "x.pklz"], audfprint_dir=custom_dir, unbuffered=True
-    )
-    assert frozen_cmd == [
-        sys.executable,
-        AUDFPRINT_WORKER_FLAG,
-        "new",
-        "--dbase",
-        "x.pklz",
-    ]
-    assert "-u" not in frozen_cmd
-    assert not any("audfprint.py" in part for part in frozen_cmd)
+    def test_ffmpeg_audio_file_ignores_non_stream_audio_colon_in_stderr(
+        self, tmp_path: Path
+    ) -> None:
+        _, _, _, audio_read, _ = _import_audfprint_modules()
+        dummy_audio = tmp_path / "clip.wav"
+        dummy_audio.write_bytes(b"RIFF0000WAVE")
 
+        stderr_payload = (
+            b"Input #0, wav, from '/tmp/Audio: Tape 1/clip.wav':\n"
+            b"  Metadata:\n"
+            b"    title           : Audio: Session 1\n"
+            b"  Duration: 00:00:04.50, bitrate: 176 kb/s\n"
+            b"  Stream #0:0: Audio: pcm_s16le, 22050 Hz, stereo, s16, 705 kb/s\n"
+        )
+        mock_proc = MagicMock()
+        mock_proc.stdout = io.BytesIO(b"")
+        mock_proc.stderr = io.BytesIO(stderr_payload)
+        mock_proc.stdin = None
+        mock_proc.returncode = 0
 
-def test_run_audfprint_worker_version_succeeds(capsys: pytest.CaptureFixture[str]) -> None:
-    """Verify run_audfprint_worker executes vendored audfprint --version and returns 0."""
-    exit_code = run_audfprint_worker(["--version"])
-    captured = capsys.readouterr()
-    assert exit_code == 0
-    assert captured.out.strip() != ""
+        with patch.object(audio_read.subprocess, "Popen", return_value=mock_proc):
+            with audio_read.FFmpegAudioFile(str(dummy_audio)) as f:
+                assert f.sample_rate_orig == 22050
+                assert f.channels_orig == 2
+                assert f.duration == pytest.approx(4.5, abs=0.05)
 
+    def test_ffmpeg_audio_file_eof_surfaces_stderr_preview(self, tmp_path: Path) -> None:
+        _, _, _, audio_read, _ = _import_audfprint_modules()
+        dummy_audio = tmp_path / "broken.wav"
+        dummy_audio.write_bytes(b"not audio")
 
-@pytest.mark.parametrize(
-    ("exit_payload", "expected_code"),
-    [
-        (0, 0),
-        (None, 0),
-        (2, 2),
-        ("bad invocation", 1),
-    ],
-)
-def test_run_audfprint_worker_handles_system_exit_variants(
-    monkeypatch: pytest.MonkeyPatch,
-    exit_payload: object,
-    expected_code: int,
-) -> None:
-    """Verify SystemExit codes (0, None, int, str) map cleanly to integer exit codes."""
-    fake_mod = types.ModuleType("audfprint")
-    fake_mod.main = MagicMock(side_effect=SystemExit(exit_payload))  # type: ignore[attr-defined]
-    stderr_buf = io.StringIO()
+        stderr_payload = (
+            b"/usr/bin/ffmpeg: /tmp/_MEI/_internal/libstdc++.so.6: "
+            b"version `GLIBCXX_3.4.32' not found\n"
+        )
+        mock_proc = MagicMock()
+        mock_proc.stdout = io.BytesIO(b"")
+        mock_proc.stderr = io.BytesIO(stderr_payload)
+        mock_proc.stdin = None
+        mock_proc.returncode = 1
 
-    monkeypatch.setitem(sys.modules, "audfprint", fake_mod)
-    monkeypatch.setattr(sys, "stderr", stderr_buf)
-
-    code = run_audfprint_worker(["--version"])
-    assert code == expected_code
-    fake_mod.main.assert_called_once_with(["audfprint.py", "--version"])
-    if isinstance(exit_payload, str):
-        assert exit_payload in stderr_buf.getvalue()
+        with patch.object(audio_read.subprocess, "Popen", return_value=mock_proc):
+            with pytest.raises(ValueError, match="GLIBCXX_3.4.32"):
+                audio_read.FFmpegAudioFile(str(dummy_audio))
 
 
-def test_run_audfprint_worker_handles_unhandled_exception(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Verify unexpected exceptions write diagnostics to stderr and return 1."""
-    fake_mod = types.ModuleType("audfprint")
-    fake_mod.main = MagicMock(side_effect=RuntimeError("boom in worker"))  # type: ignore[attr-defined]
-    stderr_buf = io.StringIO()
+class TestAudfprintAnalyzeAndCliGuards:
+    """Verify Analyzer.ingest skips 0-hash tracks and audfprint.py guards zero duration."""
 
-    monkeypatch.setitem(sys.modules, "audfprint", fake_mod)
-    monkeypatch.setattr(sys, "stderr", stderr_buf)
+    def test_ingest_skips_hashtable_store_when_zero_hashes(
+        self, tmp_path: Path
+    ) -> None:
+        _, audfprint_analyze, _, audio_read, hash_table = _import_audfprint_modules()
+        analyzer = audfprint_analyze.Analyzer()
+        analyzer.fail_on_error = False
+        ht = hash_table.HashTable(hashbits=20, depth=100, maxtime=16384)
 
-    code = run_audfprint_worker(["new"])
-    assert code == 1
-    assert "boom in worker" in stderr_buf.getvalue()
+        unreadable = tmp_path / "unreadable.mp3"
+        unreadable.write_bytes(b"NOT_AUDIO")
 
+        def _failing_popen(*args, **kwargs):
+            proc = MagicMock()
+            proc.stdout = io.BytesIO(b"")
+            proc.stderr = io.BytesIO(b"Invalid data found when processing input\n")
+            proc.stdin = None
+            proc.returncode = 1
+            return proc
 
-@pytest.mark.parametrize(
-    "stream_exc",
-    [OSError("broken pipe"), ValueError("closed"), AttributeError("no reconfigure")],
-)
-def test_run_audfprint_worker_guards_reconfigure_and_flush_errors(
-    monkeypatch: pytest.MonkeyPatch,
-    stream_exc: Exception,
-) -> None:
-    """Verify reconfigure() and flush() failures or None streams never crash the worker."""
-    fake_mod = types.ModuleType("audfprint")
-    fake_mod.main = MagicMock(return_value=None)  # type: ignore[attr-defined]
+        with patch.object(audio_read.subprocess, "Popen", side_effect=_failing_popen):
+            dur, nhashes = analyzer.ingest(ht, str(unreadable))
 
-    monkeypatch.setitem(sys.modules, "audfprint", fake_mod)
-    monkeypatch.setattr(sys, "stdout", _BrokenStream(stream_exc))
-    monkeypatch.setattr(sys, "stderr", _BrokenStream(stream_exc))
+        assert dur == 0.0
+        assert nhashes == 0
+        assert len(ht.names) == 0
 
-    assert run_audfprint_worker(["--version"]) == 0
+    def test_do_cmd_new_handles_zero_total_duration_without_zero_division(
+        self, tmp_path: Path
+    ) -> None:
+        audfprint, audfprint_analyze, _, audio_read, hash_table = _import_audfprint_modules()
+        analyzer = audfprint_analyze.Analyzer()
+        analyzer.fail_on_error = False
+        ht = hash_table.HashTable(hashbits=20, depth=100, maxtime=16384)
 
-    # Also test sys.stdout is None and sys.stderr is None
-    monkeypatch.setattr(sys, "stdout", None)
-    monkeypatch.setattr(sys, "stderr", None)
-    assert run_audfprint_worker(["--version"]) == 0
+        bad1 = tmp_path / "bad1.mp3"
+        bad2 = tmp_path / "bad2.mp3"
+        bad1.write_bytes(b"NOT_AUDIO")
+        bad2.write_bytes(b"NOT_AUDIO")
+        reported: list[str] = []
 
+        def _failing_popen(*args, **kwargs):
+            proc = MagicMock()
+            proc.stdout = io.BytesIO(b"")
+            proc.stderr = io.BytesIO(b"Invalid data found when processing input\n")
+            proc.stdin = None
+            proc.returncode = 1
+            return proc
 
-def test_run_audfprint_worker_imports_audfprint_before_reconfigure(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Verify audfprint is imported before reconfigure(line_buffering=True) is applied."""
-    events: list[str] = []
+        with patch.object(audio_read.subprocess, "Popen", side_effect=_failing_popen):
+            audfprint.do_cmd(
+                "new",
+                analyzer,
+                ht,
+                [str(bad1), str(bad2)],
+                None,
+                ".",
+                "hashes",
+                reported.extend,
+            )
 
-    class _RecordingStream(io.StringIO):
-        def reconfigure(self, **kwargs: object) -> None:
-            events.append(f"reconfigure:{kwargs.get('line_buffering')}")
-
-    fake_mod = types.ModuleType("audfprint")
-    fake_mod.main = MagicMock(side_effect=lambda argv: events.append("main"))  # type: ignore[attr-defined]
-
-    monkeypatch.delitem(sys.modules, "audfprint", raising=False)
-    monkeypatch.setattr(sys, "stdout", _RecordingStream())
-    monkeypatch.setattr(sys, "stderr", _RecordingStream())
-
-    real_import = __import__
-
-    def _tracking_import(name: str, *args: object, **kwargs: object):
-        if name == "audfprint":
-            events.append("import_audfprint")
-            sys.modules["audfprint"] = fake_mod
-            return fake_mod
-        return real_import(name, *args, **kwargs)
-
-    with patch("builtins.__import__", side_effect=_tracking_import):
-        code = run_audfprint_worker(["--version"])
-
-    assert code == 0
-    assert events.index("import_audfprint") < events.index("reconfigure:True")
-    assert events.index("reconfigure:True") < events.index("main")
+        assert any("0.0 hashes/sec" in msg for msg in reported)
+        assert len(ht.names) == 0
 
 
-def test_main_subprocess_early_worker_gate_skips_pyside6(tmp_path: Path) -> None:
-    """Verify executing src/main.py with --audfprint-worker exits 0 without importing PySide6."""
-    repo_root = Path(__file__).resolve().parent.parent.parent
-    poison_dir = tmp_path / "poison_qt"
-    poison_dir.mkdir()
-    (poison_dir / "PySide6.py").write_text(
-        'raise RuntimeError("PySide6 MUST NOT be imported in --audfprint-worker mode")\n',
-        encoding="utf-8",
-    )
+class TestAudfprintMatchProcessInfo:
+    """Verify audfprint_match.process_info works on POSIX without legacy psutil methods."""
 
-    env = os.environ.copy()
-    existing_pp = env.get("PYTHONPATH", "")
-    parts = [str(poison_dir), str(repo_root)]
-    if existing_pp:
-        parts.append(existing_pp)
-    env["PYTHONPATH"] = os.pathsep.join(parts)
-
-    completed = subprocess.run(
-        [sys.executable, str(repo_root / "src" / "main.py"), AUDFPRINT_WORKER_FLAG, "--version"],
-        cwd=str(repo_root),
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
-
-    assert completed.returncode == 0, f"stderr={completed.stderr!r}, stdout={completed.stdout!r}"
-    assert completed.stdout.strip() != ""
-    assert "PySide6 MUST NOT be imported" not in completed.stderr
+    def test_process_info_returns_memory_and_cpu_times_on_posix(self) -> None:
+        _, _, audfprint_match, _, _ = _import_audfprint_modules()
+        rss, usrtime = audfprint_match.process_info()
+        assert isinstance(rss, int) and rss > 0
+        assert isinstance(usrtime, (int, float)) and usrtime >= 0.0

@@ -445,16 +445,85 @@ class TestSecurityAndAtomicInstall:
     def test_no_pyside6_imports_in_binary_provisioner(self) -> None:
         import ast
 
-        source = (REPO_ROOT / "src" / "core" / "process" / "binary_provisioner.py").read_text(
-            encoding="utf-8"
-        )
-        tree = ast.parse(source)
-        imported_roots: set[str] = set()
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    imported_roots.add(alias.name.split(".")[0])
-            elif isinstance(node, ast.ImportFrom) and node.module:
-                imported_roots.add(node.module.split(".")[0])
-        assert "PySide6" not in imported_roots
-        assert imported_roots.issubset(sys.stdlib_module_names | {"__future__"})
+        stdlib_allowed = sys.stdlib_module_names | {"__future__"}
+        for rel_path, extra_allowed in (
+            (Path("src/core/process/env_utils.py"), set()),
+            (Path("src/core/process/binary_provisioner.py"), {"src.core.process.env_utils"}),
+        ):
+            source = (REPO_ROOT / rel_path).read_text(encoding="utf-8")
+            tree = ast.parse(source)
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        root = alias.name.split(".")[0]
+                        assert root != "PySide6"
+                        assert root in stdlib_allowed or alias.name in extra_allowed
+                elif isinstance(node, ast.ImportFrom) and node.module:
+                    root = node.module.split(".")[0]
+                    assert root != "PySide6"
+                    assert root in stdlib_allowed or node.module in extra_allowed
+
+    def test_verify_binaries_sanitizes_frozen_linux_env(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        for name in ("ffmpeg", "ffprobe", "fpcalc"):
+            (bin_dir / name).write_bytes(b"stub")
+
+        monkeypatch.setattr(sys, "frozen", True, raising=False)
+        monkeypatch.setattr(sys, "platform", "linux")
+        monkeypatch.setenv("LD_LIBRARY_PATH", "/tmp/_MEI/_internal")
+        monkeypatch.setenv("LD_LIBRARY_PATH_ORIG", "/usr/lib/host")
+
+        captured_kwargs: list[dict[str, Any]] = []
+
+        def fake_runner(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            captured_kwargs.append(kwargs)
+            stdout = "rubberband" if "-filters" in cmd else "ok"
+            return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr="")
+
+        bp.verify_binaries(bin_dir, "linux-x64", runner=fake_runner)
+
+        assert captured_kwargs
+        for kw in captured_kwargs:
+            assert kw["env"]["LD_LIBRARY_PATH"] == "/usr/lib/host"
+            assert kw["env"]["PYINSTALLER_RESET_ENVIRONMENT"] == "1"
+
+    def test_verify_binaries_applies_win32_stealth_flags(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        for name in ("ffmpeg.exe", "ffprobe.exe", "fpcalc.exe"):
+            (bin_dir / name).write_bytes(b"stub")
+
+        class _FakeStartupInfo:
+            def __init__(self) -> None:
+                self.dwFlags = 0
+                self.wShowWindow = 0
+
+        fake_startf = 0x00000001
+        monkeypatch.setattr(sys, "platform", "win32")
+        monkeypatch.setattr(subprocess, "STARTUPINFO", _FakeStartupInfo, raising=False)
+        monkeypatch.setattr(subprocess, "STARTF_USESHOWWINDOW", fake_startf, raising=False)
+
+        captured_kwargs: list[dict[str, Any]] = []
+
+        def fake_runner(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            captured_kwargs.append(kwargs)
+            stdout = "rubberband" if "-filters" in cmd else "ok"
+            return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr="")
+
+        bp.verify_binaries(bin_dir, "win-x64", runner=fake_runner)
+
+        # Independent Win32 API literals: CREATE_NO_WINDOW (0x08000000) and SW_HIDE (0).
+        expected_create_no_window = 0x08000000
+        expected_sw_hide = 0
+
+        assert captured_kwargs
+        for kw in captured_kwargs:
+            assert kw["creationflags"] == expected_create_no_window
+            assert kw["startupinfo"] is not None
+            assert kw["startupinfo"].wShowWindow == expected_sw_hide
+            assert kw["startupinfo"].dwFlags & fake_startf

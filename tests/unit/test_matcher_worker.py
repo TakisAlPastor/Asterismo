@@ -451,3 +451,45 @@ def test_matcher_worker_cancels_mid_batch(
     assert mock_service.match_candidate.call_count == 1
     assert "Scan cancelled." in statuses
     assert finished == [True]
+
+
+def test_matcher_worker_formats_windows_authored_track_name_on_posix(
+    qapp: QApplication, sample_candidate: ScanCandidateRecord
+) -> None:
+    """MatcherWorker logs bare filename for Windows backslash track strings on POSIX."""
+    mock_service = MagicMock(spec=MultiEngineMatcherService)
+    win_track = r"C:\Users\demo\Music\retro_song.mp3"
+    match_record = ScanMatchRecord(
+        candidate_id=1,
+        engine=ENGINE_NAME_AUDFPRINT,
+        matched_database="archive-1.pklz",
+        matched_track=win_track,
+        aligned_hashes=24,
+        confidence=0.8,
+    )
+    candidate_res = MultiEngineCandidateResult(
+        candidate_path=sample_candidate.file_path,
+        candidate_id=1,
+        matches=(match_record,),
+        engines_queried=(ENGINE_NAME_AUDFPRINT,),
+        elapsed_seconds=0.1,
+    )
+
+    async def _mock_match(*args, on_engine_finished=None, **kwargs):
+        if on_engine_finished:
+            on_engine_finished(ENGINE_NAME_AUDFPRINT, [match_record])
+        return candidate_res
+
+    mock_service.match_candidate = AsyncMock(side_effect=_mock_match)
+    mock_service.aclose = AsyncMock()
+
+    worker = MatcherWorker(
+        matcher_service=mock_service,
+        candidates=[sample_candidate],
+    )
+    logs: list[str] = []
+    worker.log_emitted.connect(logs.append)
+    worker.run()
+
+    assert any("-> 'retro_song.mp3'" in line for line in logs)
+    assert not any(r"C:\Users" in line for line in logs)

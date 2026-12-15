@@ -59,6 +59,7 @@ from src.core.matcher.local_matcher import LocalMatcherService
 from src.core.matcher.multi_matcher import MultiEngineMatcherService
 from src.core.notifications import DiscordWebhookService, ReportExporterService
 from src.core.process.binary_locator import BinaryLocator
+from src.core.process.env_utils import extract_crossplatform_filename
 from src.core.process.runner import SilentProcessRunner
 from src.core.config.constants import WORKER_SHUTDOWN_TIMEOUT_MS
 from src.ui.theme import (
@@ -928,7 +929,7 @@ class ScannerView(QWidget):
             self._matches_table.setItem(m_row, 0, engine_item)
 
             # 1: Matched Title
-            clean_track = Path(m.matched_track).name or m.matched_track
+            clean_track = extract_crossplatform_filename(m.matched_track)
             track_item = QTableWidgetItem(clean_track)
             track_item.setToolTip(m.matched_track)
             self._matches_table.setItem(m_row, 1, track_item)
