@@ -260,6 +260,230 @@ def test_probe_durations_parallel_cancelled(tmp_path: Path) -> None:
         )
 
 
+def test_process_directory_slices_concurrently_in_deterministic_order(
+    tmp_path: Path,
+) -> None:
+    import time
+
+    mock_runner = MagicMock(spec=SilentProcessRunner)
+    mock_locator = MagicMock(spec=BinaryLocator)
+    mock_locator.locate.side_effect = lambda name: Path(f"/bin/{name}")
+
+    for fname in ("a_track.mp3", "b_track.mp3", "c_track.mp3"):
+        (tmp_path / fname).write_bytes(b"ORIGINAL_LONG_AUDIO")
+
+    active_lock = threading.Lock()
+    active_slices = 0
+    peak_concurrent_slices = 0
+    both_entered = threading.Event()
+
+    def _fake_run(cmd: list[str], **kwargs: object) -> ProcessResult:
+        nonlocal active_slices, peak_concurrent_slices
+        exe = Path(cmd[0]).name
+        if "ffprobe" in exe:
+            return ProcessResult(0, "750.0\n", "", tuple(cmd))
+
+        # ffmpeg slice
+        src_name = Path(cmd[cmd.index("-i") + 1]).name
+        part_arg = Path(cmd[-1])
+        with active_lock:
+            active_slices += 1
+            if active_slices > peak_concurrent_slices:
+                peak_concurrent_slices = active_slices
+            if active_slices >= 2:
+                both_entered.set()
+
+        try:
+            # Wait briefly so concurrent workers overlap; a_track finishes last to test ordering
+            both_entered.wait(timeout=0.5)
+            if src_name == "a_track.mp3":
+                time.sleep(0.05)
+            part_arg.write_bytes(b"SLICE_DATA")
+            return ProcessResult(0, "", "", tuple(cmd))
+        finally:
+            with active_lock:
+                active_slices -= 1
+
+    mock_runner.run.side_effect = _fake_run
+    service = AudioSplitterService(runner=mock_runner, locator=mock_locator)
+
+    summary = service.process_directory(
+        tmp_path,
+        split_enabled=True,
+        threshold_seconds=720,
+        segment_seconds=360,
+        worker_count=3,
+    )
+
+    assert peak_concurrent_slices >= 2
+    assert summary.total_audio_files == 3
+    assert summary.files_split == 3
+    assert summary.pieces_created == 6
+    assert summary.unreadable_files == 0
+    assert [p.name for p in summary.resulting_files] == [
+        "a_track_split_000m-006m.mp3",
+        "a_track_split_006m-012m30s.mp3",
+        "b_track_split_000m-006m.mp3",
+        "b_track_split_006m-012m30s.mp3",
+        "c_track_split_000m-006m.mp3",
+        "c_track_split_006m-012m30s.mp3",
+    ]
+
+
+def test_process_directory_concurrent_per_file_rollback_isolates_siblings(
+    tmp_path: Path,
+) -> None:
+    mock_runner = MagicMock(spec=SilentProcessRunner)
+    mock_locator = MagicMock(spec=BinaryLocator)
+    mock_locator.locate.side_effect = lambda name: Path(f"/bin/{name}")
+
+    for fname in ("a_ok.mp3", "b_fail.mp3", "c_ok.mp3"):
+        (tmp_path / fname).write_bytes(b"ORIGINAL_LONG_AUDIO")
+
+    b_fail_calls = 0
+    b_lock = threading.Lock()
+
+    def _fake_run(cmd: list[str], **kwargs: object) -> ProcessResult:
+        nonlocal b_fail_calls
+        exe = Path(cmd[0]).name
+        if "ffprobe" in exe:
+            return ProcessResult(0, "750.0\n", "", tuple(cmd))
+
+        src_name = Path(cmd[cmd.index("-i") + 1]).name
+        part_arg = Path(cmd[-1])
+        if src_name == "b_fail.mp3":
+            with b_lock:
+                b_fail_calls += 1
+                call_num = b_fail_calls
+            if call_num == 1:
+                part_arg.write_bytes(b"PARTIAL_1")
+                return ProcessResult(0, "", "", tuple(cmd))
+            return ProcessResult(1, "", "muxer failure", tuple(cmd))
+
+        part_arg.write_bytes(b"SLICE_OK")
+        return ProcessResult(0, "", "", tuple(cmd))
+
+    mock_runner.run.side_effect = _fake_run
+    service = AudioSplitterService(runner=mock_runner, locator=mock_locator)
+
+    summary = service.process_directory(
+        tmp_path,
+        split_enabled=True,
+        threshold_seconds=720,
+        segment_seconds=360,
+        worker_count=3,
+    )
+
+    assert summary.files_split == 2
+    assert summary.pieces_created == 4
+    assert (tmp_path / "b_fail.mp3").exists()
+    assert not (tmp_path / "b_fail_split_000m-006m.mp3").exists()
+    assert [p.name for p in summary.resulting_files] == [
+        "a_ok_split_000m-006m.mp3",
+        "a_ok_split_006m-012m30s.mp3",
+        "b_fail.mp3",
+        "c_ok_split_000m-006m.mp3",
+        "c_ok_split_006m-012m30s.mp3",
+    ]
+
+
+def test_probe_durations_parallel_cancellation_is_non_blocking(
+    tmp_path: Path,
+) -> None:
+    import time
+
+    mock_runner = MagicMock(spec=SilentProcessRunner)
+    mock_locator = MagicMock(spec=BinaryLocator)
+    mock_locator.locate.return_value = Path("/bin/ffprobe")
+
+    cancel_evt = threading.Event()
+    slow_started = threading.Event()
+    release_blocker = threading.Event()
+
+    def _fake_run(cmd: list[str], **kwargs: object) -> ProcessResult:
+        if "fast" in cmd[-1]:
+            slow_started.wait(timeout=1.0)
+            cancel_evt.set()
+            return ProcessResult(0, "100.0\n", "", tuple(cmd))
+        slow_started.set()
+        release_blocker.wait(timeout=3.0)
+        return ProcessResult(0, "200.0\n", "", tuple(cmd))
+
+    mock_runner.run.side_effect = _fake_run
+    service = AudioSplitterService(runner=mock_runner, locator=mock_locator)
+
+    start = time.monotonic()
+    try:
+        with pytest.raises(AudioSplitterCancelledError):
+            service.probe_durations_parallel(
+                [tmp_path / "fast.mp3", tmp_path / "slow.mp3"],
+                worker_count=2,
+                cancel_event=cancel_evt,
+            )
+        elapsed = time.monotonic() - start
+    finally:
+        release_blocker.set()
+
+    assert elapsed < 1.0
+
+
+def test_process_directory_cancellation_during_parallel_slicing_is_non_blocking(
+    tmp_path: Path,
+) -> None:
+    import time
+
+    mock_runner = MagicMock(spec=SilentProcessRunner)
+    mock_locator = MagicMock(spec=BinaryLocator)
+    mock_locator.locate.side_effect = lambda name: Path(f"/bin/{name}")
+
+    (tmp_path / "a_fast.mp3").write_bytes(b"AUDIO_A")
+    (tmp_path / "b_slow.mp3").write_bytes(b"AUDIO_B")
+
+    cancel_evt = threading.Event()
+    slow_started = threading.Event()
+    release_blocker = threading.Event()
+
+    def _fake_run(cmd: list[str], **kwargs: object) -> ProcessResult:
+        exe = Path(cmd[0]).name
+        if "ffprobe" in exe:
+            return ProcessResult(0, "750.0\n", "", tuple(cmd))
+
+        src_name = Path(cmd[cmd.index("-i") + 1]).name
+        part_arg = Path(cmd[-1])
+        if src_name == "a_fast.mp3":
+            slow_started.wait(timeout=1.0)
+            part_arg.write_bytes(b"SLICE_1")
+            cancel_evt.set()
+            return ProcessResult(0, "", "", tuple(cmd))
+
+        slow_started.set()
+        release_blocker.wait(timeout=3.0)
+        part_arg.write_bytes(b"SLICE_SLOW")
+        return ProcessResult(0, "", "", tuple(cmd))
+
+    mock_runner.run.side_effect = _fake_run
+    service = AudioSplitterService(runner=mock_runner, locator=mock_locator)
+
+    start = time.monotonic()
+    try:
+        with pytest.raises(AudioSplitterCancelledError):
+            service.process_directory(
+                tmp_path,
+                split_enabled=True,
+                threshold_seconds=720,
+                segment_seconds=360,
+                worker_count=2,
+                cancel_event=cancel_evt,
+            )
+        elapsed = time.monotonic() - start
+    finally:
+        release_blocker.set()
+
+    assert elapsed < 1.0
+    assert (tmp_path / "a_fast.mp3").exists()
+    assert not (tmp_path / "a_fast_split_000m-006m.mp3").exists()
+
+
 # ==============================================================================
 # Fingerprint Builder Service Tests
 # ==============================================================================

@@ -318,3 +318,74 @@ def test_acoustid_adapter_rate_limiting_sleep(dummy_audio_file: Path) -> None:
             mock_sleep.assert_awaited_once()
 
     asyncio.run(_run())
+
+
+def test_acoustid_adapter_reuses_owned_client_recreates_after_aclose_and_keeps_external_open(
+    dummy_audio_file: Path,
+) -> None:
+    """Verify AcoustIDAdapter reuses owned AsyncClient, recreates after aclose(), and never closes external clients."""
+    async def _run() -> None:
+        mock_locator = MagicMock()
+        mock_locator.locate.return_value = Path("/bin/fpcalc")
+        mock_runner = MagicMock()
+        mock_runner.run.return_value = ProcessResult(
+            returncode=0,
+            stdout=json.dumps({"duration": 60.0, "fingerprint": "FP_POOL"}),
+            stderr="",
+            command=("fpcalc",),
+        )
+
+        created_clients: list[MagicMock] = []
+
+        def _make_async_client(*args: object, **kwargs: object) -> MagicMock:
+            client = MagicMock()
+            client.is_closed = False
+
+            async def _aclose() -> None:
+                client.is_closed = True
+
+            client.aclose = AsyncMock(side_effect=_aclose)
+            resp = MagicMock()
+            resp.json.return_value = {"status": "ok", "results": []}
+            client.post = AsyncMock(return_value=resp)
+            created_clients.append(client)
+            return client
+
+        with patch(
+            "src.core.matcher.adapters.acoustid_adapter.httpx.AsyncClient",
+            side_effect=_make_async_client,
+        ):
+            adapter = AcoustIDAdapter(
+                api_key="test_key",
+                locator=mock_locator,
+                runner=mock_runner,
+                rate_limit_delay=0.0,
+            )
+            await adapter.identify(dummy_audio_file)
+            await adapter.identify(dummy_audio_file)
+            assert len(created_clients) == 1
+            created_clients[0].aclose.assert_not_awaited()
+
+            await adapter.aclose()
+            created_clients[0].aclose.assert_awaited_once()
+
+            # Recreates cleanly after aclose()
+            await adapter.identify(dummy_audio_file)
+            assert len(created_clients) == 2
+            await adapter.aclose()
+            created_clients[1].aclose.assert_awaited_once()
+
+        # External client must not be closed by aclose()
+        external_client = MagicMock()
+        external_client.aclose = AsyncMock()
+        ext_adapter = AcoustIDAdapter(
+            api_key="test_key",
+            locator=mock_locator,
+            runner=mock_runner,
+            http_client=external_client,
+            rate_limit_delay=0.0,
+        )
+        await ext_adapter.aclose()
+        external_client.aclose.assert_not_awaited()
+
+    asyncio.run(_run())

@@ -1,6 +1,7 @@
 """Parameterized SQLite repository for candidate audio songs and scan matches."""
 from __future__ import annotations
 
+from dataclasses import dataclass
 from pathlib import Path
 import sqlite3
 from typing import Sequence
@@ -11,6 +12,27 @@ from src.core.config.models import (
     ScanMatchRecord,
 )
 from src.core.database.connection import DatabaseError, DatabaseManager
+
+
+@dataclass(frozen=True, slots=True)
+class CandidateUpsertSpec:
+    """Specification for a candidate row upsert inside a reconciliation batch."""
+
+    file_path: Path
+    file_name: str
+    relative_path: str
+    file_size_bytes: int
+    duration_seconds: float | None = None
+    status: ScanCandidateStatus = ScanCandidateStatus.PENDING
+
+
+@dataclass(frozen=True, slots=True)
+class CandidateReconciliationBatchResult:
+    """Summary counts returned by CandidateRepository.apply_reconciliation_batch()."""
+
+    missing_marked: int
+    pruned: int
+    total_candidates: int
 
 
 class CandidateRepository:
@@ -179,6 +201,94 @@ class CandidateRepository:
         cursor = self._db.execute(sql)
         return cursor.rowcount
 
+    def apply_reconciliation_batch(
+        self,
+        upserts: Sequence[CandidateUpsertSpec] = (),
+        restore_ids: Sequence[int] = (),
+        mark_missing_ids: Sequence[int] = (),
+        delete_ids: Sequence[int] = (),
+    ) -> CandidateReconciliationBatchResult:
+        """Apply all candidate reconciliation mutations atomically inside a single transaction."""
+        upsert_sql = """
+        INSERT INTO scan_candidates (
+            file_path,
+            file_name,
+            relative_path,
+            file_size_bytes,
+            duration_seconds,
+            status,
+            created_at,
+            updated_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'))
+        ON CONFLICT(file_path) DO UPDATE SET
+            file_name = excluded.file_name,
+            relative_path = excluded.relative_path,
+            file_size_bytes = excluded.file_size_bytes,
+            duration_seconds = COALESCE(excluded.duration_seconds, scan_candidates.duration_seconds),
+            status = CASE
+                WHEN scan_candidates.status = 'missing' THEN excluded.status
+                ELSE scan_candidates.status
+            END,
+            updated_at = excluded.updated_at;
+        """
+        restore_sql = """
+        UPDATE scan_candidates
+        SET status = 'pending', updated_at = datetime('now')
+        WHERE id = ?;
+        """
+        missing_marked = 0
+        pruned = 0
+
+        with self._db.transaction() as conn:
+            if upserts:
+                upsert_rows = [
+                    (
+                        str(spec.file_path.resolve()),
+                        spec.file_name,
+                        spec.relative_path,
+                        spec.file_size_bytes,
+                        spec.duration_seconds,
+                        spec.status.value
+                        if isinstance(spec.status, ScanCandidateStatus)
+                        else str(spec.status),
+                    )
+                    for spec in upserts
+                ]
+                conn.executemany(upsert_sql, upsert_rows)
+
+            if restore_ids:
+                conn.executemany(restore_sql, [(cid,) for cid in restore_ids])
+
+            if mark_missing_ids:
+                placeholders = ", ".join("?" for _ in mark_missing_ids)
+                mark_sql = f"""
+                UPDATE scan_candidates
+                SET status = 'missing', updated_at = datetime('now')
+                WHERE id IN ({placeholders});
+                """
+                cursor = conn.execute(mark_sql, tuple(mark_missing_ids))
+                missing_marked = cursor.rowcount
+
+            if delete_ids:
+                placeholders = ", ".join("?" for _ in delete_ids)
+                delete_sql = (
+                    f"DELETE FROM scan_candidates WHERE id IN ({placeholders});"
+                )
+                cursor = conn.execute(delete_sql, tuple(delete_ids))
+                pruned = cursor.rowcount
+
+            count_row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM scan_candidates;"
+            ).fetchone()
+            total_candidates = int(count_row["cnt"]) if count_row is not None else 0
+
+        return CandidateReconciliationBatchResult(
+            missing_marked=missing_marked,
+            pruned=pruned,
+            total_candidates=total_candidates,
+        )
+
     # ------------------- Scan Match CRUD -------------------
 
     def add_match(
@@ -236,6 +346,12 @@ class CandidateRepository:
         sql = "SELECT * FROM scan_matches WHERE candidate_id = ? ORDER BY aligned_hashes DESC;"
         rows = self._db.query_all(sql, (candidate_id,))
         return [self._row_to_match(r) for r in rows]
+
+    def get_match_counts_by_candidate(self) -> dict[int, int]:
+        """Fetch total scan match counts grouped by candidate_id in a single query."""
+        sql = "SELECT candidate_id, COUNT(*) AS cnt FROM scan_matches GROUP BY candidate_id;"
+        rows = self._db.query_all(sql)
+        return {int(row["candidate_id"]): int(row["cnt"]) for row in rows}
 
     def delete_matches_for_candidate(self, candidate_id: int) -> int:
         """Delete all match records for a specific candidate."""

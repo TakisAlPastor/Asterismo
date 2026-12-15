@@ -666,3 +666,122 @@ def test_run_local_disk_folder_logs_per_batch_stats_and_unreadable_count(
         for line in logs
     )
     assert any("1 unreadable" in line for line in logs)
+
+
+def test_run_queue_honors_skip_already_fingerprinted_setting(
+    memory_db: DatabaseManager, tmp_path: Path
+) -> None:
+    """Verify run_queue skips fingerprinted items when setting is True and re-downloads when False."""
+    mock_ytdlp = MagicMock(spec=YtDlpAdapter)
+    mock_splitter = MagicMock(spec=AudioSplitterService)
+    mock_builder = MagicMock(spec=FingerprintBuilderService)
+    mock_crawler = MagicMock(spec=WebDirectoryCrawler)
+
+    service, harvest_repo, settings_repo, settings = _make_harvester_service(
+        memory_db,
+        tmp_path,
+        splitter=mock_splitter,
+        builder=mock_builder,
+        crawler=mock_crawler,
+        ytdlp_adapter=mock_ytdlp,
+    )
+
+    task = service.add_links(["https://www.youtube.com/watch?v=skipTest123"])[0]
+    mock_ytdlp.extract_info.return_value = {
+        "title": "Skip Test",
+        "entries": [
+            {
+                "id": "track_dup",
+                "title": "Duplicate Track",
+                "webpage_url": "https://www.youtube.com/watch?v=track_dup",
+                "duration": 60,
+            }
+        ],
+    }
+
+    def _fake_download(url: str, output_dir: Path, **kwargs: object) -> Path:
+        dl = output_dir / "track_dup.mp3"
+        dl.write_bytes(b"MP3DATA")
+        return dl
+
+    mock_ytdlp.download_track.side_effect = _fake_download
+    mock_splitter.process_directory.side_effect = lambda folder, **kw: AudioSplitDirectorySummary(
+        total_audio_files=len(list(folder.glob("*.mp3"))),
+        files_split=0,
+        pieces_created=0,
+        unreadable_files=0,
+        resulting_files=tuple(sorted(folder.glob("*.mp3"))),
+    )
+    mock_builder.build_batches.return_value = [
+        _make_batch_result(settings.paths.db_dir / "skip_test-1.pklz")
+    ]
+
+    # First run fingerprints track_dup
+    service.run_queue()
+    assert mock_ytdlp.download_track.call_count == 1
+
+    # Second run with skip_already_fingerprinted=True skips download
+    mock_ytdlp.download_track.reset_mock()
+    service.reset_task_to_pending(task.id)
+    settings_repo.save(replace(settings, skip_already_fingerprinted=True))
+    service.run_queue()
+    mock_ytdlp.download_track.assert_not_called()
+
+    # Third run with skip_already_fingerprinted=False re-downloads and re-fingerprints
+    service.reset_task_to_pending(task.id)
+    settings_repo.save(replace(settings, skip_already_fingerprinted=False))
+    service.run_queue()
+    assert mock_ytdlp.download_track.call_count == 1
+
+
+def test_run_queue_closes_crawler_in_finally_and_batches_discovery_upserts(
+    memory_db: DatabaseManager, tmp_path: Path
+) -> None:
+    """Verify run_queue closes WebDirectoryCrawler in finally and uses upsert_items_batch."""
+    mock_ytdlp = MagicMock(spec=YtDlpAdapter)
+    mock_crawler = MagicMock(spec=WebDirectoryCrawler)
+    mock_splitter = MagicMock(spec=AudioSplitterService)
+    mock_builder = MagicMock(spec=FingerprintBuilderService)
+
+    service, harvest_repo, _, settings = _make_harvester_service(
+        memory_db,
+        tmp_path,
+        splitter=mock_splitter,
+        builder=mock_builder,
+        crawler=mock_crawler,
+        ytdlp_adapter=mock_ytdlp,
+    )
+
+    service.add_links(["https://www.youtube.com/playlist?list=PLbatch123"])
+    mock_ytdlp.extract_info.return_value = {
+        "title": "Batch Playlist",
+        "entries": [
+            {"id": "b1", "title": "Song 1", "webpage_url": "https://youtu.be/b1"},
+            {"id": "b2", "title": "Song 2", "webpage_url": "https://youtu.be/b2"},
+        ],
+    }
+    mock_ytdlp.download_track.side_effect = lambda url, output_dir, **kw: (
+        (output_dir / f"{url.rsplit('/', 1)[-1]}.mp3").write_bytes(b"MP3")
+        or (output_dir / f"{url.rsplit('/', 1)[-1]}.mp3")
+    )
+    mock_splitter.process_directory.side_effect = lambda folder, **kw: AudioSplitDirectorySummary(
+        total_audio_files=0,
+        files_split=0,
+        pieces_created=0,
+        unreadable_files=0,
+        resulting_files=(),
+    )
+
+    with (
+        patch.object(
+            harvest_repo, "upsert_items_batch", wraps=harvest_repo.upsert_items_batch
+        ) as batch_spy,
+        patch.object(
+            harvest_repo, "upsert_item", wraps=harvest_repo.upsert_item
+        ) as single_spy,
+    ):
+        service.run_queue()
+
+    assert batch_spy.call_count == 1
+    assert single_spy.call_count == 0
+    mock_crawler.close.assert_called_once()

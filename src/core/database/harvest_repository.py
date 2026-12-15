@@ -1,6 +1,7 @@
 """Parameterized SQLite repository for harvest_queue and harvest_items."""
 from __future__ import annotations
 
+from dataclasses import dataclass
 import sqlite3
 from typing import Sequence
 
@@ -12,6 +13,18 @@ from src.core.config.models import (
     HarvestTaskStatus,
 )
 from src.core.database.connection import DatabaseError, DatabaseManager
+
+
+@dataclass(frozen=True, slots=True)
+class HarvestItemUpsertSpec:
+    """Specification for a harvest_items row upsert inside a batch transaction."""
+
+    task_id: int
+    item_key: str
+    title: str
+    source_url: str
+    duration_seconds: float | None = None
+    status: HarvestItemStatus = HarvestItemStatus.PENDING
 
 
 class DuplicateHarvestTaskError(DatabaseError):
@@ -220,6 +233,48 @@ class HarvestRepository:
             raise DatabaseError(
                 f"Failed to retrieve upserted harvest item with key '{item_key}'")
         return self._row_to_item(row)
+
+    def upsert_items_batch(
+        self,
+        items: Sequence[HarvestItemUpsertSpec],
+    ) -> int:
+        """Upsert multiple discovered harvest items atomically inside a single transaction."""
+        if not items:
+            return 0
+
+        sql = """
+        INSERT INTO harvest_items (
+            task_id,
+            item_key,
+            title,
+            source_url,
+            duration_seconds,
+            status,
+            pklz_filename,
+            fingerprinted_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, '', NULL)
+        ON CONFLICT(item_key) DO UPDATE SET
+            title = CASE WHEN excluded.title != '' THEN excluded.title ELSE harvest_items.title END,
+            source_url = CASE WHEN excluded.source_url != '' THEN excluded.source_url ELSE harvest_items.source_url END,
+            duration_seconds = COALESCE(excluded.duration_seconds, harvest_items.duration_seconds);
+        """
+        rows = [
+            (
+                spec.task_id,
+                spec.item_key,
+                spec.title,
+                spec.source_url,
+                spec.duration_seconds,
+                spec.status.value
+                if isinstance(spec.status, HarvestItemStatus)
+                else str(spec.status),
+            )
+            for spec in items
+        ]
+        with self._db.transaction() as conn:
+            conn.executemany(sql, rows)
+        return len(rows)
 
     def mark_items_fingerprinted(
         self,

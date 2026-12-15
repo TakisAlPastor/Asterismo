@@ -64,6 +64,7 @@ class AudioTagAdapter:
         self._locator = locator or BinaryLocator()
         self._runner = runner or SilentProcessRunner()
         self._http_client = http_client
+        self._owned_client: httpx.AsyncClient | None = None
         self._min_duration = min_duration
         self._loop_target = loop_target
         self._max_upload_duration = max_upload_duration
@@ -201,26 +202,32 @@ class AudioTagAdapter:
                 f"AudioTag API key invalid or expired: {error_text}")
         raise RecognitionEngineError(f"AudioTag API error: {error_text}")
 
+    def _get_client(self) -> httpx.AsyncClient:
+        """Return injected AsyncClient or lazily create/recreate an owned pooled client."""
+        if self._http_client is not None:
+            return self._http_client
+        if self._owned_client is None or self._owned_client.is_closed:
+            self._owned_client = httpx.AsyncClient(timeout=DEFAULT_HTTP_TIMEOUT_SEC)
+        return self._owned_client
+
     async def _post_api(self, data: dict[str, Any], files: dict[str, Any] | None = None) -> dict[str, Any]:
         """Send HTTP POST request to AudioTag API."""
+        client = self._get_client()
         if self._http_client is not None:
-            resp = await self._http_client.post(
+            resp = await client.post(
                 AUDIOTAG_ENDPOINT,
                 data=data,
                 files=files,
                 timeout=DEFAULT_HTTP_TIMEOUT_SEC,
             )
-            resp.raise_for_status()
-            return resp.json()
-
-        async with httpx.AsyncClient(timeout=DEFAULT_HTTP_TIMEOUT_SEC) as client:
+        else:
             resp = await client.post(
                 AUDIOTAG_ENDPOINT,
                 data=data,
                 files=files,
             )
-            resp.raise_for_status()
-            return resp.json()
+        resp.raise_for_status()
+        return resp.json()
 
     def _parse_track_hit(self, match_data: Any, score: float = 1.0) -> CloudMatchResult:
         """Parse matched track payload (list/tuple or dict) into normalized CloudMatchResult."""
@@ -412,5 +419,8 @@ class AudioTagAdapter:
                     pass
 
     async def aclose(self) -> None:
-        """Release underlying network sessions, connection pools, or child resources."""
-        # Ephemeral httpx clients are closed per-request in async with blocks
+        """Release internally owned httpx.AsyncClient without closing injected clients."""
+        client = self._owned_client
+        self._owned_client = None
+        if client is not None and not client.is_closed:
+            await client.aclose()

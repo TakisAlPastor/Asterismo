@@ -1,6 +1,7 @@
 """Open web directory crawler and direct HTTP file downloader."""
 from __future__ import annotations
 
+from collections import deque
 import datetime
 import hashlib
 import html.parser
@@ -163,16 +164,36 @@ class WebDirectoryCrawler:
 
     def __init__(self, http_client: httpx.Client | None = None) -> None:
         self._external_client = http_client
+        self._owned_client: httpx.Client | None = None
+        self._client_lock = threading.Lock()
 
     def _get_client(self) -> httpx.Client:
         if self._external_client is not None:
             return self._external_client
-        return httpx.Client(
-            timeout=DEFAULT_HTTP_TIMEOUT_SEC,
-            follow_redirects=True,
-            headers={
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Asterismo/0.1.0"},
-        )
+        with self._client_lock:
+            if self._owned_client is None or self._owned_client.is_closed:
+                self._owned_client = httpx.Client(
+                    timeout=DEFAULT_HTTP_TIMEOUT_SEC,
+                    follow_redirects=True,
+                    headers={
+                        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Asterismo/0.1.0"
+                    },
+                )
+            return self._owned_client
+
+    def close(self) -> None:
+        """Close and reset the internally owned httpx.Client without touching external clients."""
+        with self._client_lock:
+            client = self._owned_client
+            self._owned_client = None
+        if client is not None and not client.is_closed:
+            client.close()
+
+    def __enter__(self) -> WebDirectoryCrawler:
+        return self
+
+    def __exit__(self, *_exc_info: object) -> None:
+        self.close()
 
     def parse_directory_page(self, html_text: str, base_url: str) -> WebCrawlerListingResult | None:
         """Parse HTML directory page text and return contained files and subfolders."""
@@ -265,61 +286,55 @@ class WebDirectoryCrawler:
         Returns list of (file_url, optional_date_str) tuples.
         """
         client = self._get_client()
-        should_close_client = self._external_client is None
 
-        queue: list[tuple[str, int]] = [(ensure_folder_url(start_url), 0)]
+        queue: deque[tuple[str, int]] = deque([(ensure_folder_url(start_url), 0)])
         discovered_files: list[tuple[str, str | None]] = []
         visited_urls: set[str] = set()
         seen_signatures: set[str] = set()
         folders_processed = 0
 
-        try:
-            while queue:
-                if cancel_event is not None and cancel_event.is_set():
-                    raise WebCrawlerCancelledError("Crawl cancelled by user.")
+        while queue:
+            if cancel_event is not None and cancel_event.is_set():
+                raise WebCrawlerCancelledError("Crawl cancelled by user.")
 
-                if folders_processed >= max_folders:
-                    break
+            if folders_processed >= max_folders:
+                break
 
-                current_url, current_depth = queue.pop(0)
-                if current_url in visited_urls or current_depth > max_depth:
-                    continue
+            current_url, current_depth = queue.popleft()
+            if current_url in visited_urls or current_depth > max_depth:
+                continue
 
-                visited_urls.add(current_url)
-                folders_processed += 1
+            visited_urls.add(current_url)
+            folders_processed += 1
 
-                if progress_callback is not None:
-                    progress_callback(
-                        current_url, folders_processed, len(discovered_files))
+            if progress_callback is not None:
+                progress_callback(
+                    current_url, folders_processed, len(discovered_files))
 
-                try:
-                    response = client.get(current_url)
-                    response.raise_for_status()
-                    html_content = response.text[:WEB_CRAWLER_MAX_PAGE_BYTES]
-                except Exception as exc:
-                    # Non-fatal error for individual directories; continue crawl
-                    continue
+            try:
+                response = client.get(current_url)
+                response.raise_for_status()
+                html_content = response.text[:WEB_CRAWLER_MAX_PAGE_BYTES]
+            except Exception:
+                # Non-fatal error for individual directories; continue crawl
+                continue
 
-                listing = self.parse_directory_page(
-                    html_content, str(response.url))
-                if listing is None:
-                    continue
+            listing = self.parse_directory_page(
+                html_content, str(response.url))
+            if listing is None:
+                continue
 
-                if listing.signature in seen_signatures:
-                    # Loop detected (symlink or duplicate listing structure)
-                    continue
-                seen_signatures.add(listing.signature)
+            if listing.signature in seen_signatures:
+                # Loop detected (symlink or duplicate listing structure)
+                continue
+            seen_signatures.add(listing.signature)
 
-                discovered_files.extend(listing.files)
+            discovered_files.extend(listing.files)
 
-                if current_depth + 1 <= max_depth:
-                    for subfolder in listing.folders:
-                        if subfolder not in visited_urls:
-                            queue.append((subfolder, current_depth + 1))
-
-        finally:
-            if should_close_client:
-                client.close()
+            if current_depth + 1 <= max_depth:
+                for subfolder in listing.folders:
+                    if subfolder not in visited_urls:
+                        queue.append((subfolder, current_depth + 1))
 
         return discovered_files
 
@@ -332,7 +347,6 @@ class WebDirectoryCrawler:
     ) -> Path:
         """Stream download a direct web file to target_path with cancel_event support."""
         client = self._get_client()
-        should_close_client = self._external_client is None
 
         target_path.parent.mkdir(parents=True, exist_ok=True)
         part_path = target_path.with_name(target_path.name + PART_FILE_SUFFIX)
@@ -364,6 +378,3 @@ class WebDirectoryCrawler:
                 except OSError:
                     pass
             raise
-        finally:
-            if should_close_client:
-                client.close()
