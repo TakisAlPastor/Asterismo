@@ -1,10 +1,10 @@
-# Spec Delta
+# high-throughput-local-scanning Specification
 
 ## Purpose
 
 Defines single-pass outer-database `.pklz` acoustic matching (`O(D)` loads), bounded concurrent query hash extraction, and direct 11,025 Hz mono local Long Scan synthesis across Windows, Linux, and macOS.
 
-## ADDED Requirements
+## Requirements
 
 ### Requirement: Single-Pass Outer-Database Local Matching
 Local acoustic matching SHALL pre-extract compact query landmark hashes across candidate tracks and Long Scan variations using bounded parallelism and iterate target `.pklz` databases in the outer loop so each archive is loaded at most once per scan phase (`O(D)` loads), releasing memory once per database while preserving early-stop semantics and cooperative cancellation.

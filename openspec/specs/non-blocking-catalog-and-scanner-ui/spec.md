@@ -1,10 +1,10 @@
-# Spec Delta
+# non-blocking-catalog-and-scanner-ui Specification
 
 ## Purpose
 
 Ensures Database Catalog track inspection, Scanner candidate directory reconciliation, and Scanner match-count rendering never block the Qt main thread with synchronous `.pklz` unpickling, filesystem walks, or N+1 SQLite queries.
 
-## ADDED Requirements
+## Requirements
 
 ### Requirement: Cached and Asynchronous Catalog Track Introspection
 Database Catalog track inspection SHALL serve cached track lists from SQLite in O(1) when fresh, and load uncached `.pklz` archives asynchronously on a background `QThread` with centralized loading text (`src/ui/strings.py`), latest-wins stale-selection discard, and SQLite cache backfill.

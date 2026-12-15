@@ -1,10 +1,10 @@
-# Spec Delta
+# fast-pklz-compilation-and-indexing Specification
 
 ## Purpose
 
 Defines fast single-write `.pklz` compilation, uncompressed multi-part intermediates, vectorized hash counts, parallel small-batch/slicing/probing pipelines, batched SQLite upserts, pooled HTTP clients, and harvest deduplication setting compliance.
 
-## ADDED Requirements
+## Requirements
 
 ### Requirement: Fast Single-Write `.pklz` Compilation and Vectorized Counts
 `.pklz` compilation SHALL default to fast standard gzip compression (level 2), write ephemeral multi-part intermediates uncompressed, vectorize hash count summations via NumPy, avoid post-write `.pklz` reload/rewrite cycles by sanitizing names and emitting stats before saving, and parallelize in-process hash extraction for small batches (2–15 tracks) in deterministic order.
