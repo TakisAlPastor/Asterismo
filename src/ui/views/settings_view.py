@@ -92,210 +92,245 @@ class SettingsView(QWidget):
 
     def _init_ui(self) -> None:
         main_layout = QVBoxLayout(self)
-        main_layout.setContentsMargins(
-            LAYOUT_MARGIN_STD, LAYOUT_MARGIN_STD, LAYOUT_MARGIN_STD, LAYOUT_MARGIN_STD)
-        main_layout.setSpacing(LAYOUT_SPACING_STD)
+        main_layout.setContentsMargins(0, 0, 0, 0)
+        main_layout.setSpacing(0)
 
-        # Title
-        title_label = QLabel("Settings & Preferences", self)
+        # 1. Consistent 56px Top Action Bar
+        topbar = QFrame(self)
+        topbar.setProperty("class", "topbar")
+        top_layout = QHBoxLayout(topbar)
+        top_layout.setContentsMargins(LAYOUT_MARGIN_STD, 10, LAYOUT_MARGIN_STD, 10)
+        top_layout.setSpacing(LAYOUT_SPACING_STD)
+
+        title_label = QLabel(ui_strings.SETTINGS_TITLE, topbar)
         title_label.setProperty("class", "title")
-        main_layout.addWidget(title_label)
+        top_layout.addWidget(title_label)
+        top_layout.addStretch(1)
 
+        self._reset_btn = QPushButton(ui_strings.SETTINGS_BTN_RESET, topbar)
+        self._reset_btn.clicked.connect(self.reset_defaults)
+        top_layout.addWidget(self._reset_btn)
+
+        self._save_btn = QPushButton(ui_strings.SETTINGS_BTN_SAVE, topbar)
+        self._save_btn.setProperty("class", "primary")
+        self._save_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._save_btn.clicked.connect(self.save_data)
+        top_layout.addWidget(self._save_btn)
+
+        main_layout.addWidget(topbar)
+
+        # 2. Scrollable Readable Form (max-width 760px, clean hairline sections)
         scroll_area = QScrollArea(self)
         scroll_area.setWidgetResizable(True)
         scroll_area.setFrameShape(QFrame.Shape.NoFrame)
 
-        container = QWidget()
+        outer = QWidget()
+        outer_layout = QHBoxLayout(outer)
+        outer_layout.setContentsMargins(24, 20, 24, 28)
+        outer_layout.setSpacing(0)
+
+        container = QWidget(outer)
+        container.setMinimumWidth(680)
+        container.setMaximumWidth(860)
         container_layout = QVBoxLayout(container)
-        container_layout.setSpacing(LAYOUT_SPACING_STD)
+        container_layout.setContentsMargins(0, 0, 0, 0)
+        container_layout.setSpacing(20)
 
-        # 1. Workspace Paths Card
-        paths_card = QFrame(container)
-        paths_card.setProperty("class", "card")
-        paths_layout = QVBoxLayout(paths_card)
+        # Section 1: Appearance & Scan Defaults
+        opts_panel = QFrame(container)
+        opts_panel.setProperty("class", "panel")
+        opts_layout = QVBoxLayout(opts_panel)
+        opts_layout.setContentsMargins(16, 14, 16, 16)
+        opts_layout.setSpacing(12)
 
-        paths_title = QLabel("Workspace Directories", paths_card)
-        paths_title.setProperty("class", "header")
-        paths_layout.addWidget(paths_title)
-
-        paths_grid = QGridLayout()
-        paths_grid.setSpacing(8)
-
-        self._input_dir_edit = self._create_path_row(
-            "Input Audio Folder:", 0, paths_grid, paths_card)
-        self._db_dir_edit = self._create_path_row(
-            "Fingerprint (.pklz) Catalog Folder:", 1, paths_grid, paths_card)
-        self._output_dir_edit = self._create_path_row(
-            "Output Results Folder:", 2, paths_grid, paths_card)
-        self._logs_dir_edit = self._create_path_row(
-            "Application Logs Folder:", 3, paths_grid, paths_card)
-
-        self._archive_dir_edit = self._create_path_row(
-            "Harvested Audio Archive Folder:", 4, paths_grid, paths_card)
-
-        paths_layout.addLayout(paths_grid)
-        container_layout.addWidget(paths_card)
-
-        # 2. System Diagnostics Card (Dependency Doctor)
-        diag_card = QFrame(container)
-        diag_card.setProperty("class", "card")
-        diag_layout = QVBoxLayout(diag_card)
-
-        diag_title = QLabel("System Diagnostics & External Tools", diag_card)
-        diag_title.setProperty("class", "header")
-        diag_layout.addWidget(diag_title)
-
-        diag_desc = QLabel(
-            ui_strings.SETTINGS_DIAG_DESCRIPTION,
-            diag_card,
-        )
-        diag_desc.setProperty("class", "muted")
-        diag_layout.addWidget(diag_desc)
-
-        diag_actions = QHBoxLayout()
-        self._open_doctor_btn = QPushButton(
-            "Open Dependency Doctor...", diag_card)
-        self._open_doctor_btn.clicked.connect(self.open_dependency_doctor)
-        diag_actions.addWidget(self._open_doctor_btn)
-        diag_actions.addStretch()
-        diag_layout.addLayout(diag_actions)
-
-        container_layout.addWidget(diag_card)
-
-        # 3. Pipeline & Interface Options Card
-        opts_card = QFrame(container)
-        opts_card.setProperty("class", "card")
-        opts_layout = QVBoxLayout(opts_card)
-
-        opts_title = QLabel("System & Appearance", opts_card)
-        opts_title.setProperty("class", "header")
+        opts_title = QLabel(ui_strings.SETTINGS_SECTION_GENERAL, opts_panel)
+        opts_title.setProperty("class", "section-label")
         opts_layout.addWidget(opts_title)
 
         opts_grid = QGridLayout()
-        opts_grid.setSpacing(8)
+        opts_grid.setHorizontalSpacing(14)
+        opts_grid.setVerticalSpacing(10)
 
-        # Theme Selector
-        opts_grid.addWidget(QLabel("Interface Theme:", opts_card), 0, 0)
-        self._theme_combo = QComboBox(opts_card)
+        opts_grid.addWidget(QLabel("Interface Theme", opts_panel), 0, 0)
+        self._theme_combo = QComboBox(opts_panel)
         self._theme_combo.addItems(
-            [ThemeMode.DARK.value, ThemeMode.LIGHT.value, ThemeMode.SYSTEM.value])
+            [ThemeMode.DARK.value, ThemeMode.LIGHT.value, ThemeMode.SYSTEM.value]
+        )
         opts_grid.addWidget(self._theme_combo, 0, 1)
 
-        # Scan Mode Selector
-        opts_grid.addWidget(QLabel("Default Scan Mode:", opts_card), 0, 2)
-        self._scan_combo = QComboBox(opts_card)
+        opts_grid.addWidget(QLabel("Default Scan Mode", opts_panel), 0, 2)
+        self._scan_combo = QComboBox(opts_panel)
         self._scan_combo.addItems(
-            [ScanMode.QUICK.value, ScanMode.LONG.value, ScanMode.BOTH.value])
+            [ScanMode.QUICK.value, ScanMode.LONG.value, ScanMode.BOTH.value]
+        )
         opts_grid.addWidget(self._scan_combo, 0, 3)
 
-        opts_grid.addWidget(
-            QLabel("Max Concurrent Downloads:", opts_card), 1, 0)
-        self._downloads_spin = QSpinBox(opts_card)
+        opts_grid.addWidget(QLabel("Max Concurrent Downloads", opts_panel), 1, 0)
+        self._downloads_spin = QSpinBox(opts_panel)
         self._downloads_spin.setRange(MIN_POSITIVE_INT, 16)
         opts_grid.addWidget(self._downloads_spin, 1, 1)
 
-        opts_grid.addWidget(
-            QLabel("Fingerprint Worker Count:", opts_card), 1, 2)
-        self._workers_spin = QSpinBox(opts_card)
+        opts_grid.addWidget(QLabel("Fingerprint Workers", opts_panel), 1, 2)
+        self._workers_spin = QSpinBox(opts_panel)
         self._workers_spin.setRange(MIN_POSITIVE_INT, 32)
         opts_grid.addWidget(self._workers_spin, 1, 3)
 
         opts_layout.addLayout(opts_grid)
-        container_layout.addWidget(opts_card)
+        container_layout.addWidget(opts_panel)
 
-        # 4. Long Scan Acoustic Variations Card
-        long_scan_card = QFrame(container)
-        long_scan_card.setProperty("class", "card")
-        long_scan_layout = QVBoxLayout(long_scan_card)
+        # Section 2: Workspace Directories
+        paths_panel = QFrame(container)
+        paths_panel.setProperty("class", "panel")
+        paths_layout = QVBoxLayout(paths_panel)
+        paths_layout.setContentsMargins(16, 14, 16, 16)
+        paths_layout.setSpacing(12)
 
-        long_scan_title = QLabel(
-            "Long Scan Acoustic Variations", long_scan_card)
-        long_scan_title.setProperty("class", "header")
+        paths_title = QLabel(ui_strings.SETTINGS_SECTION_PATHS, paths_panel)
+        paths_title.setProperty("class", "section-label")
+        paths_layout.addWidget(paths_title)
+
+        paths_grid = QGridLayout()
+        paths_grid.setHorizontalSpacing(10)
+        paths_grid.setVerticalSpacing(8)
+
+        self._input_dir_edit = self._create_path_row(
+            "Input Audio", 0, paths_grid, paths_panel
+        )
+        self._db_dir_edit = self._create_path_row(
+            "Fingerprint Catalog (.pklz)", 1, paths_grid, paths_panel
+        )
+        self._output_dir_edit = self._create_path_row(
+            "Exported Reports", 2, paths_grid, paths_panel
+        )
+        self._logs_dir_edit = self._create_path_row(
+            "Application Logs", 3, paths_grid, paths_panel
+        )
+        self._archive_dir_edit = self._create_path_row(
+            "Harvested Audio Archive", 4, paths_grid, paths_panel
+        )
+
+        paths_layout.addLayout(paths_grid)
+        container_layout.addWidget(paths_panel)
+
+        # Section 3: Long Scan Acoustic Variations
+        long_scan_panel = QFrame(container)
+        long_scan_panel.setProperty("class", "panel")
+        long_scan_layout = QVBoxLayout(long_scan_panel)
+        long_scan_layout.setContentsMargins(16, 14, 16, 16)
+        long_scan_layout.setSpacing(10)
+
+        long_scan_title = QLabel("Long Scan Acoustic Variations", long_scan_panel)
+        long_scan_title.setProperty("class", "section-label")
         long_scan_layout.addWidget(long_scan_title)
 
         long_scan_desc = QLabel(
-            "Configure pitch shifting (semitones) and coupled analog speed drift percentages applied during Long Scan.",
-            long_scan_card,
+            "Configure pitch shifts (semitones) and coupled analog speed drift percentages applied during Long Scan.",
+            long_scan_panel,
         )
         long_scan_desc.setProperty("class", "muted")
+        long_scan_desc.setWordWrap(True)
         long_scan_layout.addWidget(long_scan_desc)
 
         long_scan_grid = QGridLayout()
-        long_scan_grid.setSpacing(8)
+        long_scan_grid.setHorizontalSpacing(10)
+        long_scan_grid.setVerticalSpacing(8)
 
-        # Semitone steps
         long_scan_grid.addWidget(
-            QLabel("Semitone Shifts (comma-separated):", long_scan_card), 0, 0)
-        self._semitones_edit = QLineEdit(long_scan_card)
-        self._semitones_edit.setPlaceholderText(
-            "-2.0, -1.0, -0.5, 0.5, 1.0, 2.0")
+            QLabel("Semitone Shifts", long_scan_panel), 0, 0
+        )
+        self._semitones_edit = QLineEdit(long_scan_panel)
+        self._semitones_edit.setPlaceholderText("-2.0, -1.0, -0.5, 0.5, 1.0, 2.0")
         self._semitones_edit.setToolTip(
-            "Semitone offsets for independent pitch shifts (rubberband/atempo).")
+            "Semitone offsets for independent pitch shifts (rubberband/atempo)."
+        )
         long_scan_grid.addWidget(self._semitones_edit, 0, 1)
 
-        # Speed drift steps
-        long_scan_grid.addWidget(
-            QLabel("Speed Drift % (comma-separated):", long_scan_card), 1, 0)
-        self._speed_drifts_edit = QLineEdit(long_scan_card)
+        long_scan_grid.addWidget(QLabel("Speed Drift (%)", long_scan_panel), 1, 0)
+        self._speed_drifts_edit = QLineEdit(long_scan_panel)
         self._speed_drifts_edit.setPlaceholderText("-4.0, -2.0, 2.0, 4.167")
         self._speed_drifts_edit.setToolTip(
-            "Coupled speed drift percentages (asetrate/aresample, e.g. -4.0, -2.0, 2.0, 4.167).")
+            "Coupled speed drift percentages (asetrate/aresample, e.g. -4.0, -2.0, 2.0, 4.167)."
+        )
         long_scan_grid.addWidget(self._speed_drifts_edit, 1, 1)
 
         long_scan_layout.addLayout(long_scan_grid)
-        container_layout.addWidget(long_scan_card)
+        container_layout.addWidget(long_scan_panel)
 
-        # 5. API Secrets Card
-        secrets_card = QFrame(container)
-        secrets_card.setProperty("class", "card")
-        secrets_layout = QVBoxLayout(secrets_card)
+        # Section 4: Cloud Recognition & Notifications
+        secrets_panel = QFrame(container)
+        secrets_panel.setProperty("class", "panel")
+        secrets_layout = QVBoxLayout(secrets_panel)
+        secrets_layout.setContentsMargins(16, 14, 16, 16)
+        secrets_layout.setSpacing(10)
 
-        secrets_title = QLabel(
-            "API Keys & Webhooks", secrets_card)
-        secrets_title.setProperty("class", "header")
+        secrets_title = QLabel(ui_strings.SETTINGS_SECTION_SECRETS, secrets_panel)
+        secrets_title.setProperty("class", "section-label")
         secrets_layout.addWidget(secrets_title)
 
         sec_grid = QGridLayout()
-        sec_grid.setSpacing(8)
+        sec_grid.setHorizontalSpacing(8)
+        sec_grid.setVerticalSpacing(8)
 
         self._acoustid_edit = self._create_secret_row(
-            "AcoustID API Key:", 0, sec_grid, secrets_card)
+            "AcoustID API Key", 0, sec_grid, secrets_panel
+        )
         self._audiotag_edit = self._create_secret_row(
-            "AudioTag API Key:", 1, sec_grid, secrets_card)
+            "AudioTag API Key", 1, sec_grid, secrets_panel
+        )
 
-        sec_grid.addWidget(QLabel("Discord Webhook URL:", secrets_card), 2, 0)
-        self._discord_edit = QLineEdit(secrets_card)
+        sec_grid.addWidget(QLabel("Discord Webhook URL", secrets_panel), 2, 0)
+        self._discord_edit = QLineEdit(secrets_panel)
         self._discord_edit.setEchoMode(QLineEdit.EchoMode.Password)
         sec_grid.addWidget(self._discord_edit, 2, 1)
 
-        toggle_discord_btn = QPushButton("Show", secrets_card)
+        toggle_discord_btn = QPushButton(ui_strings.SETTINGS_BTN_SHOW, secrets_panel)
         toggle_discord_btn.clicked.connect(
-            lambda: self._toggle_echo(self._discord_edit, toggle_discord_btn))
+            lambda: self._toggle_echo(self._discord_edit, toggle_discord_btn)
+        )
         sec_grid.addWidget(toggle_discord_btn, 2, 2)
 
-        self._test_webhook_btn = QPushButton("Test Webhook", secrets_card)
+        self._test_webhook_btn = QPushButton(
+            ui_strings.SETTINGS_BTN_TEST_WEBHOOK, secrets_panel
+        )
         self._test_webhook_btn.clicked.connect(self.test_discord_webhook)
         sec_grid.addWidget(self._test_webhook_btn, 2, 3)
 
         secrets_layout.addLayout(sec_grid)
-        container_layout.addWidget(secrets_card)
+        container_layout.addWidget(secrets_panel)
 
-        scroll_area.setWidget(container)
-        main_layout.addWidget(scroll_area)
+        # Section 5: External Binaries (Dependency Doctor)
+        diag_panel = QFrame(container)
+        diag_panel.setProperty("class", "panel")
+        diag_layout = QHBoxLayout(diag_panel)
+        diag_layout.setContentsMargins(16, 14, 16, 14)
+        diag_layout.setSpacing(16)
 
-        # Bottom Actions
-        bottom_layout = QHBoxLayout()
-        self._save_btn = QPushButton("Save Settings", self)
-        self._save_btn.setProperty("class", "primary")
-        self._save_btn.clicked.connect(self.save_data)
-        bottom_layout.addWidget(self._save_btn)
+        diag_text_col = QVBoxLayout()
+        diag_text_col.setSpacing(4)
+        diag_title = QLabel(ui_strings.SETTINGS_SECTION_DIAGNOSTICS, diag_panel)
+        diag_title.setProperty("class", "section-label")
+        diag_text_col.addWidget(diag_title)
 
-        self._reset_btn = QPushButton("Reset to Defaults", self)
-        self._reset_btn.clicked.connect(self.reset_defaults)
-        bottom_layout.addWidget(self._reset_btn)
+        diag_desc = QLabel(ui_strings.SETTINGS_DIAG_DESCRIPTION, diag_panel)
+        diag_desc.setProperty("class", "muted")
+        diag_desc.setWordWrap(True)
+        diag_text_col.addWidget(diag_desc)
+        diag_layout.addLayout(diag_text_col, stretch=1)
 
-        bottom_layout.addStretch()
-        main_layout.addLayout(bottom_layout)
+        self._open_doctor_btn = QPushButton(
+            ui_strings.SETTINGS_BTN_OPEN_DOCTOR, diag_panel
+        )
+        self._open_doctor_btn.clicked.connect(self.open_dependency_doctor)
+        diag_layout.addWidget(self._open_doctor_btn)
+
+        container_layout.addWidget(diag_panel)
+        container_layout.addStretch(1)
+
+        outer_layout.addWidget(container, stretch=1)
+        outer_layout.addStretch(1)
+
+        scroll_area.setWidget(outer)
+        main_layout.addWidget(scroll_area, stretch=1)
 
     def _create_path_row(self, label_text: str, row: int, grid: QGridLayout, parent: QWidget) -> QLineEdit:
         grid.addWidget(QLabel(label_text, parent), row, 0)

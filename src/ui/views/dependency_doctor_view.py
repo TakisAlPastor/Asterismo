@@ -85,21 +85,18 @@ class DependencyCard(QFrame):
 
         # Header: Name and Status Badge
         top_layout = QHBoxLayout()
+        top_layout.setSpacing(8)
         self._title_label = QLabel(title, self)
-        self._title_label.setStyleSheet(
-            f"font-weight: 600; font-size: {FONT_SIZE_SUBHEADER}px;"
-        )
+        self._title_label.setProperty("class", "subheader")
         top_layout.addWidget(self._title_label)
         top_layout.addStretch()
 
         self._badge = QLabel(ui_strings.DOCTOR_CARD_BADGE_UNKNOWN, self)
-        self._badge.setStyleSheet(
-            f"background-color: #64748b; color: #ffffff; padding: 2px 8px; "
-            f"border-radius: {CARD_BORDER_RADIUS // 2}px; font-weight: bold; font-size: {FONT_SIZE_SMALL}px;"
-        )
+        self._badge.setProperty("class", "pill-neutral")
         top_layout.addWidget(self._badge)
 
         self._copy_btn = QPushButton(ui_strings.DOCTOR_BTN_COPY_DIAGNOSTICS, self)
+        self._copy_btn.setProperty("class", "ghost")
         self._copy_btn.setToolTip(ui_strings.DOCTOR_BTN_COPY_DIAGNOSTICS_TOOLTIP)
         self._copy_btn.clicked.connect(self._copy_diagnostics)
         top_layout.addWidget(self._copy_btn)
@@ -109,25 +106,21 @@ class DependencyCard(QFrame):
         self._path_label = QLabel(ui_strings.DOCTOR_CARD_PATH_NOT_CHECKED, self)
         self._path_label.setTextInteractionFlags(SELECTABLE_TEXT_FLAGS)
         self._path_label.setWordWrap(True)
-        self._path_label.setStyleSheet(
-            f"color: #94a3b8; font-size: {FONT_SIZE_SMALL}px;"
-        )
+        self._path_label.setProperty("class", "mono")
         layout.addWidget(self._path_label)
 
         # Version & Info details
         self._version_label = QLabel(ui_strings.DOCTOR_CARD_VERSION_INITIAL, self)
         self._version_label.setTextInteractionFlags(SELECTABLE_TEXT_FLAGS)
         self._version_label.setWordWrap(True)
-        self._version_label.setStyleSheet(f"font-size: {FONT_SIZE_SMALL}px;")
+        self._version_label.setProperty("class", "muted")
         layout.addWidget(self._version_label)
 
         # Status text
         self._details_label = QLabel("", self)
         self._details_label.setTextInteractionFlags(SELECTABLE_TEXT_FLAGS)
         self._details_label.setWordWrap(True)
-        self._details_label.setStyleSheet(
-            f"color: #cbd5e1; font-size: {FONT_SIZE_SMALL}px;"
-        )
+        self._details_label.setProperty("class", "muted")
         layout.addWidget(self._details_label)
 
     def diagnostic_summary_text(self) -> str:
@@ -157,16 +150,16 @@ class DependencyCard(QFrame):
         """Update the card with fresh status data."""
         self._badge.setText(status.state.value.upper())
         if status.state == DependencyState.OK:
-            bg_color = DARK_PALETTE.status_ok
+            pill_class = "pill-ok"
         elif status.state == DependencyState.MISSING:
-            bg_color = DARK_PALETTE.status_missing
+            pill_class = "pill-warn"
         else:
-            bg_color = DARK_PALETTE.status_broken
+            pill_class = "pill-error"
 
-        self._badge.setStyleSheet(
-            f"background-color: {bg_color}; color: #ffffff; padding: 2px 8px; "
-            f"border-radius: {CARD_BORDER_RADIUS // 2}px; font-weight: bold; font-size: {FONT_SIZE_SMALL}px;"
-        )
+        self._badge.setStyleSheet("")
+        self._badge.setProperty("class", pill_class)
+        self._badge.style().unpolish(self._badge)
+        self._badge.style().polish(self._badge)
 
         path_text = (
             ui_strings.DOCTOR_CARD_PATH_FMT.format(path=status.path)
@@ -242,6 +235,7 @@ class DependencyDoctorView(QWidget):
         self._cancel_download_btn = QPushButton(
             ui_strings.DOCTOR_BTN_CANCEL_DOWNLOAD, self
         )
+        self._cancel_download_btn.setProperty("class", "danger")
         self._cancel_download_btn.setVisible(False)
         self._cancel_download_btn.clicked.connect(self.cancel_active_operation)
         action_layout.addWidget(self._cancel_download_btn)
@@ -259,22 +253,20 @@ class DependencyDoctorView(QWidget):
         self._status_label = QLabel(ui_strings.DOCTOR_STATUS_IDLE, self)
         self._status_label.setTextInteractionFlags(SELECTABLE_TEXT_FLAGS)
         self._status_label.setWordWrap(True)
-        self._status_label.setStyleSheet(
-            f"color: #94a3b8; font-size: {FONT_SIZE_SMALL}px;"
-        )
+        self._status_label.setProperty("class", "muted")
         self._status_label.setVisible(False)
         main_layout.addWidget(self._status_label)
 
         # Copyable package-manager fallback bar (only when direct verified download is unsupported)
         native_cmd = detect_native_install_command()
         self._native_cmd_bar = QFrame(self)
-        self._native_cmd_bar.setProperty("class", "card")
+        self._native_cmd_bar.setProperty("class", "panel")
         native_layout = QHBoxLayout(self._native_cmd_bar)
-        native_layout.setContentsMargins(8, 6, 8, 6)
+        native_layout.setContentsMargins(10, 8, 10, 8)
         native_layout.setSpacing(8)
 
         native_label = QLabel(ui_strings.DOCTOR_NATIVE_INSTALL_LABEL, self._native_cmd_bar)
-        native_label.setStyleSheet(f"color: #cbd5e1; font-size: {FONT_SIZE_SMALL}px;")
+        native_label.setProperty("class", "muted")
         native_layout.addWidget(native_label)
 
         self._native_cmd_edit = QLineEdit(native_cmd, self._native_cmd_bar)

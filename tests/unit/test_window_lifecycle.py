@@ -337,10 +337,18 @@ def test_main_window_cross_view_signal_wiring(qapp: QApplication, tmp_path: Path
         mock_set_archive_dir.assert_called_once_with(new_db_dir)
         assert catalog_repo.list_entries.called
 
-        # 3. Switching tabs to Scanner triggers reload
-        catalog_repo.list_entries.reset_mock()
+        # 3. Switching tabs away and back to Scanner (row 0) triggers reload
         window._sidebar.setCurrentRow(2)
+        catalog_repo.list_entries.reset_mock()
+        window._sidebar.setCurrentRow(0)
         assert catalog_repo.list_entries.called
+
+        # 4. Log console starts collapsed by default and toggles cleanly
+        assert window.log_console.isHidden() is True
+        window.toggle_log_console()
+        assert window.log_console.isHidden() is False
+        window.toggle_log_console()
+        assert window.log_console.isHidden() is True
     finally:
         window.close()
 

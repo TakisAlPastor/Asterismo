@@ -32,6 +32,7 @@ from src.ui.theme import (
     FONT_SIZE_SMALL,
     FONT_SIZE_SUBHEADER,
     FONT_SIZE_TITLE,
+    LAYOUT_MARGIN_SMALL,
     LAYOUT_MARGIN_STD,
     LAYOUT_SPACING_SMALL,
     LAYOUT_SPACING_STD,
@@ -87,32 +88,50 @@ class DatabaseCatalogView(QWidget):
         self.refresh_catalog()
 
     def _init_ui(self) -> None:
-        """Construct view layout and child widgets."""
+        """Construct clean desktop workbench layout for Database Catalog."""
         root_layout = QVBoxLayout(self)
-        root_layout.setContentsMargins(
+        root_layout.setContentsMargins(0, 0, 0, 0)
+        root_layout.setSpacing(0)
+
+        # 1. Top Action Bar (56px consistent header)
+        self._init_header(root_layout)
+
+        # Slim progress bar directly beneath topbar
+        self._progress_bar = QProgressBar(self)
+        self._progress_bar.setVisible(False)
+        self._progress_bar.setFixedHeight(4)
+        self._progress_bar.setTextVisible(False)
+        root_layout.addWidget(self._progress_bar)
+
+        # 2. Main Workspace
+        workspace = QWidget(self)
+        ws_layout = QVBoxLayout(workspace)
+        ws_layout.setContentsMargins(
             LAYOUT_MARGIN_STD, LAYOUT_MARGIN_STD, LAYOUT_MARGIN_STD, LAYOUT_MARGIN_STD
         )
-        root_layout.setSpacing(LAYOUT_SPACING_STD)
+        ws_layout.setSpacing(LAYOUT_SPACING_STD)
 
-        # 1. Header & Summary Cards
-        self._init_header(root_layout)
-        self._init_summary_cards(root_layout)
+        # Restrained horizontal metric strip + path/filter bar
+        self._init_summary_cards(ws_layout)
+        self._init_controls(ws_layout)
 
-        # 2. Controls Toolbar (Directory picker, search, action buttons)
-        self._init_controls(root_layout)
+        # 3. Main Horizontal Splitter: Archive Tree (left) | Track Inspector (right)
+        splitter = QSplitter(Qt.Orientation.Horizontal, workspace)
+        splitter.setChildrenCollapsible(False)
 
-        # 3. Main Splitter: Tree on left, Track inspector on right
-        splitter = QSplitter(Qt.Orientation.Horizontal, self)
-
-        # Left Container: Catalog Tree
         left_widget = QWidget(splitter)
         left_layout = QVBoxLayout(left_widget)
-        left_layout.setContentsMargins(0, 0, 0, 0)
+        left_layout.setContentsMargins(0, 0, LAYOUT_MARGIN_SMALL, 0)
         left_layout.setSpacing(LAYOUT_SPACING_SMALL)
+
+        left_lbl = QLabel(ui_strings.CATALOG_SECTION_DATABASES, left_widget)
+        left_lbl.setProperty("class", "section-label")
+        left_layout.addWidget(left_lbl)
 
         self._tree_widget = QTreeWidget(left_widget)
         self._tree_widget.setHeaderLabels(
-            ["File Name", "Prefix / Collection", "Tracks", "Hashes", "Size", "SHA256"])
+            ["File Name", "Prefix / Collection", "Tracks", "Hashes", "Size", "SHA256"]
+        )
         self._tree_widget.setAlternatingRowColors(True)
         self._tree_widget.setRootIsDecorated(False)
         self._tree_widget.setSortingEnabled(True)
@@ -124,158 +143,138 @@ class DatabaseCatalogView(QWidget):
         header.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
         header.setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
         self._tree_widget.itemSelectionChanged.connect(
-            self._on_tree_selection_changed)
-        left_layout.addWidget(self._tree_widget)
+            self._on_tree_selection_changed
+        )
+        left_layout.addWidget(self._tree_widget, 1)
         splitter.addWidget(left_widget)
 
-        # Right Container: Track List Drawer
+        # Right Container: Track Inspector
         right_widget = QFrame(splitter)
-        right_widget.setObjectName("card")
+        right_widget.setProperty("class", "panel")
         right_layout = QVBoxLayout(right_widget)
         right_layout.setContentsMargins(
-            LAYOUT_MARGIN_STD, LAYOUT_MARGIN_STD, LAYOUT_MARGIN_STD, LAYOUT_MARGIN_STD)
+            LAYOUT_MARGIN_STD, LAYOUT_MARGIN_STD, LAYOUT_MARGIN_STD, LAYOUT_MARGIN_STD
+        )
         right_layout.setSpacing(LAYOUT_SPACING_SMALL)
 
-        self._details_title = QLabel("Database Details & Tracks", right_widget)
-        self._details_title.setStyleSheet(
-            f"font-size: {FONT_SIZE_SUBHEADER}px; font-weight: bold;")
+        self._details_title = QLabel(ui_strings.CATALOG_SECTION_TRACKS, right_widget)
+        self._details_title.setProperty("class", "section-label")
         right_layout.addWidget(self._details_title)
 
         self._details_path_label = QLabel(
-            "Select a database from the table to inspect.", right_widget)
+            ui_strings.CATALOG_EMPTY_TRACKS, right_widget
+        )
         self._details_path_label.setWordWrap(True)
-        self._details_path_label.setStyleSheet(
-            f"font-size: {FONT_SIZE_SMALL}px; color: #94a3b8;")
+        self._details_path_label.setProperty("class", "mono")
         right_layout.addWidget(self._details_path_label)
 
         self._tracks_count_label = QLabel("Registered Tracks: -", right_widget)
-        self._tracks_count_label.setStyleSheet(
-            f"font-size: {FONT_SIZE_BODY}px; font-weight: 600;")
+        self._tracks_count_label.setProperty("class", "subheader")
         right_layout.addWidget(self._tracks_count_label)
 
         self._tracks_list = QListWidget(right_widget)
         self._tracks_list.setAlternatingRowColors(True)
-        right_layout.addWidget(self._tracks_list)
+        right_layout.addWidget(self._tracks_list, 1)
 
         splitter.addWidget(right_widget)
-        splitter.setSizes([650, 350])
-        root_layout.addWidget(splitter, 1)
+        splitter.setSizes([660, 420])
+        ws_layout.addWidget(splitter, 1)
+        root_layout.addWidget(workspace, 1)
 
     def _init_header(self, parent_layout: QVBoxLayout) -> None:
-        header_widget = QWidget(self)
-        layout = QVBoxLayout(header_widget)
+        topbar = QFrame(self)
+        topbar.setProperty("class", "topbar")
+        top_layout = QHBoxLayout(topbar)
+        top_layout.setContentsMargins(LAYOUT_MARGIN_STD, 10, LAYOUT_MARGIN_STD, 10)
+        top_layout.setSpacing(LAYOUT_SPACING_STD)
+
+        title_col = QVBoxLayout()
+        title_col.setContentsMargins(0, 0, 0, 0)
+        title_col.setSpacing(1)
+
+        title = QLabel(ui_strings.CATALOG_TITLE, topbar)
+        title.setProperty("class", "title")
+        title_col.addWidget(title)
+
+        self._status_label = QLabel("Catalog ready", topbar)
+        self._status_label.setProperty("class", "muted")
+        title_col.addWidget(self._status_label)
+        top_layout.addLayout(title_col)
+        top_layout.addStretch(1)
+
+        self._clean_missing_btn = QPushButton(ui_strings.CATALOG_BTN_CLEAN_MISSING, topbar)
+        self._clean_missing_btn.clicked.connect(self.clean_missing_entries)
+        top_layout.addWidget(self._clean_missing_btn)
+
+        self._reconcile_btn = QPushButton(ui_strings.CATALOG_BTN_RECONCILE, topbar)
+        self._reconcile_btn.setObjectName("primary_button")
+        self._reconcile_btn.setProperty("class", "primary")
+        self._reconcile_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._reconcile_btn.clicked.connect(self.start_reconciliation)
+        top_layout.addWidget(self._reconcile_btn)
+
+        parent_layout.addWidget(topbar)
+
+    def _init_summary_cards(self, parent_layout: QVBoxLayout) -> None:
+        strip = QFrame(self)
+        strip.setProperty("class", "metric-strip")
+        strip_layout = QHBoxLayout(strip)
+        strip_layout.setContentsMargins(16, 10, 16, 10)
+        strip_layout.setSpacing(24)
+
+        self._card_databases = self._create_metric_card(ui_strings.CATALOG_METRIC_DBS, "0")
+        self._card_tracks = self._create_metric_card(ui_strings.CATALOG_METRIC_TRACKS, "0")
+        self._card_hashes = self._create_metric_card("Landmark Hashes", "0")
+        self._card_size = self._create_metric_card(ui_strings.CATALOG_METRIC_SIZE, "0 B")
+
+        strip_layout.addWidget(self._card_databases[0])
+        strip_layout.addWidget(self._card_tracks[0])
+        strip_layout.addWidget(self._card_hashes[0])
+        strip_layout.addWidget(self._card_size[0])
+        strip_layout.addStretch(1)
+
+        parent_layout.addWidget(strip)
+
+    def _create_metric_card(self, title: str, initial_value: str) -> tuple[QFrame, QLabel]:
+        cell = QFrame(self)
+        layout = QVBoxLayout(cell)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(2)
 
-        title = QLabel("Database Catalog", header_widget)
-        title.setStyleSheet(
-            f"font-size: {FONT_SIZE_TITLE}px; font-weight: bold;")
-        layout.addWidget(title)
-
-        subtitle = QLabel(
-            "Inspect, audit integrity, and index local .pklz acoustic fingerprint archives.", header_widget
-        )
-        subtitle.setStyleSheet(
-            f"font-size: {FONT_SIZE_BODY}px; color: #94a3b8;")
-        layout.addWidget(subtitle)
-
-        parent_layout.addWidget(header_widget)
-
-    def _init_summary_cards(self, parent_layout: QVBoxLayout) -> None:
-        cards_layout = QHBoxLayout()
-        cards_layout.setSpacing(LAYOUT_SPACING_STD)
-
-        self._card_databases = self._create_metric_card("Databases", "0")
-        self._card_tracks = self._create_metric_card("Total Tracks", "0")
-        self._card_hashes = self._create_metric_card("Landmark Hashes", "0")
-        self._card_size = self._create_metric_card("Total Size", "0 B")
-
-        cards_layout.addWidget(self._card_databases[0])
-        cards_layout.addWidget(self._card_tracks[0])
-        cards_layout.addWidget(self._card_hashes[0])
-        cards_layout.addWidget(self._card_size[0])
-
-        parent_layout.addLayout(cards_layout)
-
-    def _create_metric_card(self, title: str, initial_value: str) -> tuple[QFrame, QLabel]:
-        card = QFrame(self)
-        card.setObjectName("card")
-        layout = QVBoxLayout(card)
-        layout.setContentsMargins(12, 10, 12, 10)
-        layout.setSpacing(2)
-
-        lbl_title = QLabel(title, card)
-        lbl_title.setStyleSheet(
-            f"font-size: {FONT_SIZE_SMALL}px; color: #94a3b8; text-transform: uppercase;")
+        lbl_title = QLabel(title, cell)
+        lbl_title.setProperty("class", "metric-label")
         layout.addWidget(lbl_title)
 
-        lbl_value = QLabel(initial_value, card)
-        lbl_value.setStyleSheet(
-            f"font-size: {FONT_SIZE_HEADER}px; font-weight: bold; color: #38bdf8;")
+        lbl_value = QLabel(initial_value, cell)
+        lbl_value.setProperty("class", "metric-value")
         layout.addWidget(lbl_value)
 
-        return card, lbl_value
+        return cell, lbl_value
 
     def _init_controls(self, parent_layout: QVBoxLayout) -> None:
-        controls_frame = QFrame(self)
-        controls_frame.setObjectName("card")
-        layout = QVBoxLayout(controls_frame)
-        layout.setContentsMargins(LAYOUT_MARGIN_STD, 10, LAYOUT_MARGIN_STD, 10)
-        layout.setSpacing(LAYOUT_SPACING_SMALL)
+        row = QHBoxLayout()
+        row.setSpacing(LAYOUT_SPACING_SMALL)
 
-        # Top row: Folder input, browse, reconcile button
-        top_row = QHBoxLayout()
-        top_row.setSpacing(LAYOUT_SPACING_SMALL)
-
-        top_row.addWidget(QLabel("Archive Folder:", controls_frame))
+        dir_lbl = QLabel("Archive Folder:", self)
+        dir_lbl.setProperty("class", "muted")
+        row.addWidget(dir_lbl)
 
         current_settings = self._settings_repo.load()
         default_dir = str(current_settings.paths.db_dir)
-        self._dir_input = QLineEdit(default_dir, controls_frame)
-        top_row.addWidget(self._dir_input, 1)
+        self._dir_input = QLineEdit(default_dir, self)
+        row.addWidget(self._dir_input, 2)
 
-        self._browse_btn = QPushButton("Browse...", controls_frame)
+        self._browse_btn = QPushButton(ui_strings.CATALOG_BTN_BROWSE, self)
         self._browse_btn.clicked.connect(self._on_browse_dir)
-        top_row.addWidget(self._browse_btn)
+        row.addWidget(self._browse_btn)
 
-        self._reconcile_btn = QPushButton(
-            "Reconcile Directory", controls_frame)
-        self._reconcile_btn.setObjectName("primary_button")
-        self._reconcile_btn.clicked.connect(self.start_reconciliation)
-        top_row.addWidget(self._reconcile_btn)
-
-        self._clean_missing_btn = QPushButton(
-            "Clean Missing", controls_frame)
-        self._clean_missing_btn.clicked.connect(self.clean_missing_entries)
-        top_row.addWidget(self._clean_missing_btn)
-
-        layout.addLayout(top_row)
-
-        # Bottom row: Search filter & status
-        bottom_row = QHBoxLayout()
-        bottom_row.setSpacing(LAYOUT_SPACING_SMALL)
-
-        bottom_row.addWidget(QLabel("Filter:", controls_frame))
-        self._search_input = QLineEdit(controls_frame)
-        self._search_input.setPlaceholderText(
-            "Filter by file name or prefix...")
+        self._search_input = QLineEdit(self)
+        self._search_input.setPlaceholderText("Filter by file name or prefix...")
+        self._search_input.setClearButtonEnabled(True)
         self._search_input.textChanged.connect(self._apply_filter)
-        bottom_row.addWidget(self._search_input, 1)
+        row.addWidget(self._search_input, 1)
 
-        self._status_label = QLabel("Catalog ready", controls_frame)
-        self._status_label.setStyleSheet("color: #94a3b8;")
-        bottom_row.addWidget(self._status_label)
-
-        layout.addLayout(bottom_row)
-
-        # Progress bar (hidden by default)
-        self._progress_bar = QProgressBar(controls_frame)
-        self._progress_bar.setVisible(False)
-        self._progress_bar.setFixedHeight(6)
-        self._progress_bar.setTextVisible(False)
-        layout.addWidget(self._progress_bar)
-
-        parent_layout.addWidget(controls_frame)
+        parent_layout.addLayout(row)
 
     # ------------------- Data Binding & Refresh -------------------
 
