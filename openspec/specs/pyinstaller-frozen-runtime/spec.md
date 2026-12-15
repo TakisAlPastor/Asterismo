@@ -7,12 +7,12 @@ Defines the complete cross-platform PyInstaller bundle specification, `_MEIPASS`
 ## Requirements
 
 ### Requirement: Complete Cross-Platform PyInstaller Specification
-`asterismo.spec` SHALL bundle `scipy`, required runtime hidden imports (including `src.core.process.binary_provisioner` and `src.ui.strings`), vendored `audfprint/*.py` datas (excluding `__pycache__`), and `packaging/binaries.json` under `"packaging"`, SHALL NOT collect `bin/` OS binaries or `packaging/THIRD_PARTY_LICENSES.txt`, SHALL set `upx=False` on `EXE` and `COLLECT`, and SHALL keep `PySide6` unpruned.
+`asterismo.spec` SHALL bundle `scipy`, required runtime hidden imports (including `src.core.process.binary_provisioner`, `src.core.process.env_utils`, and `src.ui.strings`), vendored `audfprint/*.py` datas (excluding `__pycache__`), and `packaging/binaries.json` under `"packaging"`, SHALL NOT collect `bin/` OS binaries or `packaging/THIRD_PARTY_LICENSES.txt`, SHALL set `upx=False` on `EXE` and `COLLECT`, and SHALL keep `PySide6` unpruned.
 
 #### Scenario: Scientific and third-party runtime packages are included while test tools remain excluded
 - **GIVEN** the repository `asterismo.spec`
 - **WHEN** its AST and configuration are inspected
-- **THEN** `"scipy"` SHALL NOT be in `excludes`, no `PySide6` submodule SHALL be added to `excludes`, `hidden_imports` SHALL be deduplicated and include `scipy`, `scipy.signal`, `scipy.io.wavfile`, `joblib`, `docopt`, `psutil`, `yt_dlp`, `yt_dlp.networking.impersonate`, `curl_cffi`, `numpy._core`, `numpy._core.multiarray`, `PySide6`, `numpy`, `httpx`, `shazamio`, `sqlite3`, and all internal `src.*` modules (including `src.core.process.binary_provisioner`, `src.ui.strings`, `src.core.fingerprinter.audfprint_runtime`, `src.core.harvester.url_utils`, `src.core.harvester.ytdlp_adapter`, `src.ui.components.log_console`, and `src.ui.workers.lifecycle`), and `"pytest"` SHALL remain in `excludes`.
+- **THEN** `"scipy"` SHALL NOT be in `excludes`, no `PySide6` submodule SHALL be added to `excludes`, `hidden_imports` SHALL be deduplicated and include `scipy`, `scipy.signal`, `scipy.io.wavfile`, `joblib`, `docopt`, `psutil`, `yt_dlp`, `yt_dlp.networking.impersonate`, `curl_cffi`, `numpy._core`, `numpy._core.multiarray`, `PySide6`, `numpy`, `httpx`, `shazamio`, `sqlite3`, and all internal `src.*` modules (including `src.core.process.binary_provisioner`, `src.core.process.env_utils`, `src.ui.strings`, `src.core.fingerprinter.audfprint_runtime`, `src.core.harvester.url_utils`, `src.core.harvester.ytdlp_adapter`, `src.ui.components.log_console`, and `src.ui.workers.lifecycle`), and `"pytest"` SHALL remain in `excludes`.
 
 #### Scenario: Vendored audfprint Python files are bundled as datas without bytecode caches
 - **GIVEN** `src/core/fingerprinter/audfprint/` containing required `.py` files and optionally `__pycache__`
@@ -92,3 +92,11 @@ A centralized `audfprint` runtime helper (`src/core/fingerprinter/audfprint_runt
 - **GIVEN** any runtime mode (frozen AppImage, frozen portable, or source)
 - **WHEN** `_bootstrap_with_resources(base_dir=custom_dir)` or `bootstrap_application(base_dir=custom_dir)` is called with an explicit `base_dir`
 - **THEN** it SHALL use `custom_dir` without calling automatic resolution.
+
+### Requirement: Frozen Worker FFmpeg Decoding Parity on Linux
+Frozen Linux `--audfprint-worker` subprocesses and in-process `audfprint` invocations SHALL decode audio using host or provisioned `ffmpeg` without dynamic-linker `LD_LIBRARY_PATH` contamination from PyInstaller's `_internal` directory.
+
+#### Scenario: Simulated frozen Linux runtime decodes audio and produces non-zero hashes
+- **GIVEN** a Linux environment with operational `ffmpeg` where `sys.frozen` is `True`, `LD_LIBRARY_PATH` points to a mock `_internal` directory, and `LD_LIBRARY_PATH_ORIG` holds the host value (or is unset)
+- **WHEN** `audio_read.audio_read()` or `FingerprintBuilderService` ingests a valid audio file in-process or via subprocess
+- **THEN** `ffmpeg` SHALL execute with the restored host `LD_LIBRARY_PATH` and produce non-zero waveform samples and landmark hashes.
