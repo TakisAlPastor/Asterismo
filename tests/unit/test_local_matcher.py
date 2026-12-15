@@ -506,3 +506,69 @@ def test_local_matcher_propagates_ffmpeg_bin_and_exact_path(
 
     assert os.environ["ASTERISMO_FFMPEG_BIN"] == str(ffmpeg_bin)
     assert os.environ["PATH"].split(sep)[0] == str(ffmpeg_bin.parent)
+
+
+def test_extract_hashes_from_pcm_matches_wavfile2hashes(
+    memory_db: DatabaseManager, tmp_path: Path
+) -> None:
+    """Verify extract_hashes_from_pcm produces identical landmarks to Analyzer.wavfile2hashes."""
+    import wave
+
+    repo = CandidateRepository(memory_db)
+    service = LocalMatcherService(candidate_repo=repo)
+
+    # Synthesize 3 seconds of rich multi-frequency chirp at 11,025 Hz mono int16
+    sr = 11025
+    t = np.arange(sr * 3, dtype=np.float64) / sr
+    signal = (
+        0.35 * np.sin(2.0 * np.pi * (300.0 + 900.0 * t / 3.0) * t)
+        + 0.25 * np.sin(2.0 * np.pi * (1200.0 + 400.0 * np.sin(2.0 * np.pi * 2.0 * t)) * t)
+        + 0.20 * np.sin(2.0 * np.pi * 2400.0 * t) * (0.5 + 0.5 * np.sin(2.0 * np.pi * 5.0 * t))
+    )
+    pcm_int16 = np.clip(signal * 32767.0, -32768, 32767).astype("<i2")
+    pcm_bytes = pcm_int16.tobytes()
+
+    wav_path = tmp_path / "chirp_11025_mono.wav"
+    with wave.open(str(wav_path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(pcm_bytes)
+
+    pcm_hashes = service.extract_hashes_from_pcm(pcm_bytes, sample_rate=sr)
+    wav_hashes = service.extract_hashes(wav_path)
+
+    assert len(pcm_hashes) > 0
+    assert pcm_hashes.dtype == np.int32
+    assert pcm_hashes.ndim == 2 and pcm_hashes.shape[1] == 2
+    assert np.array_equal(pcm_hashes, wav_hashes)
+
+
+def test_extract_hashes_from_pcm_empty_and_odd_byte_guards(
+    memory_db: DatabaseManager,
+) -> None:
+    """Verify extract_hashes_from_pcm safely handles empty, 1-byte, and odd-byte truncated PCM."""
+    repo = CandidateRepository(memory_db)
+    service = LocalMatcherService(candidate_repo=repo)
+
+    # Empty buffer
+    empty_hashes = service.extract_hashes_from_pcm(b"")
+    assert empty_hashes.shape == (0, 2)
+    assert empty_hashes.dtype == np.int32
+
+    # 1-byte truncated buffer (< 2 bytes)
+    one_byte_hashes = service.extract_hashes_from_pcm(b"\x7f")
+    assert one_byte_hashes.shape == (0, 2)
+    assert one_byte_hashes.dtype == np.int32
+
+    # Odd-byte truncated valid PCM must truncate trailing byte without ValueError
+    sr = 11025
+    t = np.arange(sr * 2, dtype=np.float64) / sr
+    signal = 0.4 * np.sin(2.0 * np.pi * (440.0 + 800.0 * t / 2.0) * t)
+    pcm_bytes = np.clip(signal * 32767.0, -32768, 32767).astype("<i2").tobytes()
+
+    even_hashes = service.extract_hashes_from_pcm(pcm_bytes, sample_rate=sr)
+    odd_hashes = service.extract_hashes_from_pcm(pcm_bytes + b"\xaa", sample_rate=sr)
+
+    assert len(even_hashes) > 0
+    assert np.array_equal(odd_hashes, even_hashes)

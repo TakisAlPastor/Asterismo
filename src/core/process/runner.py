@@ -17,9 +17,10 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from src.core.config.constants import (
+    BUFFER_CHUNK_SIZE_BYTES,
     DEFAULT_SUBPROCESS_TIMEOUT_SEC,
     ENCODING_ERROR_POLICY,
     ENV_PYTHONIOENCODING,
@@ -50,11 +51,26 @@ class ProcessResult:
         return self.returncode == 0
 
 
+@dataclass(frozen=True, slots=True)
+class BinaryProcessResult:
+    """Immutable result of a completed or failed binary-stdout subprocess execution."""
+
+    returncode: int
+    stdout: bytes
+    stderr: str
+    command: tuple[str, ...]
+
+    @property
+    def is_success(self) -> bool:
+        """True if the subprocess exited cleanly with returncode 0."""
+        return self.returncode == 0
+
+
 class SilentProcessRunner:
     """Thread-safe runner executing CLI subprocesses without console windows."""
 
     def __init__(self) -> None:
-        self._active_processes: dict[int, subprocess.Popen[str]] = {}
+        self._active_processes: dict[int, subprocess.Popen[Any]] = {}
         self._lock = threading.Lock()
 
     @staticmethod
@@ -90,7 +106,8 @@ class SilentProcessRunner:
         env: Mapping[str, str] | None,
         cwd: str | None,
         bufsize: int = -1,
-    ) -> subprocess.Popen[str]:
+        text: bool = True,
+    ) -> subprocess.Popen[Any]:
         """Launch subprocess with platform stealth flags and merged environment."""
         creation_flags = 0
         startupinfo = None
@@ -108,24 +125,26 @@ class SilentProcessRunner:
         if env:
             run_env.update(env)
 
-        return subprocess.Popen(
-            list(cmd_tuple),
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            creationflags=creation_flags,
-            startupinfo=startupinfo,
-            env=run_env,
-            cwd=cwd,
-            text=True,
-            bufsize=bufsize,
-            encoding=UTF8_ENCODING,
-            errors=ENCODING_ERROR_POLICY,
-        )
+        popen_kwargs: dict[str, Any] = {
+            "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "creationflags": creation_flags,
+            "startupinfo": startupinfo,
+            "env": run_env,
+            "cwd": cwd,
+            "text": text,
+            "bufsize": bufsize,
+        }
+        if text:
+            popen_kwargs["encoding"] = UTF8_ENCODING
+            popen_kwargs["errors"] = ENCODING_ERROR_POLICY
+
+        return subprocess.Popen(list(cmd_tuple), **popen_kwargs)
 
     def _terminate_and_drain(
         self,
-        proc: subprocess.Popen[str],
+        proc: subprocess.Popen[Any],
         stdout_thread: threading.Thread,
         stderr_thread: threading.Thread,
     ) -> None:
@@ -279,7 +298,104 @@ class SilentProcessRunner:
             with self._lock:
                 self._active_processes.pop(proc.pid, None)
 
-    def _kill_process(self, proc: subprocess.Popen[str]) -> None:
+    def run_binary(
+        self,
+        command: Sequence[str],
+        timeout: float = DEFAULT_SUBPROCESS_TIMEOUT_SEC,
+        env: Mapping[str, str] | None = None,
+        cwd: str | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> BinaryProcessResult:
+        """Execute a CLI command silently, capturing raw binary stdout and decoded stderr.
+
+        Uses dual daemon reader threads so large binary stdout streams and concurrent
+        stderr diagnostics cannot deadlock OS pipe buffers, while polling for
+        cooperative cancellation and timeout deadlines.
+        """
+        cmd_tuple = tuple(str(arg) for arg in command)
+        proc = self._spawn_subprocess(cmd_tuple, env=env, cwd=cwd, text=False)
+
+        with self._lock:
+            self._active_processes[proc.pid] = proc
+
+        stdout_chunks: list[bytes] = []
+        stderr_chunks: list[bytes] = []
+        stdout_done = threading.Event()
+
+        def _drain_stdout() -> None:
+            try:
+                if proc.stdout is not None:
+                    while True:
+                        chunk = proc.stdout.read(BUFFER_CHUNK_SIZE_BYTES)
+                        if not chunk:
+                            break
+                        stdout_chunks.append(chunk)
+            finally:
+                stdout_done.set()
+
+        def _drain_stderr() -> None:
+            if proc.stderr is not None:
+                while True:
+                    chunk = proc.stderr.read(BUFFER_CHUNK_SIZE_BYTES)
+                    if not chunk:
+                        break
+                    stderr_chunks.append(chunk)
+
+        stdout_thread = threading.Thread(target=_drain_stdout, daemon=True)
+        stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
+        stdout_thread.start()
+        stderr_thread.start()
+
+        deadline = time.monotonic() + timeout if timeout is not None else None
+
+        try:
+            while not stdout_done.is_set():
+                if cancel_event is not None and cancel_event.is_set():
+                    self._terminate_and_drain(proc, stdout_thread, stderr_thread)
+                    return BinaryProcessResult(
+                        returncode=proc.returncode if proc.returncode is not None else -1,
+                        stdout=b"".join(stdout_chunks),
+                        stderr=b"".join(stderr_chunks).decode(
+                            UTF8_ENCODING, errors=ENCODING_ERROR_POLICY
+                        ),
+                        command=cmd_tuple,
+                    )
+
+                wait_slice = STREAM_POLL_INTERVAL_SECONDS
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise subprocess.TimeoutExpired(
+                            cmd=list(cmd_tuple), timeout=timeout
+                        )
+                    wait_slice = min(wait_slice, remaining)
+
+                stdout_done.wait(timeout=wait_slice)
+
+            wait_timeout = (
+                max(0.0, deadline - time.monotonic())
+                if deadline is not None
+                else None
+            )
+            proc.wait(timeout=wait_timeout)
+            stdout_thread.join(timeout=1.0)
+            stderr_thread.join(timeout=2.0)
+            return BinaryProcessResult(
+                returncode=proc.returncode if proc.returncode is not None else -1,
+                stdout=b"".join(stdout_chunks),
+                stderr=b"".join(stderr_chunks).decode(
+                    UTF8_ENCODING, errors=ENCODING_ERROR_POLICY
+                ),
+                command=cmd_tuple,
+            )
+        except subprocess.TimeoutExpired as exc:
+            self._terminate_and_drain(proc, stdout_thread, stderr_thread)
+            raise exc
+        finally:
+            with self._lock:
+                self._active_processes.pop(proc.pid, None)
+
+    def _kill_process(self, proc: subprocess.Popen[Any]) -> None:
         """Attempt graceful termination before force killing."""
         try:
             proc.terminate()
@@ -297,7 +413,7 @@ class SilentProcessRunner:
             self._active_processes.clear()
 
         # Pass 1: send graceful termination signal to all running processes
-        alive: list[subprocess.Popen[str]] = []
+        alive: list[subprocess.Popen[Any]] = []
         for proc in procs:
             try:
                 if proc.poll() is None:
@@ -308,7 +424,7 @@ class SilentProcessRunner:
 
         # Wait against a single shared monotonic grace deadline across all alive processes
         deadline = time.monotonic() + max(0.0, grace_timeout)
-        survivors: list[subprocess.Popen[str]] = []
+        survivors: list[subprocess.Popen[Any]] = []
         for proc in alive:
             try:
                 if proc.poll() is not None:

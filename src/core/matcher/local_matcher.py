@@ -13,6 +13,7 @@ import numpy as np
 
 from src.core.config.constants import (
     AUDFPRINT_DEFAULT_DENSITY,
+    AUDFPRINT_DEFAULT_SAMPLERATE,
     BIN_NAME_FFMPEG,
     ENV_ASTERISMO_FFMPEG_BIN,
     LOCAL_MATCH_DOMINANCE_RATIO,
@@ -96,6 +97,52 @@ class LocalMatcherService:
         except Exception as exc:
             raise LocalMatcherError(
                 f"Failed extracting landmark hashes from {audio_path.name}: {exc}"
+            ) from exc
+
+    def extract_hashes_from_pcm(
+        self,
+        pcm_bytes: bytes,
+        sample_rate: int = AUDFPRINT_DEFAULT_SAMPLERATE,
+        density: float = AUDFPRINT_DEFAULT_DENSITY,
+    ) -> np.ndarray:
+        """Extract deduplicated acoustic landmark hashes directly from mono s16le PCM bytes."""
+        if len(pcm_bytes) < 2:
+            return np.empty((0, 2), dtype=np.int32)
+
+        ensure_audfprint_importable()
+        import audfprint_analyze  # type: ignore[import-not-found]
+
+        try:
+            even_bytes = pcm_bytes[: len(pcm_bytes) & ~1]
+            samples = np.frombuffer(even_bytes, dtype="<i2").astype(np.float32) / 32768.0
+
+            analyzer = audfprint_analyze.Analyzer(density=density)
+            analyzer.target_sr = sample_rate
+            peaks = analyzer.find_peaks(samples, sample_rate)
+            if len(peaks) == 0:
+                return np.empty((0, 2), dtype=np.int32)
+
+            landmarks = analyzer.peaks2landmarks(peaks)
+            if len(landmarks) == 0:
+                return np.empty((0, 2), dtype=np.int32)
+
+            query_hashes = audfprint_analyze.landmarks2hashes(landmarks)
+            if len(query_hashes) == 0:
+                return np.empty((0, 2), dtype=np.int32)
+
+            hashes_hashes = (
+                (query_hashes[:, 0].astype(np.uint64) << 32)
+                + query_hashes[:, 1].astype(np.uint64)
+            )
+            unique_hash_hash = np.sort(np.unique(hashes_hashes))
+            unique_hashes = np.hstack([
+                (unique_hash_hash >> 32)[:, np.newaxis],
+                (unique_hash_hash & ((1 << 32) - 1))[:, np.newaxis],
+            ]).astype(np.int32)
+            return unique_hashes
+        except Exception as exc:
+            raise LocalMatcherError(
+                f"Failed extracting landmark hashes from PCM buffer: {exc}"
             ) from exc
 
     def match_hashes_against_database(
