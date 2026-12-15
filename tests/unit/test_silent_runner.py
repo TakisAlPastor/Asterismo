@@ -427,3 +427,26 @@ class TestSilentProcessRunner:
 
         _, kwargs = mock_popen.call_args
         assert kwargs["env"]["LD_LIBRARY_PATH"] == "/opt/custom/lib"
+
+    @patch("subprocess.Popen")
+    def test_frozen_macos_external_binary_restores_dyld_and_sets_reset_env(
+        self, mock_popen: MagicMock, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Frozen macOS external commands restore DYLD_LIBRARY_PATH_ORIG and set PYINSTALLER_RESET_ENVIRONMENT."""
+        runner = SilentProcessRunner()
+        mock_proc = MagicMock()
+        mock_proc.pid = 7005
+        mock_proc.communicate.return_value = ("", "")
+        mock_proc.returncode = 0
+        mock_popen.return_value = mock_proc
+
+        monkeypatch.setattr(sys, "frozen", True, raising=False)
+        monkeypatch.setattr(sys, "platform", "darwin")
+        monkeypatch.setenv("DYLD_LIBRARY_PATH", "/bundle/Frameworks")
+        monkeypatch.setenv("DYLD_LIBRARY_PATH_ORIG", "/usr/local/lib")
+
+        runner.run(["/usr/local/bin/ffmpeg", "-version"], timeout=5.0)
+
+        _, kwargs = mock_popen.call_args
+        assert kwargs["env"]["DYLD_LIBRARY_PATH"] == "/usr/local/lib"
+        assert kwargs["env"]["PYINSTALLER_RESET_ENVIRONMENT"] == "1"

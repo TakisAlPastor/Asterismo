@@ -713,3 +713,134 @@ def test_splitter_error_cancellation_and_rollback_paths(tmp_path: Path) -> None:
     mock_runner.run.return_value = ProcessResult(returncode=0, stdout="10.0\n", stderr="", command=("ffprobe",))
     with pytest.raises(AudioSplitterCancelledError):
         service.probe_durations_parallel([audio], cancel_event=cancel_ev)
+
+
+def test_builder_inprocess_rejects_zero_hash_batch_without_writing_or_cataloging(
+    tmp_path: Path,
+) -> None:
+    """In-process batch producing 0 hashes raises FingerprintBuilderError without saving or cataloging."""
+    mock_runner = MagicMock(spec=SilentProcessRunner)
+    mock_locator = MagicMock(spec=BinaryLocator)
+    mock_locator.locate.return_value = None
+    mock_catalog = MagicMock()
+    service = FingerprintBuilderService(
+        runner=mock_runner, locator=mock_locator, catalog_repo=mock_catalog
+    )
+
+    bad_audio = tmp_path / "corrupt.mp3"
+    bad_audio.write_bytes(b"NOT_AUDIO")
+    out_dir = tmp_path / "dbs"
+
+    mock_ht = MagicMock()
+    mock_ht.names = []
+    mock_ht.counts = [0, 0]
+    mock_ht.save.side_effect = lambda p: Path(p).write_bytes(b"EMPTY")
+
+    with (
+        patch("audfprint_analyze.Analyzer") as mock_analyzer_cls,
+        patch("hash_table.HashTable", return_value=mock_ht),
+    ):
+        mock_analyzer = MagicMock()
+        mock_analyzer.ingest.return_value = (0.0, 0)
+        mock_analyzer_cls.return_value = mock_analyzer
+
+        with pytest.raises(FingerprintBuilderError, match="0"):
+            service.build_batches([bad_audio], out_dir, "broken")
+
+    assert list(out_dir.glob("*.pklz*")) == []
+    mock_ht.save.assert_not_called()
+    mock_catalog.upsert_entry.assert_not_called()
+
+
+def test_builder_subprocess_rejects_zero_hash_batch_and_uses_single_tmp_suffix(
+    tmp_path: Path,
+) -> None:
+    """Subprocess batch with 0 hashes unlinks temp archive, uses single .pklz.tmp, and raises."""
+    mock_runner = MagicMock(spec=SilentProcessRunner)
+    mock_locator = MagicMock(spec=BinaryLocator)
+    ffmpeg_bin = tmp_path / "bin" / "ffmpeg"
+    mock_locator.locate.return_value = ffmpeg_bin
+    service = FingerprintBuilderService(runner=mock_runner, locator=mock_locator)
+
+    bad_audio = tmp_path / "bad.mp3"
+    bad_audio.write_bytes(b"BAD")
+    work_dir = tmp_path / "work"
+    out_pklz = tmp_path / "out" / "zero.pklz"
+    seen_dbase_args: list[Path] = []
+
+    def _run_zero(cmd, on_stdout_line=None, **kwargs):
+        dbase_path = Path(cmd[cmd.index("--dbase") + 1])
+        seen_dbase_args.append(dbase_path)
+        dbase_path.write_bytes(b"ZERO_PKLZ")
+        if on_stdout_line is not None:
+            on_stdout_line(f"wavfile2peaks: Error reading {bad_audio} skipping")
+        return ProcessResult(returncode=0, stdout="", stderr="", command=tuple(cmd))
+
+    mock_runner.run_streaming.side_effect = _run_zero
+    mock_ht = MagicMock()
+    mock_ht.names = []
+    mock_ht.counts = [0, 0]
+
+    with patch("hash_table.HashTable", return_value=mock_ht):
+        with pytest.raises(FingerprintBuilderError, match="0"):
+            service.build_batch_subprocess([bad_audio], out_pklz, work_dir=work_dir, parts=1)
+
+    assert len(seen_dbase_args) == 1
+    assert seen_dbase_args[0].name == "zero.pklz.tmp"
+    assert not out_pklz.exists()
+    assert list(out_pklz.parent.glob("*.tmp")) == []
+
+
+def test_builder_propagates_ffmpeg_bin_and_exact_path_and_sanitizes_windows_names(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Builder sets ASTERISMO_FFMPEG_BIN, prepends PATH without substring collision, and cleans Win paths."""
+    mock_runner = MagicMock(spec=SilentProcessRunner)
+    mock_locator = MagicMock(spec=BinaryLocator)
+    ffmpeg_bin = tmp_path / "bin" / "ffmpeg"
+    mock_locator.locate.return_value = ffmpeg_bin
+    service = FingerprintBuilderService(runner=mock_runner, locator=mock_locator)
+
+    # Substring collision in PATH: bin_extra contains "bin"
+    sep = os.pathsep
+    monkeypatch.setenv("PATH", f"{tmp_path / 'bin_extra'}{sep}/usr/bin")
+    monkeypatch.delenv("ASTERISMO_FFMPEG_BIN", raising=False)
+
+    audio = tmp_path / "track.wav"
+    audio.write_bytes(b"RIFF")
+    out_pklz = tmp_path / "out" / "batch.pklz"
+    saved_tmp_paths: list[Path] = []
+
+    mock_ht = MagicMock()
+    mock_ht.names = [r"C:\Users\demo\Music\win_song.mp3"]
+    mock_ht.counts = [100]
+
+    def _fake_save(path_str: str) -> None:
+        p = Path(path_str)
+        saved_tmp_paths.append(p)
+        p.write_bytes(b"PKLZ")
+
+    mock_ht.save.side_effect = _fake_save
+
+    with (
+        patch("audfprint_analyze.Analyzer") as mock_analyzer_cls,
+        patch("hash_table.HashTable", return_value=mock_ht),
+    ):
+        mock_analyzer = MagicMock()
+        mock_analyzer.ingest.return_value = (10.0, 100)
+        mock_analyzer_cls.return_value = mock_analyzer
+        service.build_batch_inprocess([audio], out_pklz)
+
+    assert os.environ["ASTERISMO_FFMPEG_BIN"] == str(ffmpeg_bin)
+    assert os.environ["PATH"].split(sep)[0] == str(ffmpeg_bin.parent)
+    assert saved_tmp_paths[0].name == "batch.pklz.tmp"
+
+    # Also verify _sanitize_hashtable_names handles Windows-style backslash paths on POSIX
+    win_ht = MagicMock()
+    win_ht.names = [r"C:\Users\demo\Music\win_song.mp3", "/home/user/posix_song.flac", None]
+    win_ht.counts = [50, 60]
+    with patch("hash_table.HashTable", return_value=win_ht):
+        service._sanitize_hashtable_names(out_pklz)
+
+    assert win_ht.names == ["win_song.mp3", "posix_song.flac", None]
+    win_ht.save.assert_called_once_with(str(out_pklz))

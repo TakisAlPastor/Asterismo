@@ -583,6 +583,17 @@ class HarvesterService:
             )
 
             if cb.on_log:
+                for b_res in batch_results:
+                    unreadable_suffix = (
+                        f", {len(b_res.unreadable_files)} unreadable"
+                        if b_res.unreadable_files
+                        else ""
+                    )
+                    cb.on_log(
+                        f"[+] Created {b_res.pklz_path.name} "
+                        f"({b_res.stats.track_count} tracks, "
+                        f"{b_res.stats.total_hashes} hashes{unreadable_suffix})."
+                    )
                 cb.on_log(
                     f"[+] Successfully compiled {len(batch_results)} .pklz database(s).")
             return batch_results

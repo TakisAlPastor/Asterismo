@@ -485,3 +485,24 @@ def test_match_single_candidate_persist_false_preserves_existing_sqlite_rows(
     refreshed_cand = repo.get_candidate_by_id(cand.id)
     assert refreshed_cand is not None
     assert refreshed_cand.quick_scanned_at is None
+
+
+def test_local_matcher_propagates_ffmpeg_bin_and_exact_path(
+    memory_db: DatabaseManager, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """LocalMatcherService sets ASTERISMO_FFMPEG_BIN and prepends ffmpeg dir even with substring collision."""
+    import os
+
+    repo = CandidateRepository(memory_db)
+    mock_locator = MagicMock()
+    ffmpeg_bin = tmp_path / "bin" / "ffmpeg"
+    mock_locator.locate.return_value = ffmpeg_bin
+
+    sep = os.pathsep
+    monkeypatch.setenv("PATH", f"{tmp_path / 'bin_extra'}{sep}/usr/bin")
+    monkeypatch.delenv("ASTERISMO_FFMPEG_BIN", raising=False)
+
+    LocalMatcherService(candidate_repo=repo, locator=mock_locator)
+
+    assert os.environ["ASTERISMO_FFMPEG_BIN"] == str(ffmpeg_bin)
+    assert os.environ["PATH"].split(sep)[0] == str(ffmpeg_bin.parent)

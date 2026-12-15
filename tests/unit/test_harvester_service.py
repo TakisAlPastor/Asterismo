@@ -589,3 +589,50 @@ def test_harvester_default_ytdlp_factory_propagates_bundled_ffmpeg_location(
     adapter_missing = service._ytdlp_factory(BrowserCookieSource.NONE, "")
     opts_missing = adapter_missing._build_opts()
     assert "ffmpeg_location" not in opts_missing
+
+
+def test_run_local_disk_folder_logs_per_batch_stats_and_unreadable_count(
+    memory_db: DatabaseManager, tmp_path: Path
+) -> None:
+    """run_local_disk_folder logs per-batch pklz name, track count, hash count, and unreadable count."""
+    mock_splitter = MagicMock(spec=AudioSplitterService)
+    mock_builder = MagicMock(spec=FingerprintBuilderService)
+
+    service, _, _, settings = _make_harvester_service(
+        memory_db,
+        tmp_path,
+        splitter=mock_splitter,
+        builder=mock_builder,
+        split_long_audio=False,
+    )
+
+    source_dir = tmp_path / "local_tracks"
+    source_dir.mkdir()
+    good_file = source_dir / "good.mp3"
+    bad_file = source_dir / "bad.mp3"
+    good_file.write_bytes(b"GOOD")
+    bad_file.write_bytes(b"BAD")
+
+    mock_splitter.process_directory.return_value = AudioSplitDirectorySummary(
+        total_audio_files=2,
+        files_split=0,
+        pieces_created=0,
+        unreadable_files=0,
+        resulting_files=(good_file, bad_file),
+    )
+
+    base_batch = _make_batch_result(settings.paths.db_dir / "local_tracks-1.pklz", track_count=1)
+    batch_with_unreadable = replace(base_batch, unreadable_files=(bad_file,))
+    mock_builder.build_batches.return_value = [batch_with_unreadable]
+
+    logs: list[str] = []
+    service.run_local_disk_folder(
+        source_folder=source_dir,
+        callbacks=HarvesterCallbacks(on_log=logs.append),
+    )
+
+    assert any(
+        "local_tracks-1.pklz" in line and "1 tracks" in line and "150 hashes" in line
+        for line in logs
+    )
+    assert any("1 unreadable" in line for line in logs)

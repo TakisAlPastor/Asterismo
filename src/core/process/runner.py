@@ -22,8 +22,6 @@ from typing import Callable, Mapping, Sequence
 from src.core.config.constants import (
     DEFAULT_SUBPROCESS_TIMEOUT_SEC,
     ENCODING_ERROR_POLICY,
-    ENV_LD_LIBRARY_PATH,
-    ENV_LD_LIBRARY_PATH_ORIG,
     ENV_PYTHONIOENCODING,
     ENV_PYTHONUTF8,
     ENV_PYTHONUTF8_ENABLED,
@@ -32,6 +30,7 @@ from src.core.config.constants import (
     WIN32_CREATE_NO_WINDOW,
     WIN32_SW_HIDE,
 )
+from src.core.process.env_utils import sanitize_frozen_external_env
 
 _EOF_SENTINEL = object()
 
@@ -77,23 +76,13 @@ class SilentProcessRunner:
         cmd_tuple: tuple[str, ...],
         run_env: dict[str, str],
     ) -> None:
-        """Restore original LD_LIBRARY_PATH for external binaries launched from a frozen Linux bundle.
-
-        PyInstaller's bootloader sets LD_LIBRARY_PATH to its bundled `_internal/` directory and
-        preserves the host value in LD_LIBRARY_PATH_ORIG. External system binaries (such as
-        /usr/bin/ffmpeg) must not inherit the bundled libstdc++ path, or they fail with GLIBCXX
-        version mismatches on newer Linux distributions.
-        """
-        if not (getattr(sys, "frozen", False) and sys.platform.startswith("linux")):
-            return
-        if cls._is_self_executable(cmd_tuple):
-            return
-
-        orig_ld_path = run_env.get(ENV_LD_LIBRARY_PATH_ORIG)
-        if orig_ld_path is not None:
-            run_env[ENV_LD_LIBRARY_PATH] = orig_ld_path
-        else:
-            run_env.pop(ENV_LD_LIBRARY_PATH, None)
+        """Sanitize dynamic-linker paths for external binaries launched from a frozen bundle."""
+        sanitized = sanitize_frozen_external_env(
+            run_env,
+            is_self_executable=cls._is_self_executable(cmd_tuple),
+        )
+        run_env.clear()
+        run_env.update(sanitized)
 
     def _spawn_subprocess(
         self,

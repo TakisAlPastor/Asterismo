@@ -14,6 +14,7 @@ import numpy as np
 from src.core.config.constants import (
     AUDFPRINT_DEFAULT_DENSITY,
     BIN_NAME_FFMPEG,
+    ENV_ASTERISMO_FFMPEG_BIN,
     LOCAL_MATCH_DOMINANCE_RATIO,
     LOCAL_MATCH_EARLY_STOP_THRESHOLD,
     LOCAL_MATCH_MAX_ALIGNMENTS_PER_ID,
@@ -28,6 +29,7 @@ from src.core.config.models import (
 from src.core.database.candidate_repository import CandidateRepository
 from src.core.fingerprinter.builder import ensure_audfprint_importable
 from src.core.process.binary_locator import BinaryLocator
+from src.core.process.env_utils import prepend_path_dir
 from src.core.process.runner import SilentProcessRunner
 
 logger = logging.getLogger(__name__)
@@ -66,17 +68,12 @@ class LocalMatcherService:
         return self._locator
 
     def _ensure_environment(self) -> None:
-        """Prepend ffmpeg directory to system PATH for audio_read compatibility."""
+        """Prepend ffmpeg directory to system PATH and set ASTERISMO_FFMPEG_BIN for audio_read."""
         ensure_audfprint_importable()
         ffmpeg_path = self._locator.locate(BIN_NAME_FFMPEG)
         if ffmpeg_path is not None:
-            bin_dir = str(ffmpeg_path.parent)
-            current_path = os.environ.get("PATH", "")
-            path_entries = current_path.split(os.pathsep) if current_path else []
-            if bin_dir not in path_entries:
-                os.environ["PATH"] = (
-                    f"{bin_dir}{os.pathsep}{current_path}" if current_path else bin_dir
-                )
+            os.environ["PATH"] = prepend_path_dir(os.environ, ffmpeg_path.parent)["PATH"]
+            os.environ[ENV_ASTERISMO_FFMPEG_BIN] = str(ffmpeg_path)
 
     def extract_hashes(
         self, audio_path: Path, density: float = AUDFPRINT_DEFAULT_DENSITY

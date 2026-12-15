@@ -30,6 +30,7 @@ from src.core.matcher.multi_matcher import (
     MultiEngineMatcherService,
 )
 from src.core.notifications import DiscordWebhookService
+from src.core.process.env_utils import extract_crossplatform_filename
 
 logger = logging.getLogger(__name__)
 
@@ -125,7 +126,7 @@ class MatcherWorker(QObject):
         if not self._webhook_service or not self._webhook_service.is_configured:
             return False
 
-        track_display = Path(match.matched_track).name or match.matched_track
+        track_display = extract_crossplatform_filename(match.matched_track)
         try:
             sent = await self._webhook_service.send_match_alert(
                 candidate_name=candidate_name,
@@ -180,8 +181,8 @@ class MatcherWorker(QObject):
                 def _on_engine_finished(engine_name: str, hits: Sequence[ScanMatchRecord]) -> None:
                     for m in hits:
                         self.match_detected.emit(m)
-                        track_display = Path(
-                            m.matched_track).name or m.matched_track
+                        track_display = extract_crossplatform_filename(
+                            m.matched_track)
                         if m.engine == "audfprint":
                             info_text = f"{m.aligned_hashes} hashes in {m.matched_database}"
                         else:
@@ -254,7 +255,7 @@ class MatcherWorker(QObject):
             self.candidate_completed.emit(result)
             for m in result.matches:
                 self.match_detected.emit(m)
-                track_display = Path(m.matched_track).name or m.matched_track
+                track_display = extract_crossplatform_filename(m.matched_track)
                 self.log_emitted.emit(
                     f"[MATCH] '{candidate.file_name}' -> '{track_display}' "
                     f"({m.aligned_hashes} hashes in {m.matched_database})"

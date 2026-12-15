@@ -187,3 +187,33 @@ def test_reconcile_with_prune_missing(memory_db: DatabaseManager, tmp_path: Path
     assert res2.pruned_candidates == 1
     assert repo.get_candidate_by_path(f2) is None
     assert repo.get_candidate_by_path(f1) is not None
+
+
+def test_reconcile_discovers_mp4_webm_and_ignores_hidden_staging_dirs(
+    memory_db: DatabaseManager, tmp_path: Path
+) -> None:
+    """Verify .mp4/.webm discovery parity and exclusion of hidden .staging_task_* subdirectories."""
+    repo = CandidateRepository(memory_db)
+    reconciler = CandidateReconciler(candidate_repo=repo)
+
+    input_dir = tmp_path / "audio"
+    staging_dir = input_dir / ".staging_task_1_channel"
+    hidden_sub = input_dir / "nested" / ".hidden_cache"
+    staging_dir.mkdir(parents=True)
+    hidden_sub.mkdir(parents=True)
+
+    f_mp3 = input_dir / "clip.mp3"
+    f_wav = input_dir / "clip.wav"
+    f_mp4 = input_dir / "video_audio.mp4"
+    f_webm = input_dir / "stream.webm"
+    f_staged = staging_dir / "temp.m4a"
+    f_hidden = hidden_sub / "ignored.mp3"
+
+    for f in (f_mp3, f_wav, f_mp4, f_webm, f_staged, f_hidden):
+        f.write_bytes(b"AUDIO")
+
+    res = reconciler.reconcile_directory(input_dir)
+
+    assert res.discovered_files == 4
+    discovered_names = {c.file_name for c in repo.list_candidates()}
+    assert discovered_names == {"clip.mp3", "clip.wav", "video_audio.mp4", "stream.webm"}

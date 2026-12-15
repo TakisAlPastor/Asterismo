@@ -64,8 +64,12 @@ class CandidateReconciler:
         resolved_root = input_dir.resolve()
         discovered: list[Path] = []
         for path in resolved_root.rglob("*"):
-            if path.is_file() and path.suffix.lower() in self._extensions:
-                discovered.append(path.resolve())
+            if not path.is_file() or path.suffix.lower() not in self._extensions:
+                continue
+            rel_parent_parts = path.relative_to(resolved_root).parts[:-1]
+            if any(part.startswith(".") for part in rel_parent_parts):
+                continue
+            discovered.append(path.resolve())
 
         discovered.sort()
         total_discovered = len(discovered)
