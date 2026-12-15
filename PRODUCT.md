@@ -60,6 +60,7 @@ Unlike fragmented community workflows that require juggling separate tools (such
 - **Existing Assets**:
   - Application icon: `packaging/linux/asterismo.svg`
 - **Product Voice**: Technical yet approachable, transparent, and community-oriented—clear status and diagnostic language that respects power users without alienating newcomers.
+- **Standing Visual Preference**: Neutral, modern desktop category standard executed at full craft—embracing familiar desktop conventions without irony or thematic ornament. Craft bar anchored to **Linear / Raycast** (clean hierarchy, crisp states, keyboard ergonomics), **VS Code / JetBrains** (dense technical workbench, structured tables, collapsible log console), and **MusicBrainz Picard / Audacity / foobar2000** (batch audio and cataloging throughput).
 
 ## Evidence on Hand
 
