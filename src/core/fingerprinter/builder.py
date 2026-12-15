@@ -346,7 +346,7 @@ class FingerprintBuilderService:
         if self._catalog_repo is None:
             return None
 
-        return self._catalog_repo.upsert_entry(
+        entry = self._catalog_repo.upsert_entry(
             file_path=stats.file_path,
             prefix_label=prefix_label,
             batch_index=batch_index,
@@ -355,6 +355,9 @@ class FingerprintBuilderService:
             file_size_bytes=stats.file_size_bytes,
             sha256_hash=stats.sha256_hash,
         )
+        if stats.track_names:
+            self._catalog_repo.upsert_track_cache(entry.id, stats.track_names)
+        return entry
 
     def build_batch_inprocess(
         self,

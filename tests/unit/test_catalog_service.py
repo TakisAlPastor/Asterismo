@@ -231,3 +231,161 @@ def test_catalog_repository_delete_by_paths(memory_db: DatabaseManager, tmp_path
     remaining = repo.list_entries()
     assert len(remaining) == 1
     assert remaining[0].file_path == p2.resolve()
+
+
+def test_catalog_service_track_names_cache_hit_skips_disk_unpickle(
+    memory_db: DatabaseManager, tmp_path: Path
+) -> None:
+    """Cached track names with matching file size are served from SQLite without loading HashTable."""
+    from unittest.mock import patch
+    from src.core.fingerprinter.builder import ensure_audfprint_importable
+
+    ensure_audfprint_importable()
+    import hash_table as bare_hash_table  # type: ignore[import-not-found]
+
+    repo = CatalogRepository(memory_db)
+    db_file = tmp_path / "cached_db.pklz"
+    db_file.write_bytes(b"CACHED_CONTENT")
+
+    entry = repo.upsert_entry(
+        file_path=db_file,
+        prefix_label="cached_db",
+        track_count=2,
+        total_hashes=100,
+        file_size_bytes=db_file.stat().st_size,
+        sha256_hash="sha_cached",
+    )
+    repo.upsert_track_cache(entry.id, ["Track One.mp3", "Track Two.mp3"])
+
+    service = CatalogService(catalog_repo=repo)
+
+    with patch.object(
+        bare_hash_table,
+        "HashTable",
+        side_effect=AssertionError("HashTable must not be opened on cache hit"),
+    ):
+        assert service.get_cached_database_track_names(db_file) == [
+            "Track One.mp3",
+            "Track Two.mp3",
+        ]
+        assert service.get_database_track_names(db_file) == [
+            "Track One.mp3",
+            "Track Two.mp3",
+        ]
+
+
+def test_catalog_service_track_names_cache_miss_loads_from_disk_and_backfills(
+    memory_db: DatabaseManager, tmp_path: Path
+) -> None:
+    """Uncached or size-changed .pklz falls back to disk HashTable and backfills pklz_track_cache."""
+    from unittest.mock import patch
+    from src.core.fingerprinter.builder import ensure_audfprint_importable
+
+    ensure_audfprint_importable()
+    import hash_table as bare_hash_table  # type: ignore[import-not-found]
+
+    repo = CatalogRepository(memory_db)
+    db_file = tmp_path / "uncached_db.pklz"
+    ht = bare_hash_table.HashTable(hashbits=6, depth=4, maxtime=1024)
+    ht.store("Song Alpha.wav", [(10, 12), (20, 30)])
+    ht.store("Song Beta.wav", [(5, 15)])
+    ht.save(str(db_file))
+
+    # Catalog entry exists (e.g. upgraded from V3) without track cache row
+    repo.upsert_entry(
+        file_path=db_file,
+        prefix_label="uncached_db",
+        track_count=2,
+        total_hashes=3,
+        file_size_bytes=db_file.stat().st_size,
+        sha256_hash="sha_uncached",
+    )
+
+    service = CatalogService(catalog_repo=repo)
+    assert service.get_cached_database_track_names(db_file) is None
+
+    # First call loads from disk and backfills SQLite cache
+    names = service.get_database_track_names(db_file)
+    assert names == ["Song Alpha.wav", "Song Beta.wav"]
+    assert repo.get_track_cache(db_file) == (
+        db_file.stat().st_size,
+        ["Song Alpha.wav", "Song Beta.wav"],
+    )
+
+    # Second call hits SQLite cache without opening HashTable
+    with patch.object(
+        bare_hash_table,
+        "HashTable",
+        side_effect=AssertionError("HashTable must not be opened after backfill"),
+    ):
+        assert service.get_database_track_names(db_file) == [
+            "Song Alpha.wav",
+            "Song Beta.wav",
+        ]
+
+
+def test_reconcile_and_register_in_catalog_populate_track_cache(
+    memory_db: DatabaseManager, tmp_path: Path
+) -> None:
+    """Both CatalogService.reconcile_directory() and FingerprintBuilderService.register_in_catalog() populate pklz_track_cache."""
+    from src.core.process.binary_locator import BinaryLocator
+    from src.core.process.runner import SilentProcessRunner
+
+    repo = CatalogRepository(memory_db)
+    db_dir = tmp_path / "databases"
+    db_dir.mkdir()
+    db1 = db_dir / "reconciled-1.pklz"
+    db1.write_bytes(b"PKLZ_REC")
+
+    mock_builder = MagicMock(spec=FingerprintBuilderService)
+    mock_builder.inspect_pklz.return_value = PklzInspectionStats(
+        file_path=db1.resolve(),
+        track_count=2,
+        total_hashes=50,
+        stored_hashes=50,
+        dropped_hashes=0,
+        dropped_percent=0.0,
+        sample_rate=11025,
+        hashbits=20,
+        bucketsize=100,
+        maxtime=16384,
+        file_size_bytes=db1.stat().st_size,
+        sha256_hash="hash_rec",
+        track_names=("Rec Track 1.mp3", "Rec Track 2.mp3"),
+    )
+
+    service = CatalogService(catalog_repo=repo, builder=mock_builder)
+    service.reconcile_directory(db_dir)
+    assert repo.get_track_cache(db1) == (
+        db1.stat().st_size,
+        ["Rec Track 1.mp3", "Rec Track 2.mp3"],
+    )
+
+    # Also test FingerprintBuilderService.register_in_catalog()
+    db2 = db_dir / "built-1.pklz"
+    db2.write_bytes(b"PKLZ_BUILT")
+    real_builder = FingerprintBuilderService(
+        runner=SilentProcessRunner(),
+        locator=BinaryLocator(),
+        catalog_repo=repo,
+    )
+    built_stats = PklzInspectionStats(
+        file_path=db2.resolve(),
+        track_count=2,
+        total_hashes=80,
+        stored_hashes=80,
+        dropped_hashes=0,
+        dropped_percent=0.0,
+        sample_rate=11025,
+        hashbits=20,
+        bucketsize=100,
+        maxtime=16384,
+        file_size_bytes=db2.stat().st_size,
+        sha256_hash="hash_built",
+        track_names=("Built 1.flac", "Built 2.flac"),
+    )
+    real_builder.register_in_catalog(built_stats, prefix_label="built", batch_index=1)
+    assert repo.get_track_cache(db2) == (
+        db2.stat().st_size,
+        ["Built 1.flac", "Built 2.flac"],
+    )

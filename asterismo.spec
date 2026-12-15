@@ -105,6 +105,7 @@ hidden_imports = [
     "src.ui.views.dependency_doctor_view",
     "src.ui.workers.harvester_worker",
     "src.ui.workers.catalog_worker",
+    "src.ui.workers.candidate_worker",
     "src.ui.workers.matcher_worker",
     "src.ui.workers.doctor_worker",
     "src.ui.workers.lifecycle",

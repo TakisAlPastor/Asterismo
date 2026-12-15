@@ -14,6 +14,8 @@ from src.core.config.constants import (
     MIGRATION_V2_VERSION,
     MIGRATION_V3_NAME,
     MIGRATION_V3_VERSION,
+    MIGRATION_V4_NAME,
+    MIGRATION_V4_VERSION,
 )
 from src.core.database.connection import DatabaseError, DatabaseManager
 
@@ -154,8 +156,25 @@ MIGRATION_V3 = Migration(
     """,
 )
 
+# V4: Cached .pklz track name lists for instant catalog inspection
+MIGRATION_V4 = Migration(
+    version=MIGRATION_V4_VERSION,
+    name=MIGRATION_V4_NAME,
+    up_sql="""
+    CREATE TABLE IF NOT EXISTS pklz_track_cache (
+        catalog_id INTEGER PRIMARY KEY,
+        track_names_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+        FOREIGN KEY (catalog_id) REFERENCES pklz_catalog(id) ON DELETE CASCADE
+    );
+    """,
+    down_sql="""
+    DROP TABLE IF EXISTS pklz_track_cache;
+    """,
+)
+
 ALL_MIGRATIONS: tuple[Migration, ...] = (
-    MIGRATION_V1, MIGRATION_V2, MIGRATION_V3)
+    MIGRATION_V1, MIGRATION_V2, MIGRATION_V3, MIGRATION_V4)
 
 
 def _split_sql_statements(sql: str) -> list[str]:

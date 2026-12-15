@@ -179,6 +179,7 @@ def test_asterismo_spec_hidden_imports_and_excludes() -> None:
         "src.core.process.env_utils",
         "src.ui.strings",
         "src.ui.components.log_console",
+        "src.ui.workers.candidate_worker",
         "src.ui.workers.lifecycle",
     )
     for mod in required_internal:

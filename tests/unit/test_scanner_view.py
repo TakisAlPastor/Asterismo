@@ -48,6 +48,7 @@ def _create_mock_repos(tmp_path: Path):
 
     settings = AppSettings(paths=WorkspacePaths.default(tmp_path))
     mock_settings_repo.load.return_value = settings
+    mock_candidate_repo.get_match_counts_by_candidate.return_value = {}
 
     return (
         mock_candidate_repo,
@@ -393,3 +394,110 @@ def test_scanner_view_displays_bare_filename_for_windows_authored_track_on_posix
     assert view._matches_table.rowCount() == 1
     assert view._matches_table.item(0, 1).text() == "win_track.mp3"
     assert view._matches_table.item(0, 1).toolTip() == r"C:\Users\demo\Music\win_track.mp3"
+
+
+def test_scanner_view_filter_uses_single_group_by_count_and_candidate_completed_skips_disk_walk(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    """Verify _apply_candidate_filter performs zero N+1 get_matches_for_candidate calls and _on_candidate_completed skips disk walk."""
+    cand_repo, cat_repo, matcher_service, reconciler, settings_repo = _create_mock_repos(tmp_path)
+    c1 = ScanCandidateRecord(
+        id=1,
+        file_path=tmp_path / "alpha.mp3",
+        file_name="alpha.mp3",
+        relative_path="alpha.mp3",
+        file_size_bytes=100,
+        status=ScanCandidateStatus.SCANNED,
+    )
+    c2 = ScanCandidateRecord(
+        id=2,
+        file_path=tmp_path / "beta.mp3",
+        file_name="beta.mp3",
+        relative_path="beta.mp3",
+        file_size_bytes=200,
+        status=ScanCandidateStatus.PENDING,
+    )
+    cand_repo.list_candidates.return_value = [c1, c2]
+    cand_repo.get_match_counts_by_candidate.return_value = {1: 3}
+    cat_repo.list_entries.return_value = []
+
+    view = ScannerView(
+        candidate_repo=cand_repo,
+        catalog_repo=cat_repo,
+        matcher_service=matcher_service,
+        reconciler=reconciler,
+        settings_repo=settings_repo,
+    )
+    try:
+        # Table populated from single GROUP BY count dict without per-row match queries
+        assert view._cand_table.rowCount() == 2
+        assert view._cand_table.item(0, 6).text() == "3"
+        assert view._cand_table.item(1, 6).text() == "0"
+        cand_repo.get_matches_for_candidate.assert_not_called()
+
+        # Filtering by text also performs zero SQLite queries
+        cand_repo.get_match_counts_by_candidate.reset_mock()
+        view._apply_candidate_filter("alpha")
+        assert view._cand_table.rowCount() == 1
+        assert view._cand_table.item(0, 6).text() == "3"
+        cand_repo.get_matches_for_candidate.assert_not_called()
+        cand_repo.get_match_counts_by_candidate.assert_not_called()
+
+        # _on_candidate_completed refreshes from SQLite only without invoking reconciler
+        reconciler.reconcile_directory.reset_mock()
+        view._on_candidate_completed(object())
+        reconciler.reconcile_directory.assert_not_called()
+        assert cand_repo.get_match_counts_by_candidate.called
+    finally:
+        view.shutdown_worker(timeout_ms=2000)
+
+
+def test_candidate_reconcile_worker_runs_async_with_probe_durations_false(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    """Verify CandidateReconcileWorker invokes reconciler with probe_durations=False and handles missing dirs safely."""
+    from src.core.matcher.candidate_reconciler import CandidateReconciliationResult
+    from src.ui.workers.candidate_worker import CandidateReconcileWorker
+
+    mock_reconciler = create_autospec(CandidateReconciler, instance=True)
+    expected = CandidateReconciliationResult(
+        discovered_files=2,
+        new_candidates=2,
+        updated_candidates=0,
+        missing_candidates=0,
+        total_candidates=2,
+    )
+    mock_reconciler.reconcile_directory.return_value = expected
+
+    input_dir = tmp_path / "input_audio"
+    input_dir.mkdir()
+
+    worker = CandidateReconcileWorker(reconciler=mock_reconciler, input_dir=input_dir)
+    completed: list[object] = []
+    finished: list[bool] = []
+    worker.reconciliation_completed.connect(completed.append)
+    worker.finished.connect(lambda: finished.append(True))
+
+    worker.run()
+    mock_reconciler.reconcile_directory.assert_called_once()
+    call_args, call_kwargs = mock_reconciler.reconcile_directory.call_args
+    assert call_args == (input_dir,)
+    assert call_kwargs["probe_durations"] is False
+    assert isinstance(call_kwargs["cancel_event"], threading.Event)
+    assert completed == [expected]
+    assert finished == [True]
+
+    # Missing directory is a safe no-op
+    mock_reconciler.reconcile_directory.reset_mock()
+    completed.clear()
+    finished.clear()
+    worker_missing = CandidateReconcileWorker(
+        reconciler=mock_reconciler,
+        input_dir=tmp_path / "does_not_exist",
+    )
+    worker_missing.reconciliation_completed.connect(completed.append)
+    worker_missing.finished.connect(lambda: finished.append(True))
+    worker_missing.run()
+    mock_reconciler.reconcile_directory.assert_not_called()
+    assert completed == [None]
+    assert finished == [True]

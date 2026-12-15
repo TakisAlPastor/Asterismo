@@ -289,6 +289,7 @@ def test_main_window_cross_view_signal_wiring(qapp: QApplication, tmp_path: Path
 
     candidate_repo = create_autospec(CandidateRepository, instance=True)
     candidate_repo.list_candidates.return_value = []
+    candidate_repo.get_match_counts_by_candidate.return_value = {}
     catalog_repo = create_autospec(CatalogRepository, instance=True)
     catalog_repo.list_entries.return_value = []
     matcher_service = create_autospec(LocalMatcherService, instance=True)
@@ -371,3 +372,125 @@ def test_finalize_finished_qthread_waits_before_delete_later(qapp: QApplication)
     thread.deleteLater()
     qapp.sendPostedEvents()
     qapp.processEvents()
+
+
+def test_main_window_close_shuts_down_multi_worker_catalog_and_scanner_views_boundedly(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    """Verify MainWindow.closeEvent cancels and shuts down both track-loader and candidate-reconciler workers within budget."""
+    from src.core.config.models import PklzCatalogEntry
+    from src.core.fingerprinter.catalog_service import CatalogService
+    from src.ui.views.scanner_view import ScannerView
+
+    input_dir = tmp_path / "input"
+    input_dir.mkdir()
+    db_file = tmp_path / "slow_db.pklz"
+    db_file.write_bytes(b"PKLZ")
+
+    settings_repo = create_autospec(SettingsRepository, instance=True)
+    settings_repo.load.return_value = AppSettings(
+        paths=replace(WorkspacePaths.default(tmp_path), input_dir=input_dir)
+    )
+    secrets_store = create_autospec(SecretsStore, instance=True)
+    secrets_store.load.return_value = SecretCredentials()
+
+    track_started = threading.Event()
+    track_release = threading.Event()
+    reconcile_started = threading.Event()
+    reconcile_release = threading.Event()
+
+    catalog_service = create_autospec(CatalogService, instance=True)
+    catalog_service.list_catalog.return_value = [
+        PklzCatalogEntry(
+            id=1,
+            file_path=db_file,
+            file_name=db_file.name,
+            prefix_label="slow",
+            batch_index=1,
+            track_count=1,
+            total_hashes=10,
+            file_size_bytes=4,
+            sha256_hash="sha",
+        )
+    ]
+    catalog_service.get_catalog_summary.return_value = {
+        "total_databases": 1,
+        "total_tracks": 1,
+        "total_hashes": 10,
+        "total_size_bytes": 4,
+    }
+    catalog_service.get_cached_database_track_names.return_value = None
+
+    def _slow_tracks(_path: Path) -> list[str]:
+        track_started.set()
+        track_release.wait(timeout=3.0)
+        return ["T1"]
+
+    catalog_service.get_database_track_names.side_effect = _slow_tracks
+
+    candidate_repo = create_autospec(CandidateRepository, instance=True)
+    candidate_repo.list_candidates.return_value = []
+    candidate_repo.get_match_counts_by_candidate.return_value = {}
+    catalog_repo = create_autospec(CatalogRepository, instance=True)
+    catalog_repo.list_entries.return_value = []
+    matcher_service = create_autospec(LocalMatcherService, instance=True)
+
+    reconciler = create_autospec(CandidateReconciler, instance=True)
+
+    def _slow_reconcile(*_args: object, **_kwargs: object) -> None:
+        reconcile_started.set()
+        reconcile_release.wait(timeout=3.0)
+        return None
+
+    reconciler.reconcile_directory.side_effect = _slow_reconcile
+
+    real_scanner_view = ScannerView(
+        candidate_repo=candidate_repo,
+        catalog_repo=catalog_repo,
+        matcher_service=matcher_service,
+        reconciler=reconciler,
+        settings_repo=settings_repo,
+    )
+    window = MainWindow(
+        base_dir=tmp_path,
+        settings_repo=settings_repo,
+        secrets_store=secrets_store,
+        doctor_service=create_autospec(DependencyDoctorService, instance=True),
+        process_runner=SilentProcessRunner(),
+        catalog_service=catalog_service,
+        scanner_view=real_scanner_view,
+    )
+
+    try:
+        # Trigger track loader in catalog view; scanner reconciliation already started on init
+        assert reconcile_started.wait(timeout=2.0)
+        assert window.catalog_view is not None
+        item = window.catalog_view._tree_widget.topLevelItem(0)
+        window.catalog_view._tree_widget.setCurrentItem(item)
+        qapp.processEvents()
+        assert track_started.wait(timeout=2.0)
+
+        # Release both workers slightly after close begins so they exit cooperatively
+        def _release_soon() -> None:
+            time.sleep(0.05)
+            track_release.set()
+            reconcile_release.set()
+
+        releaser = threading.Thread(target=_release_soon)
+        releaser.start()
+
+        close_ev = QCloseEvent()
+        start_t = time.monotonic()
+        window.closeEvent(close_ev)
+        elapsed_ms = (time.monotonic() - start_t) * 1000.0
+        releaser.join(timeout=2.0)
+
+        assert close_ev.isAccepted()
+        assert elapsed_ms < WORKER_SHUTDOWN_TIMEOUT_MS
+        assert window.catalog_view._shutting_down is True
+        assert window.catalog_view._track_thread is None
+        assert real_scanner_view._shutting_down is True
+        assert real_scanner_view._reconcile_thread is None
+    finally:
+        track_release.set()
+        reconcile_release.set()

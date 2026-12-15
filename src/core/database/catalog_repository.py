@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import json
 import sqlite3
 from typing import Sequence
 
@@ -108,6 +109,42 @@ class CatalogRepository:
         sql = f"DELETE FROM pklz_catalog WHERE file_path IN ({placeholders});"
         cursor = self._db.execute(sql, tuple(resolved_paths))
         return cursor.rowcount
+
+    def upsert_track_cache(
+        self,
+        catalog_id: int,
+        track_names: Sequence[str],
+    ) -> None:
+        """Insert or update the cached track name list for a pklz_catalog row."""
+        payload = json.dumps([str(n) for n in track_names], ensure_ascii=False)
+        sql = """
+        INSERT INTO pklz_track_cache (catalog_id, track_names_json, updated_at)
+        VALUES (?, ?, datetime('now'))
+        ON CONFLICT(catalog_id) DO UPDATE SET
+            track_names_json = excluded.track_names_json,
+            updated_at = excluded.updated_at;
+        """
+        self._db.execute(sql, (catalog_id, payload))
+
+    def get_track_cache(self, file_path: Path) -> tuple[int, list[str]] | None:
+        """Fetch (file_size_bytes, track_names) from SQLite cache for file_path, or None."""
+        resolved_path = str(file_path.resolve())
+        sql = """
+        SELECT c.file_size_bytes, t.track_names_json
+        FROM pklz_catalog c
+        INNER JOIN pklz_track_cache t ON t.catalog_id = c.id
+        WHERE c.file_path = ?;
+        """
+        row = self._db.query_one(sql, (resolved_path,))
+        if row is None:
+            return None
+        try:
+            parsed = json.loads(str(row["track_names_json"]))
+        except json.JSONDecodeError:
+            return None
+        if not isinstance(parsed, list):
+            return None
+        return int(row["file_size_bytes"]), [str(n) for n in parsed]
 
     # ------------------- Private Row Mapping Helpers -------------------
 

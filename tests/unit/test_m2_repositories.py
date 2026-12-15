@@ -350,8 +350,10 @@ def test_repositories_sql_injection_prevented(
 
 
 def test_migration_v3_apply_and_rollback_to_v2(in_memory_db: DatabaseManager) -> None:
-    """Verify applying all migrations including V3, creating scan tables, and rollback to V2."""
-    manager = MigrationManager(in_memory_db, migrations=ALL_MIGRATIONS)
+    """Verify applying V1-V3 migrations, creating scan tables, and rollback to V2."""
+    manager = MigrationManager(
+        in_memory_db, migrations=(MIGRATION_V1, MIGRATION_V2, MIGRATION_V3)
+    )
     applied = manager.apply_all()
     assert applied == 3
     assert manager.current_version() == MIGRATION_V3_VERSION
@@ -375,6 +377,46 @@ def test_migration_v3_apply_and_rollback_to_v2(in_memory_db: DatabaseManager) ->
             (table_name,),
         )
         assert row is not None and row["cnt"] == 0, f"Table {table_name} was not dropped"
+
+
+def test_catalog_repository_track_cache_upsert_get_and_cascade(
+    in_memory_db: DatabaseManager, tmp_path: Path
+) -> None:
+    """Verify upsert_track_cache / get_track_cache roundtrip, update, and ON DELETE CASCADE."""
+    MigrationManager(in_memory_db, migrations=ALL_MIGRATIONS).apply_all()
+    repo = CatalogRepository(in_memory_db)
+
+    pklz_file = tmp_path / "databases" / "pack-1.pklz"
+    assert repo.get_track_cache(pklz_file) is None
+
+    entry = repo.upsert_entry(
+        file_path=pklz_file,
+        prefix_label="pack",
+        batch_index=1,
+        track_count=2,
+        total_hashes=100,
+        file_size_bytes=4096,
+        sha256_hash="sha1",
+    )
+    assert repo.get_track_cache(pklz_file) is None
+
+    repo.upsert_track_cache(entry.id, ["Track Alpha.mp3", "Canción Beta.flac"])
+    cached = repo.get_track_cache(pklz_file)
+    assert cached == (4096, ["Track Alpha.mp3", "Canción Beta.flac"])
+
+    # Update replaces cached list in place
+    repo.upsert_track_cache(entry.id, ["Updated Track.wav"])
+    assert repo.get_track_cache(pklz_file) == (4096, ["Updated Track.wav"])
+
+    # Deleting catalog entry cascades to pklz_track_cache
+    assert repo.delete_by_path(pklz_file) is True
+    assert repo.get_track_cache(pklz_file) is None
+    orphan_row = in_memory_db.query_one(
+        "SELECT count(*) AS cnt FROM pklz_track_cache WHERE catalog_id = ?;",
+        (entry.id,),
+    )
+    assert orphan_row is not None
+    assert orphan_row["cnt"] == 0
 
 
 def test_harvest_repository_upsert_items_batch_atomic_and_rollback(

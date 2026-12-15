@@ -535,7 +535,8 @@ class TestPklzConsumerGracefulRejection:
         db = DatabaseManager(MEMORY_DB_TARGET)
         try:
             MigrationManager(db, migrations=ALL_MIGRATIONS).apply_all()
-            catalog_service = CatalogService(catalog_repo=CatalogRepository(db))
+            catalog_repo = CatalogRepository(db)
+            catalog_service = CatalogService(catalog_repo=catalog_repo)
 
             with caplog.at_level(logging.WARNING):
                 with patch("os.system", side_effect=AssertionError("os.system executed")):
@@ -548,10 +549,17 @@ class TestPklzConsumerGracefulRejection:
             assert len(entries) == 1
             assert entries[0].file_path.resolve() == valid_pklz.resolve()
             assert any("malicious_pack-1.pklz" in rec.message for rec in caplog.records)
+            # Valid database has cached track names; crafted archive has no cache row
+            assert catalog_repo.get_track_cache(valid_pklz) == (
+                valid_pklz.stat().st_size,
+                ["Track Alpha", "Track Beta"],
+            )
+            assert catalog_repo.get_track_cache(bad_pklz) is None
 
             with patch("os.system", side_effect=AssertionError("os.system executed")):
                 with pytest.raises(CatalogServiceError, match="Disallowed pickle global"):
                     catalog_service.get_database_track_names(bad_pklz)
+            assert catalog_repo.get_track_cache(bad_pklz) is None
         finally:
             db.close()
 

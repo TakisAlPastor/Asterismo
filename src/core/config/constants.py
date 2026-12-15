@@ -47,6 +47,8 @@ MIGRATION_V2_VERSION: int = 2
 MIGRATION_V2_NAME: str = "002_milestone2_harvester_and_catalog"
 MIGRATION_V3_VERSION: int = 3
 MIGRATION_V3_NAME: str = "003_scan_candidates_and_matches"
+MIGRATION_V4_VERSION: int = 4
+MIGRATION_V4_NAME: str = "004_pklz_track_cache"
 
 # Local Matcher & Candidate Scanning Constants
 LOCAL_MATCH_MIN_HASH_THRESHOLD: int = 5
