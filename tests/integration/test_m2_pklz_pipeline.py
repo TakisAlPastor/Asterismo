@@ -251,3 +251,66 @@ def test_real_audio_read_under_simulated_frozen_linux_sanitizes_ld_library_path(
     assert captured_envs[0] is not None
     assert "LD_LIBRARY_PATH" not in captured_envs[0]
     assert captured_envs[0].get("PYINSTALLER_RESET_ENVIRONMENT") == "1"
+
+
+def test_real_parallel_inprocess_and_zero_reload_multipart_stats(
+    tmp_path: Path,
+    test_db_manager: DatabaseManager,
+    require_ffmpeg: None,
+) -> None:
+    """Verify real parallel in-process small-batch build and single-write multipart stats."""
+    locator = BinaryLocator()
+    runner = SilentProcessRunner()
+    catalog_repo = CatalogRepository(test_db_manager)
+    builder = FingerprintBuilderService(
+        runner=runner,
+        locator=locator,
+        catalog_repo=catalog_repo,
+    )
+
+    audio_dir = tmp_path / "parallel_audio"
+    audio_dir.mkdir()
+    valid_tracks = [
+        _create_synthetic_wav(
+            audio_dir / f"track_{i}.wav", duration_sec=2.5, freq_hz=350.0 + i * 120.0
+        )
+        for i in range(4)
+    ]
+    corrupt_track = audio_dir / "track_9_corrupt.wav"
+    corrupt_track.write_bytes(b"NOT_A_VALID_WAV")
+
+    # 1. Parallel small-batch in-process (5 files < 16 with worker_count=2)
+    out_dir = tmp_path / "inproc_out"
+    results = builder.build_batches(
+        audio_files=[*valid_tracks, corrupt_track],
+        output_dir=out_dir,
+        archive_prefix="@ParallelPack",
+        batch_size=10,
+        worker_count=2,
+    )
+    assert len(results) == 1
+    res = results[0]
+    assert res.pklz_path.read_bytes()[:2] == b"\x1f\x8b"
+    assert res.stats.track_count == 4
+    assert res.stats.total_hashes > 0
+    assert res.stats.track_names == tuple(t.name for t in valid_tracks)
+    assert res.unreadable_files == (corrupt_track,)
+
+    # 2. Real multi-part subprocess with uncompressed intermediates & ASTERISMO_PKLZ_STATS
+    mp_pklz = tmp_path / "mp_out" / "real_multipart.pklz"
+    mp_work = tmp_path / "mp_work"
+    built_path, unreadable, mp_stats = builder._build_batch_subprocess_with_stats(
+        audio_files=valid_tracks,
+        output_pklz=mp_pklz,
+        work_dir=mp_work,
+        parts=2,
+    )
+    assert built_path == mp_pklz
+    assert built_path.read_bytes()[:2] == b"\x1f\x8b"
+    assert unreadable == []
+    assert mp_stats.track_count == 4
+    assert mp_stats.total_hashes > 0
+    assert sorted(mp_stats.track_names) == sorted(t.name for t in valid_tracks)
+    assert all("/" not in name and "\\" not in name for name in mp_stats.track_names)
+    assert list(mp_work.glob("*.part*")) == []
+

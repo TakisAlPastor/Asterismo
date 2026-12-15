@@ -615,3 +615,154 @@ class TestPklzConsumerGracefulRejection:
             assert any("crafted_db.pklz" in rec.message for rec in caplog.records)
         finally:
             db.close()
+
+
+class TestFastGzipAndRawIntermediatePklz:
+    """Verify fast gzip level-2 default, compresslevel=0 raw intermediates, and vectorized counts."""
+
+    def test_save_defaults_to_gzip_compresslevel_2_and_is_standard_gzip(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        ensure_audfprint_importable()
+        import hash_table as bare_hash_table  # type: ignore[import-not-found]
+        from src.core.config.constants import PKLZ_DEFAULT_COMPRESSLEVEL
+
+        assert PKLZ_DEFAULT_COMPRESSLEVEL == 2
+
+        ht = _make_populated_hash_table(bare_hash_table)
+        pklz_path = tmp_path / "fast_default.pklz"
+        captured_kwargs: list[dict[str, object]] = []
+        real_gzip_open = bare_hash_table.gzip.open
+
+        def tracking_gzip_open(*args, **kwargs):
+            captured_kwargs.append(dict(kwargs))
+            return real_gzip_open(*args, **kwargs)
+
+        with patch.object(bare_hash_table.gzip, "open", side_effect=tracking_gzip_open):
+            ht.save(str(pklz_path))
+
+        assert len(captured_kwargs) == 1
+        assert captured_kwargs[0].get("compresslevel") == 2
+        raw_bytes = pklz_path.read_bytes()
+        assert raw_bytes[:2] == b"\x1f\x8b"
+
+        # Must remain readable by standard gzip.open and HashTable.load_pkl
+        with gzip.open(pklz_path, "rb") as gz_fh:
+            assert len(gz_fh.read()) > 0
+        reloaded = bare_hash_table.HashTable(str(pklz_path))
+        assert reloaded.names == ht.names
+        assert np.array_equal(reloaded.table, ht.table)
+
+    def test_save_compresslevel_zero_writes_raw_pickle_and_closes_handle(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        ensure_audfprint_importable()
+        import builtins
+        import hash_table as bare_hash_table  # type: ignore[import-not-found]
+
+        ht = _make_populated_hash_table(bare_hash_table)
+        raw_path = tmp_path / "intermediate.part1.pklz"
+        opened_raw_handles: list[object] = []
+        real_open = builtins.open
+
+        def tracking_open(file, mode="r", *args, **kwargs):
+            fh = real_open(file, mode, *args, **kwargs)
+            if Path(str(file)) == raw_path and "b" in mode:
+                opened_raw_handles.append(fh)
+            return fh
+
+        with patch("builtins.open", side_effect=tracking_open):
+            ht.save(str(raw_path), compresslevel=0)
+
+        assert len(opened_raw_handles) == 1
+        assert opened_raw_handles[0].closed is True
+        assert raw_path.read_bytes()[:2] != b"\x1f\x8b"
+
+        # Auto-detection loads raw uncompressed pickle and closes its handle
+        reloaded = bare_hash_table.HashTable(hashbits=4, depth=2, maxtime=64)
+        with patch("builtins.open", side_effect=tracking_open):
+            reloaded.load_pkl(str(raw_path))
+
+        assert len(opened_raw_handles) >= 2
+        assert all(fh.closed is True for fh in opened_raw_handles)
+        assert reloaded.names == ht.names
+        assert np.array_equal(reloaded.table, ht.table)
+        assert np.array_equal(reloaded.counts, ht.counts)
+
+        # Failure path during raw save still closes handle
+        fail_raw = tmp_path / "fail_raw.pklz"
+        fail_handles: list[object] = []
+
+        def tracking_fail_open(file, mode="r", *args, **kwargs):
+            fh = real_open(file, mode, *args, **kwargs)
+            if Path(str(file)) == fail_raw and "b" in mode:
+                fail_handles.append(fh)
+            return fh
+
+        with patch("builtins.open", side_effect=tracking_fail_open):
+            with patch.object(bare_hash_table.pickle, "dump", side_effect=RuntimeError("raw boom")):
+                with pytest.raises(RuntimeError, match="raw boom"):
+                    ht.save(str(fail_raw), compresslevel=0)
+
+        assert len(fail_handles) == 1
+        assert fail_handles[0].closed is True
+
+    def test_load_pkl_raw_uncompressed_enforces_allowlist_and_closes_handle(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        ensure_audfprint_importable()
+        import builtins
+        import hash_table as bare_hash_table  # type: ignore[import-not-found]
+
+        raw_bad = tmp_path / "crafted_raw.pklz"
+        raw_bad.write_bytes(_global_reduce_payload("os", "system"))
+        assert raw_bad.read_bytes()[:2] != b"\x1f\x8b"
+
+        opened_handles: list[object] = []
+        real_open = builtins.open
+
+        def tracking_open(file, mode="r", *args, **kwargs):
+            fh = real_open(file, mode, *args, **kwargs)
+            if Path(str(file)) == raw_bad and "b" in mode:
+                opened_handles.append(fh)
+            return fh
+
+        ht = bare_hash_table.HashTable(hashbits=4, depth=2, maxtime=64)
+        with patch("os.system", side_effect=AssertionError("os.system executed")):
+            with patch("builtins.open", side_effect=tracking_open):
+                with pytest.raises(pickle.UnpicklingError, match="Disallowed pickle global"):
+                    ht.load_pkl(str(raw_bad))
+
+        assert len(opened_handles) >= 1
+        assert all(fh.closed is True for fh in opened_handles)
+        raw_bad.unlink()
+        assert not raw_bad.exists()
+
+    def test_hashtable_save_load_and_retrieve_use_vectorized_np_sum(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        ensure_audfprint_importable()
+        import builtins
+        import hash_table as bare_hash_table  # type: ignore[import-not-found]
+
+        real_sum = builtins.sum
+
+        def _forbid_ndarray_python_sum(iterable, *args, **kwargs):
+            if isinstance(iterable, np.ndarray):
+                raise AssertionError("Pure-Python sum() must not be called on NumPy arrays")
+            return real_sum(iterable, *args, **kwargs)
+
+        ht = _make_populated_hash_table(bare_hash_table)
+        pklz_path = tmp_path / "vectorized.pklz"
+
+        with patch.object(bare_hash_table, "sum", side_effect=_forbid_ndarray_python_sum, create=True):
+            ht.save(str(pklz_path))
+            loaded = bare_hash_table.HashTable(str(pklz_path))
+            pairs = loaded.retrieve("Track Alpha")
+
+        assert len(pairs) == 3
+

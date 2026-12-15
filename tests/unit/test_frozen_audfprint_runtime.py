@@ -185,3 +185,137 @@ class TestAudfprintMatchProcessInfo:
         rss, usrtime = audfprint_match.process_info()
         assert isinstance(rss, int) and rss > 0
         assert isinstance(usrtime, (int, float)) and usrtime >= 0.0
+
+
+class TestAudfprintOptimizationPatches:
+    """Verify audfprint.py flags/stats output, audio_read process tracking, and integrity markers."""
+
+    def test_audfprint_cli_compress_level_basename_only_and_stats_marker(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        import json
+        import numpy as np
+
+        audfprint, audfprint_analyze, _, _, hash_table = _import_audfprint_modules()
+
+        raw_part = tmp_path / "part1.pklz"
+        merged_out = tmp_path / "merged.pklz"
+
+        def _fake_ingest(self_analyzer, ht, filename):
+            hashes = np.array([[10, 100], [20, 200]], dtype=np.int32)
+            ht.store(filename, hashes)
+            self_analyzer.soundfiletotaldur += 2.0
+            self_analyzer.soundfilecount += 1
+            return 2.0, len(hashes)
+
+        win_track = r"C:\Users\demo\Music\win_song.mp3"
+        posix_track = "/tmp/music/posix_song.wav"
+
+        with patch.object(audfprint_analyze.Analyzer, "ingest", _fake_ingest):
+            audfprint.main(
+                [
+                    "audfprint.py",
+                    "new",
+                    "--compress-level",
+                    "0",
+                    "--basename-only",
+                    "--dbase",
+                    str(raw_part),
+                    win_track,
+                    posix_track,
+                ]
+            )
+
+        out = capsys.readouterr().out
+        assert raw_part.is_file()
+        assert raw_part.read_bytes()[:2] != b"\x1f\x8b"
+
+        stats_lines = [
+            line for line in out.splitlines() if line.startswith("ASTERISMO_PKLZ_STATS ")
+        ]
+        assert len(stats_lines) == 1
+        stats_payload = json.loads(stats_lines[0].split(" ", 1)[1])
+        assert stats_payload["track_count"] == 2
+        assert stats_payload["total_hashes"] == 4
+        assert stats_payload["stored_hashes"] == 4
+        assert stats_payload["sample_rate"] == 11025
+        assert stats_payload["hashbits"] == 20
+        assert stats_payload["bucketsize"] == 100
+        assert stats_payload["maxtime"] == 16384
+        assert stats_payload["track_names"] == ["win_song.mp3", "posix_song.wav"]
+
+        loaded_part = hash_table.HashTable(str(raw_part))
+        assert loaded_part.names == ["win_song.mp3", "posix_song.wav"]
+
+        # Merge raw part into level-2 gzip final .pklz
+        audfprint.main(
+            [
+                "audfprint.py",
+                "newmerge",
+                "--compress-level",
+                "2",
+                "--basename-only",
+                "--dbase",
+                str(merged_out),
+                str(raw_part),
+            ]
+        )
+
+        merge_out = capsys.readouterr().out
+        assert merged_out.is_file()
+        assert merged_out.read_bytes()[:2] == b"\x1f\x8b"
+        merge_stats_lines = [
+            line for line in merge_out.splitlines() if line.startswith("ASTERISMO_PKLZ_STATS ")
+        ]
+        assert len(merge_stats_lines) == 1
+        merge_payload = json.loads(merge_stats_lines[0].split(" ", 1)[1])
+        assert merge_payload["track_count"] == 2
+        assert merge_payload["total_hashes"] == 4
+        assert merge_payload["track_names"] == ["win_song.mp3", "posix_song.wav"]
+
+    def test_audio_read_terminate_active_ffmpeg_processes_kills_inflight_decoders(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        _, _, _, audio_read, _ = _import_audfprint_modules()
+        dummy_audio = tmp_path / "live.wav"
+        dummy_audio.write_bytes(b"RIFF0000WAVE")
+
+        stderr_payload = (
+            b"Input #0, wav, from '/tmp/live.wav':\n"
+            b"  Duration: 00:00:03.00, bitrate: 176 kb/s\n"
+            b"  Stream #0:0: Audio: pcm_s16le, 11025 Hz, mono, s16, 176 kb/s\n"
+        )
+        mock_proc = MagicMock()
+        mock_proc.stdout = io.BytesIO(b"")
+        mock_proc.stderr = io.BytesIO(stderr_payload)
+        mock_proc.stdin = None
+        mock_proc.returncode = None
+        mock_proc.poll.return_value = None
+
+        with patch.object(audio_read.subprocess, "Popen", return_value=mock_proc):
+            f = audio_read.FFmpegAudioFile(str(dummy_audio), channels=1, sample_rate=11025)
+            try:
+                audio_read.terminate_active_ffmpeg_processes()
+                assert mock_proc.kill.called or mock_proc.terminate.called
+            finally:
+                mock_proc.returncode = 0
+                f.close()
+
+        # After close, subsequent terminate call must not touch already-closed process
+        mock_proc.kill.reset_mock()
+        mock_proc.terminate.reset_mock()
+        audio_read.terminate_active_ffmpeg_processes()
+        mock_proc.kill.assert_not_called()
+        mock_proc.terminate.assert_not_called()
+
+    def test_audfprint_integrity_markers_remain_intact(self) -> None:
+        from src.core.config.constants import AUDFPRINT_INTEGRITY_MARKERS
+
+        audfprint_dir = ensure_audfprint_importable()
+        for filename, marker in AUDFPRINT_INTEGRITY_MARKERS.items():
+            content = (audfprint_dir / filename).read_text(encoding="utf-8")
+            assert marker in content, f"Missing integrity marker {marker!r} in {filename}"
+

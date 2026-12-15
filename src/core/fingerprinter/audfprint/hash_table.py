@@ -32,10 +32,12 @@ try:
     from src.core.config.constants import (
         NUMPY_CORE_LEGACY_PREFIX,
         NUMPY_CORE_MODERN_PREFIX,
+        PKLZ_DEFAULT_COMPRESSLEVEL,
     )
 except ImportError:  # Standalone vendored audfprint subprocess fallback
     NUMPY_CORE_LEGACY_PREFIX = "numpy.core"
     NUMPY_CORE_MODERN_PREFIX = "numpy._core"
+    PKLZ_DEFAULT_COMPRESSLEVEL = 2
 
 _HAS_NUMPY_MODERN_CORE = hasattr(np, "_core")
 
@@ -261,7 +263,7 @@ class HashTable(object):
         hits.resize((nhits, 4))
         return hits
 
-    def save(self, name, params=None, file_object=None):
+    def save(self, name, params=None, file_object=None, compresslevel=PKLZ_DEFAULT_COMPRESSLEVEL):
         """ Save hash table to file <name>,
             including optional addition params
         """
@@ -271,13 +273,16 @@ class HashTable(object):
                 self.params[key] = params[key]
         if file_object is not None:
             pickle.dump(self, file_object, pickle.HIGHEST_PROTOCOL)
+        elif compresslevel == 0:
+            with open(name, 'wb') as f:
+                pickle.dump(self, f, pickle.HIGHEST_PROTOCOL)
         else:
-            with gzip.open(name, 'wb') as f:
+            with gzip.open(name, 'wb', compresslevel=compresslevel) as f:
                 pickle.dump(self, f, pickle.HIGHEST_PROTOCOL)
         self.dirty = False
-        nhashes = sum(self.counts)
+        nhashes = int(np.sum(self.counts))
         # Report the proportion of dropped hashes (overfull table)
-        dropped = nhashes - sum(np.minimum(self.depth, self.counts))
+        dropped = nhashes - int(np.sum(np.minimum(self.depth, self.counts)))
         print("Saved fprints for", sum(n is not None for n in self.names),
               "files (", nhashes, "hashes) to", name,
               "(%.2f%% dropped)" % (100.0 * dropped / max(1, nhashes)))
@@ -289,9 +294,9 @@ class HashTable(object):
             self.load_matlab(name)
         else:
             self.load_pkl(name)
-        nhashes = sum(self.counts)
+        nhashes = int(np.sum(self.counts))
         # Report the proportion of dropped hashes (overfull table)
-        dropped = nhashes - sum(np.minimum(self.depth, self.counts))
+        dropped = nhashes - int(np.sum(np.minimum(self.depth, self.counts)))
         print("Read fprints for", sum(n is not None for n in self.names),
               "files (", nhashes, "hashes) from", name,
               "(%.2f%% dropped)" % (100.0 * dropped / max(1, nhashes)))
@@ -301,8 +306,16 @@ class HashTable(object):
         if file_object is not None:
             temp = _NumpyCoreCompatUnpickler(file_object, **pickle_options).load()
         else:
-            with gzip.open(name, 'rb') as f:
-                temp = _NumpyCoreCompatUnpickler(f, **pickle_options).load()
+            with open(name, 'rb') as raw_f:
+                magic = raw_f.read(2)
+                if magic != b"\x1f\x8b":
+                    raw_f.seek(0)
+                    temp = _NumpyCoreCompatUnpickler(raw_f, **pickle_options).load()
+                else:
+                    temp = None
+            if magic == b"\x1f\x8b":
+                with gzip.open(name, 'rb') as f:
+                    temp = _NumpyCoreCompatUnpickler(f, **pickle_options).load()
         _validate_unpickled_hash_table(temp)
         if temp.ht_version < HT_OLD_COMPAT_VERSION:
             raise ValueError('Version of ' + name + ' is ' + str(temp.ht_version)
@@ -459,7 +472,7 @@ class HashTable(object):
         num_hashes_per_hash = np.sum(
             (self.table >> self.maxtimebits) == (id_ + 1), axis=1)
         hashes_containing_id = np.nonzero(num_hashes_per_hash)[0]
-        timehashpairs = np.zeros((sum(num_hashes_per_hash), 2), dtype=np.int32)
+        timehashpairs = np.zeros((int(np.sum(num_hashes_per_hash)), 2), dtype=np.int32)
         hashes_so_far = 0
         for hash_ in hashes_containing_id:
             entries = self.table[hash_, :self.counts[hash_]]
