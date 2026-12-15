@@ -102,13 +102,16 @@ def shutdown_qthread(
 
 def finalize_finished_qthread(
     thread: QThread | None,
+    worker: QObject | None = None,
     timeout_ms: int = WORKER_SHUTDOWN_TIMEOUT_MS,
 ) -> bool:
-    """Join a finished QThread before scheduling deleteLater() to prevent Windows ~QThread aborts.
+    """Join a finished QThread before scheduling deleteLater() and releasing the worker.
 
     On Windows, ``QThread.finished`` can arrive on the main thread while the OS worker
-    thread is still unwinding its epilogue. Calling ``wait()`` first guarantees the
-    underlying thread has completely exited before ``deleteLater()`` destroys ``QThread``.
+    thread is still unwinding its epilogue and flushing ``DeferredDelete`` events.
+    Holding a reference to ``worker`` until ``thread.wait()`` completes prevents
+    Python/Shiboken from destroying a parentless worker QObject on the main thread
+    while the worker thread is still active.
     """
     if thread is None:
         return True
@@ -121,6 +124,8 @@ def finalize_finished_qthread(
                 thread,
                 timeout_ms,
             )
+            if worker is not None:
+                _DETACHED_THREADS.add((thread, worker))
             return False
         thread.deleteLater()
         return True

@@ -791,7 +791,7 @@ class ScannerView(QWidget):
         worker = self._reconcile_worker
         self._reconcile_worker = None
         self._reconcile_thread = None
-        finalize_finished_qthread(thread)
+        finalize_finished_qthread(thread, worker=worker)
         del worker
 
     @Slot()
@@ -1238,7 +1238,7 @@ class ScannerView(QWidget):
         worker = self._worker
         self._worker = None
         self._worker_thread = None
-        finalize_finished_qthread(thread)
+        finalize_finished_qthread(thread, worker=worker)
         del worker
         self._btn_start_scan.setEnabled(True)
         self._btn_cancel_scan.setEnabled(False)

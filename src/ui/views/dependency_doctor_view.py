@@ -440,9 +440,11 @@ class DependencyDoctorView(QWidget):
     def _on_worker_teardown(self) -> None:
         """Reset worker and thread references once execution terminates."""
         thread = self._worker_thread
+        worker = self._worker
         self._worker = None
         self._worker_thread = None
-        finalize_finished_qthread(thread)
+        finalize_finished_qthread(thread, worker=worker)
+        del worker
         if not self._shutting_down:
             self._progress_bar.setVisible(False)
             self._cancel_download_btn.setVisible(False)

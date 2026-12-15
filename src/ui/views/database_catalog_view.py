@@ -429,7 +429,7 @@ class DatabaseCatalogView(QWidget):
         worker = self._track_worker
         self._track_worker = None
         self._track_thread = None
-        finalize_finished_qthread(thread)
+        finalize_finished_qthread(thread, worker=worker)
         del worker
 
         if not self._shutting_down and self._pending_track_request is not None:
@@ -611,7 +611,7 @@ class DatabaseCatalogView(QWidget):
         worker = self._worker
         self._worker = None
         self._worker_thread = None
-        finalize_finished_qthread(thread)
+        finalize_finished_qthread(thread, worker=worker)
         del worker
         self._reconcile_btn.setEnabled(True)
         self._clean_missing_btn.setEnabled(True)

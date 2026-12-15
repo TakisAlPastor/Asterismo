@@ -374,6 +374,30 @@ def test_finalize_finished_qthread_waits_before_delete_later(qapp: QApplication)
     qapp.processEvents()
 
 
+def test_finalize_finished_qthread_retains_worker_on_wait_timeout(qapp: QApplication) -> None:
+    """Verify finalize_finished_qthread retains (thread, worker) in _DETACHED_THREADS if wait() times out."""
+    from src.ui.workers.lifecycle import finalize_finished_qthread
+
+    thread = QThread()
+    worker = QObject()
+    entry = (thread, worker)
+    try:
+        with (
+            patch.object(thread, "wait", return_value=False),
+            patch.object(thread, "deleteLater") as mock_delete_later,
+        ):
+            assert finalize_finished_qthread(thread, worker=worker, timeout_ms=50) is False
+
+        assert entry in _DETACHED_THREADS
+        mock_delete_later.assert_not_called()
+    finally:
+        _DETACHED_THREADS.discard(entry)
+        worker.deleteLater()
+        thread.deleteLater()
+        qapp.sendPostedEvents()
+        qapp.processEvents()
+
+
 def test_main_window_close_shuts_down_multi_worker_catalog_and_scanner_views_boundedly(
     qapp: QApplication, tmp_path: Path
 ) -> None:
