@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
+import time
 from PySide6.QtCore import Qt, QThread, Signal, Slot
 from PySide6.QtWidgets import (
     QFileDialog,
@@ -36,7 +37,8 @@ from src.ui.theme import (
     LAYOUT_SPACING_STD,
 )
 from src.core.config.constants import WORKER_SHUTDOWN_TIMEOUT_MS
-from src.ui.workers.catalog_worker import CatalogWorker
+from src.ui import strings as ui_strings
+from src.ui.workers.catalog_worker import CatalogTrackLoaderWorker, CatalogWorker
 from src.ui.workers.lifecycle import (
     finalize_finished_qthread,
     is_thread_running,
@@ -74,6 +76,11 @@ class DatabaseCatalogView(QWidget):
         self._settings_repo = settings_repo
         self._worker_thread: QThread | None = None
         self._worker: CatalogWorker | None = None
+        self._track_thread: QThread | None = None
+        self._track_worker: CatalogTrackLoaderWorker | None = None
+        self._track_load_request_id: int = 0
+        self._pending_track_request: tuple[int, Path] | None = None
+        self._shutting_down: bool = False
         self._entries: list[PklzCatalogEntry] = []
 
         self._init_ui()
@@ -318,9 +325,11 @@ class DatabaseCatalogView(QWidget):
 
     @Slot()
     def _on_tree_selection_changed(self) -> None:
-        """Handle tree row selection and load track titles into inspector drawer."""
+        """Handle tree row selection and load track titles via SQLite cache or background QThread."""
         items = self._tree_widget.selectedItems()
         if not items:
+            self._track_load_request_id += 1
+            self._pending_track_request = None
             self._details_title.setText("Database Details & Tracks")
             self._details_path_label.setText(
                 "Select a database from the table to inspect.")
@@ -338,21 +347,95 @@ class DatabaseCatalogView(QWidget):
         self._details_path_label.setText(str(file_path))
 
         if not file_path.is_file():
-            self._tracks_count_label.setText(
-                "Error: Database file not found on disk.")
+            self._track_load_request_id += 1
+            self._pending_track_request = None
+            self._tracks_count_label.setText(ui_strings.CATALOG_TRACKS_FILE_NOT_FOUND)
             self._tracks_list.clear()
             return
 
-        try:
-            track_names = self._service.get_database_track_names(file_path)
-            self._tracks_count_label.setText(
-                f"Registered Tracks: {len(track_names):,}")
-            self._tracks_list.clear()
-            for name in track_names:
-                self._tracks_list.addItem(name)
-        except Exception as exc:
-            self._tracks_count_label.setText(f"Error loading tracks: {exc}")
-            self._tracks_list.clear()
+        cached_names = self._service.get_cached_database_track_names(file_path)
+        if isinstance(cached_names, list):
+            self._track_load_request_id += 1
+            self._pending_track_request = None
+            self._populate_track_list(cached_names)
+            return
+
+        if self._shutting_down:
+            return
+
+        self._track_load_request_id += 1
+        request_id = self._track_load_request_id
+        self._tracks_count_label.setText(ui_strings.CATALOG_LOADING_TRACKS)
+        self._tracks_list.clear()
+
+        if is_thread_running(self._track_thread):
+            # Depth-1 latest-wins queue: never spawn a second concurrent .pklz loader thread
+            self._pending_track_request = (request_id, file_path)
+        else:
+            self._start_track_loader(request_id, file_path)
+
+    def _populate_track_list(self, track_names: list[str]) -> None:
+        """Render track names into the inspector drawer."""
+        self._tracks_count_label.setText(
+            ui_strings.CATALOG_TRACKS_COUNT_FMT.format(count=len(track_names))
+        )
+        self._tracks_list.clear()
+        for name in track_names:
+            self._tracks_list.addItem(name)
+
+    def _start_track_loader(self, request_id: int, file_path: Path) -> None:
+        """Spawn a single background QThread to load uncached track names."""
+        if self._shutting_down:
+            return
+
+        self._track_thread = QThread(self)
+        self._track_worker = CatalogTrackLoaderWorker(
+            catalog_service=self._service,
+            request_id=request_id,
+            file_path=file_path,
+        )
+        self._track_worker.moveToThread(self._track_thread)
+
+        self._track_thread.started.connect(self._track_worker.run)
+        self._track_worker.tracks_loaded.connect(self._on_tracks_loaded)
+        self._track_worker.error_occurred.connect(self._on_tracks_load_error)
+        self._track_worker.finished.connect(self._track_thread.quit)
+        self._track_worker.finished.connect(self._track_worker.deleteLater)
+        self._track_thread.finished.connect(self._on_track_load_teardown)
+
+        self._track_thread.start()
+
+    @Slot(int, list)
+    def _on_tracks_loaded(self, request_id: int, track_names: list[str]) -> None:
+        """Render loaded tracks if the result still matches the latest selection generation."""
+        if self._shutting_down or request_id != self._track_load_request_id:
+            return
+        self._populate_track_list(track_names)
+
+    @Slot(int, str)
+    def _on_tracks_load_error(self, request_id: int, err: str) -> None:
+        """Render localized error message if the failure matches the latest selection generation."""
+        if self._shutting_down or request_id != self._track_load_request_id:
+            return
+        self._tracks_count_label.setText(
+            ui_strings.CATALOG_TRACKS_ERROR_FMT.format(error=err)
+        )
+        self._tracks_list.clear()
+
+    @Slot()
+    def _on_track_load_teardown(self) -> None:
+        """Finalize finished track-loader QThread and launch the latest pending request if any."""
+        thread = self._track_thread
+        worker = self._track_worker
+        self._track_worker = None
+        self._track_thread = None
+        finalize_finished_qthread(thread, worker=worker)
+        del worker
+
+        if not self._shutting_down and self._pending_track_request is not None:
+            pending_req_id, pending_path = self._pending_track_request
+            self._pending_track_request = None
+            self._start_track_loader(pending_req_id, pending_path)
 
     # ------------------- Reconciliation Lifecycle -------------------
 
@@ -366,17 +449,23 @@ class DatabaseCatalogView(QWidget):
             self._dir_input.setText(folder)
 
     def request_cancel(self) -> None:
-        """Request cooperative cancellation of active catalog reconciliation."""
+        """Request cooperative cancellation of active catalog reconciliation and track loading."""
+        self._shutting_down = True
+        self._pending_track_request = None
         if self._worker is not None and is_thread_running(self._worker_thread):
             self._worker.cancel()
+        if self._track_worker is not None and is_thread_running(self._track_thread):
+            self._track_worker.cancel()
 
     def shutdown_worker(self, timeout_ms: int = WORKER_SHUTDOWN_TIMEOUT_MS) -> bool:
-        """Stop active CatalogWorker thread boundedly before window teardown."""
+        """Stop active CatalogWorker and CatalogTrackLoaderWorker threads within shared budget."""
         self.request_cancel()
+        deadline = time.monotonic() + max(0, int(timeout_ms)) / 1000.0
+
         thread = self._worker_thread
         worker = self._worker
 
-        def _disconnect() -> None:
+        def _disconnect_reconcile() -> None:
             if worker is not None:
                 for sig, slot in (
                     (worker.progress_updated, self._on_worker_progress),
@@ -394,15 +483,45 @@ class DatabaseCatalogView(QWidget):
                 except RuntimeError:
                     pass
 
-        stopped = shutdown_qthread(
+        rem_ms = max(0, int((deadline - time.monotonic()) * 1000.0))
+        stopped_reconcile = shutdown_qthread(
             thread,
             worker,
-            timeout_ms=timeout_ms,
-            disconnect_signals=_disconnect,
+            timeout_ms=rem_ms,
+            disconnect_signals=_disconnect_reconcile,
         )
         self._worker = None
         self._worker_thread = None
-        return stopped
+
+        track_thread = self._track_thread
+        track_worker = self._track_worker
+
+        def _disconnect_track() -> None:
+            if track_worker is not None:
+                for sig, slot in (
+                    (track_worker.tracks_loaded, self._on_tracks_loaded),
+                    (track_worker.error_occurred, self._on_tracks_load_error),
+                ):
+                    try:
+                        sig.disconnect(slot)
+                    except RuntimeError:
+                        pass
+            if track_thread is not None:
+                try:
+                    track_thread.finished.disconnect(self._on_track_load_teardown)
+                except RuntimeError:
+                    pass
+
+        rem_ms = max(0, int((deadline - time.monotonic()) * 1000.0))
+        stopped_track = shutdown_qthread(
+            track_thread,
+            track_worker,
+            timeout_ms=rem_ms,
+            disconnect_signals=_disconnect_track,
+        )
+        self._track_worker = None
+        self._track_thread = None
+        return stopped_reconcile and stopped_track
 
     @Slot(str)
     def _on_worker_error(self, err: str) -> None:
@@ -412,7 +531,7 @@ class DatabaseCatalogView(QWidget):
     @Slot()
     def start_reconciliation(self) -> None:
         """Trigger background worker reconciliation of the selected directory."""
-        if is_thread_running(self._worker_thread):
+        if self._shutting_down or is_thread_running(self._worker_thread):
             return
 
         path_str = self._dir_input.text().strip()
@@ -489,9 +608,11 @@ class DatabaseCatalogView(QWidget):
     def _on_worker_teardown(self) -> None:
         """Restore control states after worker thread termination."""
         thread = self._worker_thread
+        worker = self._worker
         self._worker = None
         self._worker_thread = None
-        finalize_finished_qthread(thread)
+        finalize_finished_qthread(thread, worker=worker)
+        del worker
         self._reconcile_btn.setEnabled(True)
         self._clean_missing_btn.setEnabled(True)
         self._browse_btn.setEnabled(True)

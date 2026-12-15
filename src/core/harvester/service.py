@@ -33,6 +33,7 @@ from src.core.config.models import (
 from src.core.database.catalog_repository import CatalogRepository
 from src.core.database.harvest_repository import (
     DuplicateHarvestTaskError,
+    HarvestItemUpsertSpec,
     HarvestRepository,
 )
 from src.core.database.settings_repository import SettingsRepository
@@ -345,11 +346,14 @@ class HarvesterService:
                         total_items=len(discovered_items),
                     )
 
-                    # Deduplicate against existing completed items
+                    # Deduplicate against existing completed items when enabled
                     candidate_keys = [item["item_key"]
                                       for item in discovered_items]
-                    already_fingerprinted = self._harvest_repo.get_fingerprinted_item_keys(
-                        candidate_keys)
+                    if settings.skip_already_fingerprinted:
+                        already_fingerprinted = self._harvest_repo.get_fingerprinted_item_keys(
+                            candidate_keys)
+                    else:
+                        already_fingerprinted = set()
                     items_to_download = [
                         item for item in discovered_items if item["item_key"] not in already_fingerprinted
                     ]
@@ -508,6 +512,10 @@ class HarvesterService:
             )
 
         finally:
+            try:
+                self._crawler.close()
+            except Exception as exc:
+                logger.debug("Error closing web crawler client: %s", exc)
             with self._lock:
                 self._is_running = False
 
@@ -599,6 +607,10 @@ class HarvesterService:
             return batch_results
 
         finally:
+            try:
+                self._crawler.close()
+            except Exception as exc:
+                logger.debug("Error closing web crawler client: %s", exc)
             with self._lock:
                 self._is_running = False
 
@@ -630,8 +642,16 @@ class HarvesterService:
                     "url": task.normalized_url,
                     "duration": None,
                 })
-                self._harvest_repo.upsert_item(
-                    task.id, key, name, task.normalized_url)
+                self._harvest_repo.upsert_items_batch(
+                    [
+                        HarvestItemUpsertSpec(
+                            task_id=task.id,
+                            item_key=key,
+                            title=name,
+                            source_url=task.normalized_url,
+                        )
+                    ]
+                )
                 return items, prefix
 
             # Open directory crawler
@@ -644,6 +664,7 @@ class HarvesterService:
                 if cb.on_progress
                 else None,
             )
+            upsert_specs: list[HarvestItemUpsertSpec] = []
             for file_url, date_str in crawl_results:
                 key = generate_item_key(
                     HarvestSourceType.WEB_DIRECTORY, file_url)
@@ -655,7 +676,15 @@ class HarvesterService:
                     "url": file_url,
                     "duration": None,
                 })
-                self._harvest_repo.upsert_item(task.id, key, title, file_url)
+                upsert_specs.append(
+                    HarvestItemUpsertSpec(
+                        task_id=task.id,
+                        item_key=key,
+                        title=title,
+                        source_url=file_url,
+                    )
+                )
+            self._harvest_repo.upsert_items_batch(upsert_specs)
             return items, prefix
 
         # YtDlp Discovery
@@ -671,6 +700,7 @@ class HarvesterService:
             crawl_results = self._crawler.crawl(
                 start_url=task.normalized_url, cancel_event=self._stop_event)
             if crawl_results:
+                fallback_specs: list[HarvestItemUpsertSpec] = []
                 for file_url, date_str in crawl_results:
                     key = generate_item_key(
                         HarvestSourceType.WEB_DIRECTORY, file_url)
@@ -682,8 +712,15 @@ class HarvesterService:
                         "url": file_url,
                         "duration": None,
                     })
-                    self._harvest_repo.upsert_item(
-                        task.id, key, title, file_url)
+                    fallback_specs.append(
+                        HarvestItemUpsertSpec(
+                            task_id=task.id,
+                            item_key=key,
+                            title=title,
+                            source_url=file_url,
+                        )
+                    )
+                self._harvest_repo.upsert_items_batch(fallback_specs)
                 return items, prefix
             raise exc
 
@@ -695,6 +732,7 @@ class HarvesterService:
 
         raw_entries = info.get("entries")
         entries = raw_entries if isinstance(raw_entries, list) else [info]
+        ytdlp_specs: list[HarvestItemUpsertSpec] = []
 
         for entry in entries:
             if not isinstance(entry, dict):
@@ -718,9 +756,17 @@ class HarvesterService:
                 "url": url,
                 "duration": duration_sec,
             })
-            self._harvest_repo.upsert_item(
-                task.id, item_key, title, url, duration_seconds=duration_sec)
+            ytdlp_specs.append(
+                HarvestItemUpsertSpec(
+                    task_id=task.id,
+                    item_key=item_key,
+                    title=title,
+                    source_url=url,
+                    duration_seconds=duration_sec,
+                )
+            )
 
+        self._harvest_repo.upsert_items_batch(ytdlp_specs)
         return items, prefix
 
     def _download_task_items(

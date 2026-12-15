@@ -474,3 +474,120 @@ def test_ytdlp_adapter_ffmpeg_location_configured_omitted_and_overridable() -> N
     )
     opts_override = adapter_override._build_opts()
     assert opts_override["ffmpeg_location"] == override_path
+
+
+def test_web_crawler_reuses_owned_client_recreates_after_close_and_keeps_external_open(
+    tmp_path: Path,
+) -> None:
+    """Verify WebDirectoryCrawler pools its owned httpx.Client, recreates after close, and never closes external clients."""
+    created_clients: list[MagicMock] = []
+    real_client_cls = httpx.Client
+
+    def _make_mock_client(*args: object, **kwargs: object) -> MagicMock:
+        client = MagicMock(spec=real_client_cls)
+        client.is_closed = False
+
+        def _close() -> None:
+            client.is_closed = True
+
+        client.close.side_effect = _close
+        response = MagicMock()
+        response.text = _APACHE_HTML
+        response.url = "https://example.com/media/music/"
+        response.raise_for_status.return_value = None
+        client.get.return_value = response
+        created_clients.append(client)
+        return client
+
+    with patch("src.core.harvester.web_crawler.httpx.Client", side_effect=_make_mock_client):
+        crawler = WebDirectoryCrawler()
+        crawler.crawl("https://example.com/media/music/", max_depth=0)
+        crawler.crawl("https://example.com/media/music/", max_depth=0)
+
+        # Same owned client reused across consecutive crawl() calls
+        assert len(created_clients) == 1
+        created_clients[0].close.assert_not_called()
+
+        crawler.close()
+        created_clients[0].close.assert_called_once()
+
+        # Subsequent call after close() transparently creates a fresh client
+        crawler.crawl("https://example.com/media/music/", max_depth=0)
+        assert len(created_clients) == 2
+        crawler.close()
+        created_clients[1].close.assert_called_once()
+
+        # Context manager closes owned client on exit
+        with WebDirectoryCrawler() as ctx_crawler:
+            ctx_crawler.crawl("https://example.com/media/music/", max_depth=0)
+        assert len(created_clients) == 3
+        created_clients[2].close.assert_called_once()
+
+    # Externally injected client must NEVER be closed by crawler.close()
+    external_client = MagicMock(spec=httpx.Client)
+    external_client.is_closed = False
+    ext_crawler = WebDirectoryCrawler(http_client=external_client)
+    ext_crawler.close()
+    external_client.close.assert_not_called()
+
+
+def test_web_crawler_bfs_uses_deque() -> None:
+    """Verify WebDirectoryCrawler.crawl() traverses breadth-first using collections.deque."""
+    import collections
+
+    pages = {
+        "https://example.com/root/": (
+            "<html><head><title>Index of /root/</title></head><body>"
+            '<a href="dir_a/">dir_a/</a><a href="dir_b/">dir_b/</a>'
+            "</body></html>"
+        ),
+        "https://example.com/root/dir_a/": (
+            "<html><head><title>Index of /root/dir_a/</title></head><body>"
+            '<a href="sub_a1/">sub_a1/</a><a href="a.mp3">a.mp3</a>'
+            "</body></html>"
+        ),
+        "https://example.com/root/dir_b/": (
+            "<html><head><title>Index of /root/dir_b/</title></head><body>"
+            '<a href="b.mp3">b.mp3</a>'
+            "</body></html>"
+        ),
+        "https://example.com/root/dir_a/sub_a1/": (
+            "<html><head><title>Index of /root/dir_a/sub_a1/</title></head><body>"
+            '<a href="sub.mp3">sub.mp3</a>'
+            "</body></html>"
+        ),
+    }
+
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(200, text=pages[str(request.url)])
+    )
+    visited_order: list[str] = []
+    deque_used = False
+    real_deque = collections.deque
+
+    def _spy_deque(*args: object, **kwargs: object) -> collections.deque:
+        nonlocal deque_used
+        deque_used = True
+        return real_deque(*args, **kwargs)
+
+    with httpx.Client(transport=transport) as client:
+        crawler = WebDirectoryCrawler(http_client=client)
+        with patch("src.core.harvester.web_crawler.deque", side_effect=_spy_deque):
+            discovered = crawler.crawl(
+                "https://example.com/root/",
+                max_depth=3,
+                progress_callback=lambda url, _f, _c: visited_order.append(url),
+            )
+
+    assert deque_used is True
+    assert visited_order == [
+        "https://example.com/root/",
+        "https://example.com/root/dir_a/",
+        "https://example.com/root/dir_b/",
+        "https://example.com/root/dir_a/sub_a1/",
+    ]
+    assert [u for u, _ in discovered] == [
+        "https://example.com/root/dir_a/a.mp3",
+        "https://example.com/root/dir_b/b.mp3",
+        "https://example.com/root/dir_a/sub_a1/sub.mp3",
+    ]

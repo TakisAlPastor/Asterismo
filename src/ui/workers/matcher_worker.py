@@ -154,72 +154,131 @@ class MatcherWorker(QObject):
         # Retain task references so asyncio.run() teardown does not cancel in-flight webhook posts.
         webhook_tasks: list[asyncio.Task[bool]] = []
         try:
-            for idx, candidate in enumerate(self._candidates):
-                if self._cancel_event.is_set():
-                    raise RecognitionEngineCancelledError(
-                        "Scan cancelled by user.")
+            if total == 0:
+                return
 
-                self.status_changed.emit(
-                    f"Scanning ({idx + 1}/{total}): {candidate.file_name}"
-                )
-                self.progress_updated.emit(idx, total, candidate.file_name)
+            if self._cancel_event.is_set():
+                raise RecognitionEngineCancelledError("Scan cancelled by user.")
+
+            def _emit_engine_matches(
+                candidate_name: str,
+                engine_name: str,
+                hits: Sequence[ScanMatchRecord],
+                variation_label: str,
+            ) -> None:
+                for m in hits:
+                    self.match_detected.emit(m)
+                    track_display = extract_crossplatform_filename(m.matched_track)
+                    if m.engine == "audfprint":
+                        info_text = f"{m.aligned_hashes} hashes in {m.matched_database}"
+                    else:
+                        conf_pct = int(round(m.confidence * 100))
+                        info_text = f"{conf_pct}% confidence via {m.matched_database}"
+                    self.log_emitted.emit(
+                        f"[MATCH - {engine_name.upper()}] '{candidate_name}' -> '{track_display}' ({info_text}) [{variation_label}]"
+                    )
+                    if self._webhook_service and self._webhook_service.is_configured:
+                        task = asyncio.create_task(
+                            self._dispatch_webhook_alert(
+                                candidate_name=candidate_name,
+                                match=m,
+                                variation_label=variation_label,
+                            )
+                        )
+                        webhook_tasks.append(task)
+
+            def _emit_engine_error(
+                candidate_name: str, engine_name: str, error_msg: str
+            ) -> None:
+                if engine_name.lower() == "notice":
+                    self.log_emitted.emit(f"[!] {error_msg}")
+                else:
+                    self.log_emitted.emit(
+                        f"[ERROR - {engine_name.upper()}] '{candidate_name}': {error_msg}"
+                    )
+
+            if total == 1:
+                candidate = self._candidates[0]
+                self.status_changed.emit(f"Scanning (1/1): {candidate.file_name}")
+                self.progress_updated.emit(0, 1, candidate.file_name)
 
                 current_variation = RAW_AUDIO_VARIATION_LABEL
 
-                def _on_variation_started(var_label: str) -> None:
+                def _on_single_variation_started(var_label: str) -> None:
                     nonlocal current_variation
                     current_variation = var_label
-                    self.variation_progress.emit(
-                        candidate.file_name, var_label)
+                    self.variation_progress.emit(candidate.file_name, var_label)
                     self.status_changed.emit(
-                        f"Scanning ({idx + 1}/{total}): {candidate.file_name} [{var_label}]"
+                        f"Scanning (1/1): {candidate.file_name} [{var_label}]"
                     )
                     self.log_emitted.emit(
                         f"[{candidate.file_name}] Synthesizing variation: {var_label}"
                     )
 
-                def _on_engine_finished(engine_name: str, hits: Sequence[ScanMatchRecord]) -> None:
-                    for m in hits:
-                        self.match_detected.emit(m)
-                        track_display = extract_crossplatform_filename(
-                            m.matched_track)
-                        if m.engine == "audfprint":
-                            info_text = f"{m.aligned_hashes} hashes in {m.matched_database}"
-                        else:
-                            conf_pct = int(round(m.confidence * 100))
-                            info_text = f"{conf_pct}% confidence via {m.matched_database}"
-                        self.log_emitted.emit(
-                            f"[MATCH - {engine_name.upper()}] '{candidate.file_name}' -> '{track_display}' ({info_text}) [{current_variation}]"
-                        )
-                        if self._webhook_service and self._webhook_service.is_configured:
-                            task = asyncio.create_task(
-                                self._dispatch_webhook_alert(
-                                    candidate_name=candidate.file_name,
-                                    match=m,
-                                    variation_label=current_variation,
-                                )
-                            )
-                            webhook_tasks.append(task)
-
-                def _on_engine_error(engine_name: str, error_msg: str) -> None:
-                    if engine_name.lower() == "notice":
-                        self.log_emitted.emit(f"[!] {error_msg}")
-                    else:
-                        self.log_emitted.emit(
-                            f"[ERROR - {engine_name.upper()}] '{candidate.file_name}': {error_msg}"
-                        )
-
                 res = await self._service.match_candidate(
                     candidate=candidate,
                     options=self._options,
                     cancel_token=self._cancel_event,
-                    on_engine_finished=_on_engine_finished,
-                    on_engine_error=_on_engine_error,
-                    on_variation_started=_on_variation_started,
+                    on_engine_finished=lambda eng, hits: _emit_engine_matches(
+                        candidate.file_name, eng, hits, current_variation
+                    ),
+                    on_engine_error=lambda eng, msg: _emit_engine_error(
+                        candidate.file_name, eng, msg
+                    ),
+                    on_variation_started=_on_single_variation_started,
                 )
                 all_results.append(res)
-                self.progress_updated.emit(idx + 1, total, candidate.file_name)
+                self.progress_updated.emit(1, 1, candidate.file_name)
                 self.candidate_completed.emit(res)
+                return
+
+            # Multi-candidate batch path: route through outer-DB O(D) batch_match()
+            completed_count = 0
+            self.status_changed.emit(f"Scanning batch ({total} candidates)...")
+            self.progress_updated.emit(0, total, self._candidates[0].file_name)
+
+            def _on_batch_variation_started(
+                cand: ScanCandidateRecord, var_label: str
+            ) -> None:
+                self.variation_progress.emit(cand.file_name, var_label)
+                self.status_changed.emit(
+                    f"Scanning ({completed_count}/{total}): {cand.file_name} [{var_label}]"
+                )
+                self.log_emitted.emit(
+                    f"[{cand.file_name}] Synthesizing variation: {var_label}"
+                )
+
+            def _on_batch_engine_finished(
+                cand: ScanCandidateRecord,
+                engine_name: str,
+                hits: Sequence[ScanMatchRecord],
+                variation_label: str,
+            ) -> None:
+                _emit_engine_matches(cand.file_name, engine_name, hits, variation_label)
+
+            def _on_batch_engine_error(
+                cand: ScanCandidateRecord, engine_name: str, error_msg: str
+            ) -> None:
+                _emit_engine_error(cand.file_name, engine_name, error_msg)
+
+            def _on_batch_candidate_completed(res: MultiEngineCandidateResult) -> None:
+                nonlocal completed_count
+                completed_count += 1
+                self.progress_updated.emit(
+                    completed_count, total, res.candidate_path.name
+                )
+                self.candidate_completed.emit(res)
+
+            batch_results = await self._service.batch_match(
+                candidates=self._candidates,
+                options=self._options,
+                cancel_token=self._cancel_event,
+                on_engine_finished=_on_batch_engine_finished,
+                on_engine_error=_on_batch_engine_error,
+                on_variation_started=_on_batch_variation_started,
+                on_candidate_completed=_on_batch_candidate_completed,
+            )
+            all_results.extend(batch_results)
         finally:
             if webhook_tasks:
                 await asyncio.gather(*webhook_tasks, return_exceptions=True)
@@ -234,14 +293,42 @@ class MatcherWorker(QObject):
 
     def _run_legacy_local_scan(self, all_results: list[object], total: int) -> None:
         """Fallback for purely synchronous LocalMatcherService execution."""
-        for idx, candidate in enumerate(self._candidates):
-            if self._cancel_event.is_set():
-                raise LocalMatcherCancelledError("Scan cancelled by user.")
+        if total == 0:
+            return
 
-            self.status_changed.emit(
-                f"Scanning ({idx + 1}/{total}): {candidate.file_name}"
-            )
-            self.progress_updated.emit(idx, total, candidate.file_name)
+        if self._cancel_event.is_set():
+            raise LocalMatcherCancelledError("Scan cancelled by user.")
+
+        def _emit_local_result(
+            current: int,
+            candidate: ScanCandidateRecord,
+            result: object,
+        ) -> None:
+            self.progress_updated.emit(current, total, candidate.file_name)
+            self.candidate_completed.emit(result)
+            matches = getattr(result, "matches", ())
+            for m in matches:
+                self.match_detected.emit(m)
+                track_display = extract_crossplatform_filename(m.matched_track)
+                self.log_emitted.emit(
+                    f"[MATCH] '{candidate.file_name}' -> '{track_display}' "
+                    f"({m.aligned_hashes} hashes in {m.matched_database})"
+                )
+            if matches and self._webhook_service and self._webhook_service.is_configured:
+                async def _flush() -> None:
+                    for m in matches:
+                        await self._dispatch_webhook_alert(
+                            candidate_name=candidate.file_name,
+                            match=m,
+                            variation_label=RAW_AUDIO_VARIATION_LABEL,
+                        )
+
+                asyncio.run(_flush())
+
+        if total == 1:
+            candidate = self._candidates[0]
+            self.status_changed.emit(f"Scanning (1/1): {candidate.file_name}")
+            self.progress_updated.emit(0, 1, candidate.file_name)
 
             result = self._service.match_single_candidate(
                 candidate=candidate,
@@ -250,26 +337,23 @@ class MatcherWorker(QObject):
                 cancel_event=self._cancel_event,
             )
             all_results.append(result)
+            _emit_local_result(1, candidate, result)
+            return
 
-            self.progress_updated.emit(idx + 1, total, candidate.file_name)
-            self.candidate_completed.emit(result)
-            for m in result.matches:
-                self.match_detected.emit(m)
-                track_display = extract_crossplatform_filename(m.matched_track)
-                self.log_emitted.emit(
-                    f"[MATCH] '{candidate.file_name}' -> '{track_display}' "
-                    f"({m.aligned_hashes} hashes in {m.matched_database})"
-                )
-            if result.matches and self._webhook_service and self._webhook_service.is_configured:
-                async def _flush() -> None:
-                    for m in result.matches:
-                        await self._dispatch_webhook_alert(
-                            candidate_name=candidate.file_name,
-                            match=m,
-                            variation_label="Raw Audio",
-                        )
+        # Multi-candidate legacy local path: route through outer-DB O(D) batch_match()
+        self.status_changed.emit(f"Scanning batch ({total} candidates)...")
+        self.progress_updated.emit(0, total, self._candidates[0].file_name)
 
-                asyncio.run(_flush())
+        batch_results = self._service.batch_match(
+            candidates=self._candidates,
+            target_databases=self._target_databases,
+            options=self._options,
+            cancel_event=self._cancel_event,
+            progress_callback=lambda cur, _tot, cand, res: _emit_local_result(
+                cur, cand, res
+            ),
+        )
+        all_results.extend(batch_results)
 
 
 # Alias for backward compatibility

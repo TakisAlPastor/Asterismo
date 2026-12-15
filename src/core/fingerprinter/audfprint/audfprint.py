@@ -11,9 +11,11 @@ Port of the Matlab implementation.
 from __future__ import division, print_function
 
 # For reporting progress time
+import json
 import time
 # For command line interface
 import docopt
+import numpy as np
 import os
 # For __main__
 import sys
@@ -27,6 +29,15 @@ import audfprint_analyze
 import audfprint_match
 # My hash_table implementation
 import hash_table
+
+try:
+    from src.core.process.env_utils import (
+        extract_crossplatform_filename as _extract_crossplatform_filename,
+    )
+except ImportError:  # Standalone vendored audfprint subprocess fallback
+    def _extract_crossplatform_filename(raw_path):
+        normalized = str(raw_path).replace("\\", "/").rstrip("/")
+        return normalized.rsplit("/", 1)[-1] if "/" in normalized else normalized
 
 if sys.version_info[0] >= 3:
     # Python 3 specific definitions
@@ -241,7 +252,7 @@ def multiproc_add(analyzer, hash_tab, filename_iter, report, ncores):
         hash_tabx = rx[core].recv()
         report(["hash_table " + str(core) + " has "
                 + str(len(hash_tabx.names))
-                + " files " + str(sum(hash_tabx.counts)) + " hashes"])
+                + " files " + str(int(np.sum(hash_tabx.counts))) + " hashes"])
         # merge in all the new items, hash entries
         hash_tab.merge(hash_tabx)
         # finish that thread...
@@ -396,6 +407,8 @@ Options:
   -J, --illustrate-hpf            Plot the match, using onset enhancement
   -W <dir>, --wavdir <dir>        Find sound files under this dir [default: ]
   -V <ext>, --wavext <ext>        Extension to add to wav file names [default: ]
+  --compress-level <val>          Gzip compression level (0 = raw pickle) [default: 2]
+  --basename-only                 Sanitize stored track names to bare filenames before saving
   --version                       Report version number
   --help                          Print this message
 """
@@ -509,8 +522,29 @@ def main(argv):
 
     # Save the hash table file if it has been modified
     if hash_tab and hash_tab.dirty:
+        if args['--basename-only']:
+            for i in range(len(hash_tab.names)):
+                if hash_tab.names[i] is not None:
+                    hash_tab.names[i] = _extract_crossplatform_filename(
+                        str(hash_tab.names[i])
+                    )
+        compress_level = int(args['--compress-level'])
         # We already created the directory, if "new".
-        hash_tab.save(dbasename)
+        hash_tab.save(dbasename, compresslevel=compress_level)
+        total_hashes = int(np.sum(hash_tab.counts))
+        stored_hashes = int(np.sum(np.minimum(hash_tab.depth, hash_tab.counts)))
+        track_names = [str(n) for n in hash_tab.names if n is not None]
+        stats_payload = {
+            "track_count": len(track_names),
+            "total_hashes": total_hashes,
+            "stored_hashes": stored_hashes,
+            "sample_rate": int(hash_tab.params.get("samplerate", 11025)),
+            "hashbits": int(hash_tab.hashbits),
+            "bucketsize": int(hash_tab.depth),
+            "maxtime": int(1 << hash_tab.maxtimebits),
+            "track_names": track_names,
+        }
+        print("ASTERISMO_PKLZ_STATS " + json.dumps(stats_payload, ensure_ascii=False))
 
 
 # Run the main function if called from the command line

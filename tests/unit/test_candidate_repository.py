@@ -4,10 +4,15 @@ from __future__ import annotations
 from pathlib import Path
 import pytest
 
+from unittest.mock import patch
+
 from src.core.config.constants import MEMORY_DB_TARGET
 from src.core.config.models import ScanCandidateStatus
-from src.core.database.candidate_repository import CandidateRepository
-from src.core.database.connection import DatabaseManager
+from src.core.database.candidate_repository import (
+    CandidateRepository,
+    CandidateUpsertSpec,
+)
+from src.core.database.connection import DatabaseError, DatabaseManager
 from src.core.database.migrations import ALL_MIGRATIONS, MigrationManager
 
 
@@ -208,3 +213,121 @@ def test_delete_candidates_batch_and_missing(db_with_v3: DatabaseManager, tmp_pa
     deleted_batch = repo.delete_candidates([c1.id])
     assert deleted_batch == 1
     assert repo.get_candidate_by_id(c1.id) is None
+
+
+def test_get_match_counts_by_candidate_groups_counts(
+    db_with_v3: DatabaseManager, tmp_path: Path
+) -> None:
+    """Verify get_match_counts_by_candidate aggregates match counts via GROUP BY."""
+    repo = CandidateRepository(db_with_v3)
+    assert repo.get_match_counts_by_candidate() == {}
+
+    c1 = repo.upsert_candidate(tmp_path / "a.mp3", "a.mp3", "a.mp3", 100)
+    c2 = repo.upsert_candidate(tmp_path / "b.mp3", "b.mp3", "b.mp3", 200)
+    repo.upsert_candidate(tmp_path / "c.mp3", "c.mp3", "c.mp3", 300)
+
+    repo.add_match(candidate_id=c1.id, matched_track="T1", matched_database="db1.pklz")
+    repo.add_match(candidate_id=c1.id, matched_track="T2", matched_database="db2.pklz")
+    repo.add_match(candidate_id=c2.id, matched_track="T3", matched_database="db1.pklz")
+
+    counts = repo.get_match_counts_by_candidate()
+    assert counts == {c1.id: 2, c2.id: 1}
+
+
+def test_apply_reconciliation_batch_commits_all_changes_atomically(
+    db_with_v3: DatabaseManager, tmp_path: Path
+) -> None:
+    """Verify apply_reconciliation_batch performs upserts, restores, missing marks, and deletes in one transaction."""
+    repo = CandidateRepository(db_with_v3)
+    existing_missing = repo.upsert_candidate(
+        tmp_path / "restored.mp3", "restored.mp3", "restored.mp3", 100
+    )
+    repo.mark_missing([existing_missing.id])
+    to_mark_missing = repo.upsert_candidate(
+        tmp_path / "gone.mp3", "gone.mp3", "gone.mp3", 200
+    )
+    to_delete = repo.upsert_candidate(
+        tmp_path / "prune.mp3", "prune.mp3", "prune.mp3", 300
+    )
+
+    new_path = tmp_path / "brand_new.mp3"
+    upserts = [
+        CandidateUpsertSpec(
+            file_path=new_path,
+            file_name="brand_new.mp3",
+            relative_path="brand_new.mp3",
+            file_size_bytes=512,
+            duration_seconds=95.0,
+            status=ScanCandidateStatus.PENDING,
+        )
+    ]
+
+    with patch.object(
+        db_with_v3, "transaction", wraps=db_with_v3.transaction
+    ) as tx_spy:
+        result = repo.apply_reconciliation_batch(
+            upserts=upserts,
+            restore_ids=[existing_missing.id],
+            mark_missing_ids=[to_mark_missing.id],
+            delete_ids=[to_delete.id],
+        )
+
+    assert tx_spy.call_count == 1
+    assert result.missing_marked == 1
+    assert result.pruned == 1
+    assert result.total_candidates == 3
+
+    inserted = repo.get_candidate_by_path(new_path)
+    assert inserted is not None
+    assert inserted.duration_seconds == 95.0
+
+    restored = repo.get_candidate_by_id(existing_missing.id)
+    assert restored is not None
+    assert restored.status == ScanCandidateStatus.PENDING
+
+    marked = repo.get_candidate_by_id(to_mark_missing.id)
+    assert marked is not None
+    assert marked.status == ScanCandidateStatus.MISSING
+
+    assert repo.get_candidate_by_id(to_delete.id) is None
+
+
+def test_apply_reconciliation_batch_rolls_back_on_error(
+    db_with_v3: DatabaseManager, tmp_path: Path
+) -> None:
+    """Verify SQLite error mid-batch rolls back earlier upserts in the same transaction."""
+    repo = CandidateRepository(db_with_v3)
+    target = repo.upsert_candidate(tmp_path / "existing.mp3", "existing.mp3", "existing.mp3", 100)
+
+    # Install a trigger that aborts when status transitions to 'missing'
+    db_with_v3.execute(
+        """
+        CREATE TRIGGER fail_on_missing
+        BEFORE UPDATE OF status ON scan_candidates
+        WHEN NEW.status = 'missing'
+        BEGIN
+            SELECT RAISE(ABORT, 'simulated failure');
+        END;
+        """
+    )
+
+    new_path = tmp_path / "should_rollback.mp3"
+    with pytest.raises(DatabaseError):
+        repo.apply_reconciliation_batch(
+            upserts=[
+                CandidateUpsertSpec(
+                    file_path=new_path,
+                    file_name="should_rollback.mp3",
+                    relative_path="should_rollback.mp3",
+                    file_size_bytes=999,
+                    duration_seconds=12.0,
+                )
+            ],
+            mark_missing_ids=[target.id],
+        )
+
+    # Upsert must have been rolled back atomically
+    assert repo.get_candidate_by_path(new_path) is None
+    still_pending = repo.get_candidate_by_id(target.id)
+    assert still_pending is not None
+    assert still_pending.status == ScanCandidateStatus.PENDING

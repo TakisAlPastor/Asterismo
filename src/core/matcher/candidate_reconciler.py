@@ -9,8 +9,14 @@ from typing import Callable, Sequence
 
 from src.core.config.constants import AUDIO_EXTENSIONS_SUPPORTED
 from src.core.config.models import ScanCandidateRecord, ScanCandidateStatus
-from src.core.database.candidate_repository import CandidateRepository
-from src.core.harvester.audio_splitter import AudioSplitterService
+from src.core.database.candidate_repository import (
+    CandidateRepository,
+    CandidateUpsertSpec,
+)
+from src.core.harvester.audio_splitter import (
+    AudioSplitterCancelledError,
+    AudioSplitterService,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -74,8 +80,41 @@ class CandidateReconciler:
         discovered.sort()
         total_discovered = len(discovered)
 
+        # Single-query preload of all existing candidates
+        all_candidates = self._repo.list_candidates()
+        existing_by_path: dict[Path, ScanCandidateRecord] = {
+            cand.file_path.resolve(): cand for cand in all_candidates
+        }
+
+        if cancel_event is not None and cancel_event.is_set():
+            raise CandidateReconcilerCancelledError(
+                "Candidate reconciliation cancelled.")
+
+        probed_durations: dict[Path, float | None] = {}
+        if probe_durations and self._splitter is not None:
+            files_to_probe = [
+                file_path
+                for file_path in discovered
+                if (
+                    existing_by_path.get(file_path) is None
+                    or existing_by_path[file_path].duration_seconds is None
+                )
+            ]
+            if files_to_probe:
+                try:
+                    probed_durations = self._splitter.probe_durations_parallel(
+                        files_to_probe,
+                        cancel_event=cancel_event,
+                    )
+                except AudioSplitterCancelledError as exc:
+                    raise CandidateReconcilerCancelledError(
+                        "Candidate reconciliation cancelled."
+                    ) from exc
+
         new_count = 0
         updated_count = 0
+        upserts: list[CandidateUpsertSpec] = []
+        restore_ids: list[int] = []
 
         for idx, file_path in enumerate(discovered):
             if cancel_event is not None and cancel_event.is_set():
@@ -91,80 +130,76 @@ class CandidateReconciler:
                 rel_path = file_path.name
 
             curr_size = file_path.stat().st_size
-            existing = self._repo.get_candidate_by_path(file_path)
+            existing = existing_by_path.get(file_path)
 
-            duration: float | None = None
-            if existing is not None:
-                duration = existing.duration_seconds
-
-            if duration is None and probe_durations and self._splitter is not None:
-                try:
-                    duration = self._splitter.probe_duration(file_path)
-                except Exception as exc:
-                    logger.debug(
-                        "Failed probing duration for %s: %s", file_path.name, exc)
+            duration: float | None = (
+                existing.duration_seconds if existing is not None else None
+            )
+            if duration is None and file_path in probed_durations:
+                duration = probed_durations[file_path]
 
             if existing is None:
-                self._repo.upsert_candidate(
-                    file_path=file_path,
-                    file_name=file_path.name,
-                    relative_path=rel_path,
-                    file_size_bytes=curr_size,
-                    duration_seconds=duration,
-                    status=ScanCandidateStatus.PENDING,
-                )
-                new_count += 1
-            else:
-                if existing.file_size_bytes != curr_size or (existing.duration_seconds is None and duration is not None):
-                    self._repo.upsert_candidate(
+                upserts.append(
+                    CandidateUpsertSpec(
                         file_path=file_path,
                         file_name=file_path.name,
                         relative_path=rel_path,
                         file_size_bytes=curr_size,
-                        duration_seconds=duration or existing.duration_seconds,
+                        duration_seconds=duration,
+                        status=ScanCandidateStatus.PENDING,
+                    )
+                )
+                new_count += 1
+            else:
+                if existing.file_size_bytes != curr_size or (
+                    existing.duration_seconds is None and duration is not None
+                ):
+                    upserts.append(
+                        CandidateUpsertSpec(
+                            file_path=file_path,
+                            file_name=file_path.name,
+                            relative_path=rel_path,
+                            file_size_bytes=curr_size,
+                            duration_seconds=duration or existing.duration_seconds,
+                            status=ScanCandidateStatus.PENDING,
+                        )
                     )
                     updated_count += 1
                 elif existing.status == ScanCandidateStatus.MISSING:
-                    # Restored file
-                    self._repo.update_candidate_status(
-                        existing.id, ScanCandidateStatus.PENDING)
+                    restore_ids.append(existing.id)
                     updated_count += 1
 
-        # Check for candidates residing under input_dir that no longer exist on disk
-        missing_ids: list[int] = []
-        all_candidates = self._repo.list_candidates()
+        # Identify candidates under input_dir that no longer exist on disk in O(N)
+        discovered_set = set(discovered)
+        delete_ids: list[int] = []
+        mark_missing_ids: list[int] = []
+
         for cand in all_candidates:
+            resolved_cand = cand.file_path.resolve()
             try:
-                cand.file_path.relative_to(resolved_root)
-                if not cand.file_path.is_file():
-                    if cand.id is not None:
-                        missing_ids.append(cand.id)
+                resolved_cand.relative_to(resolved_root)
             except ValueError:
                 # Not under this input_dir, leave untouched
                 continue
 
-        pruned_count = 0
-        missing_count = 0
-        if prune_missing and missing_ids:
-            pruned_count = self._repo.delete_candidates(missing_ids)
-        elif missing_ids:
-            unmarked_missing = [
-                cid
-                for cid in missing_ids
-                if any(c.id == cid and c.status != ScanCandidateStatus.MISSING for c in all_candidates)
-            ]
-            missing_count = (
-                self._repo.mark_missing(
-                    unmarked_missing) if unmarked_missing else 0
-            )
+            if resolved_cand not in discovered_set and not cand.file_path.is_file():
+                if prune_missing:
+                    delete_ids.append(cand.id)
+                elif cand.status != ScanCandidateStatus.MISSING:
+                    mark_missing_ids.append(cand.id)
 
-        total_in_db = len(self._repo.list_candidates())
+        batch_result = self._repo.apply_reconciliation_batch(
+            upserts=upserts,
+            restore_ids=restore_ids,
+            mark_missing_ids=mark_missing_ids,
+            delete_ids=delete_ids,
+        )
 
         return CandidateReconciliationResult(
             discovered_files=total_discovered,
             new_candidates=new_count,
             updated_candidates=updated_count,
-            missing_candidates=missing_count,
-            total_candidates=total_in_db,
-            pruned_candidates=pruned_count,
+            missing_candidates=batch_result.missing_marked,
+            total_candidates=batch_result.total_candidates,
+            pruned_candidates=batch_result.pruned,
         )

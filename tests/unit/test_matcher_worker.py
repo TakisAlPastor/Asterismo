@@ -410,7 +410,7 @@ def test_matcher_worker_engine_error_notice_and_webhook_failure_resilience(
 def test_matcher_worker_cancels_mid_batch(
     qapp: QApplication, tmp_path: Path, sample_candidate: ScanCandidateRecord
 ) -> None:
-    """Verify worker cancellation after candidate #1 aborts candidate #2 cleanly."""
+    """Verify worker cancellation mid-batch routes through batch_match and emits cancelled status."""
     second_file = tmp_path / "second.mp3"
     second_file.write_bytes(b"\xFF\xFB\x90\x00" * 10)
     second_cand = ScanCandidateRecord(
@@ -419,21 +419,32 @@ def test_matcher_worker_cancels_mid_batch(
         relative_path="second.mp3",
         file_size_bytes=second_file.stat().st_size,
         duration_seconds=10.0,
+        id=2,
     )
 
     mock_service = MagicMock(spec=MultiEngineMatcherService)
 
-    async def _first_ok(*args, **kwargs):
+    async def _cancel_mid_batch(
+        candidates,
+        options,
+        cancel_token=None,
+        on_candidate_completed=None,
+        **kwargs,
+    ):
+        if on_candidate_completed is not None:
+            on_candidate_completed(
+                MultiEngineCandidateResult(
+                    candidate_path=sample_candidate.file_path,
+                    candidate_id=1,
+                    matches=(),
+                    engines_queried=(ENGINE_NAME_SHAZAM,),
+                    elapsed_seconds=0.05,
+                )
+            )
         worker.cancel()
-        return MultiEngineCandidateResult(
-            candidate_path=sample_candidate.file_path,
-            candidate_id=1,
-            matches=(),
-            engines_queried=(ENGINE_NAME_SHAZAM,),
-            elapsed_seconds=0.05,
-        )
+        raise RecognitionEngineCancelledError("Batch scan cancelled mid-flight.")
 
-    mock_service.match_candidate = AsyncMock(side_effect=_first_ok)
+    mock_service.batch_match = AsyncMock(side_effect=_cancel_mid_batch)
     mock_service.aclose = AsyncMock()
 
     worker = MatcherWorker(
@@ -443,12 +454,16 @@ def test_matcher_worker_cancels_mid_batch(
 
     statuses: list[str] = []
     finished: list[bool] = []
+    completed_cands: list[MultiEngineCandidateResult] = []
     worker.status_changed.connect(statuses.append)
+    worker.candidate_completed.connect(completed_cands.append)
     worker.finished.connect(lambda: finished.append(True))
 
     worker.run()
 
-    assert mock_service.match_candidate.call_count == 1
+    mock_service.batch_match.assert_awaited_once()
+    mock_service.match_candidate.assert_not_called()
+    assert len(completed_cands) == 1
     assert "Scan cancelled." in statuses
     assert finished == [True]
 
@@ -493,3 +508,169 @@ def test_matcher_worker_formats_windows_authored_track_name_on_posix(
 
     assert any("-> 'retro_song.mp3'" in line for line in logs)
     assert not any(r"C:\Users" in line for line in logs)
+
+
+def test_matcher_worker_routes_multi_candidate_multi_engine_through_batch_match(
+    qapp: QApplication, tmp_path: Path, sample_candidate: ScanCandidateRecord
+) -> None:
+    """MatcherWorker routes len > 1 multi-engine scans through batch_match with candidate-aware callbacks."""
+    second_file = tmp_path / "second.mp3"
+    second_file.write_bytes(b"\xFF\xFB\x90\x00" * 10)
+    second_cand = ScanCandidateRecord(
+        file_path=second_file,
+        file_name="second.mp3",
+        relative_path="second.mp3",
+        file_size_bytes=second_file.stat().st_size,
+        duration_seconds=15.0,
+        id=2,
+    )
+
+    mock_service = MagicMock(spec=MultiEngineMatcherService)
+    mock_webhook = MagicMock()
+    mock_webhook.is_configured = True
+    mock_webhook.send_match_alert = AsyncMock(return_value=True)
+
+    hit_2 = ScanMatchRecord(
+        candidate_id=2,
+        engine=ENGINE_NAME_AUDFPRINT,
+        matched_database="lib.pklz",
+        matched_track="Matched Second Track",
+        aligned_hashes=21,
+        confidence=0.88,
+    )
+    res_1 = MultiEngineCandidateResult(
+        candidate_path=sample_candidate.file_path,
+        candidate_id=1,
+        matches=(),
+        engines_queried=(ENGINE_NAME_AUDFPRINT,),
+        elapsed_seconds=0.1,
+    )
+    res_2 = MultiEngineCandidateResult(
+        candidate_path=second_cand.file_path,
+        candidate_id=2,
+        matches=(hit_2,),
+        engines_queried=(ENGINE_NAME_AUDFPRINT,),
+        elapsed_seconds=0.2,
+    )
+
+    async def _fake_batch_match(
+        candidates,
+        options,
+        cancel_token=None,
+        on_engine_finished=None,
+        on_engine_error=None,
+        on_variation_started=None,
+        on_candidate_completed=None,
+        **kwargs,
+    ):
+        if on_variation_started:
+            on_variation_started(second_cand, "Speed Drift (+4.17%)")
+        if on_engine_finished:
+            on_engine_finished(second_cand, ENGINE_NAME_AUDFPRINT, [hit_2], "Speed Drift (+4.17%)")
+        if on_candidate_completed:
+            on_candidate_completed(res_1)
+            on_candidate_completed(res_2)
+        return [res_1, res_2]
+
+    mock_service.batch_match = AsyncMock(side_effect=_fake_batch_match)
+    mock_service.aclose = AsyncMock()
+
+    worker = MatcherWorker(
+        matcher_service=mock_service,
+        candidates=[sample_candidate, second_cand],
+        webhook_service=mock_webhook,
+    )
+
+    variation_events: list[tuple[str, str]] = []
+    match_events: list[ScanMatchRecord] = []
+    completed_events: list[MultiEngineCandidateResult] = []
+    scan_completed_events: list[list] = []
+    worker.variation_progress.connect(lambda name, label: variation_events.append((name, label)))
+    worker.match_detected.connect(match_events.append)
+    worker.candidate_completed.connect(completed_events.append)
+    worker.scan_completed.connect(scan_completed_events.append)
+
+    worker.run()
+
+    mock_service.batch_match.assert_awaited_once()
+    mock_service.match_candidate.assert_not_called()
+    assert variation_events == [("second.mp3", "Speed Drift (+4.17%)")]
+    assert len(match_events) == 1
+    assert completed_events == [res_1, res_2]
+    assert scan_completed_events == [[res_1, res_2]]
+    mock_webhook.send_match_alert.assert_awaited_once_with(
+        candidate_name="second.mp3",
+        match=hit_2,
+        variation_label="Speed Drift (+4.17%)",
+    )
+
+
+def test_matcher_worker_routes_multi_candidate_legacy_local_through_batch_match(
+    qapp: QApplication, tmp_path: Path, sample_candidate: ScanCandidateRecord
+) -> None:
+    """MatcherWorker routes len > 1 legacy LocalMatcherService scans through LocalMatcherService.batch_match."""
+    from src.core.config.models import LocalMatchResult
+
+    second_file = tmp_path / "second.mp3"
+    second_file.write_bytes(b"\xFF\xFB\x90\x00" * 10)
+    second_cand = ScanCandidateRecord(
+        file_path=second_file,
+        file_name="second.mp3",
+        relative_path="second.mp3",
+        file_size_bytes=second_file.stat().st_size,
+        duration_seconds=12.0,
+        id=2,
+    )
+
+    mock_local = MagicMock(spec=LocalMatcherService)
+    hit_1 = ScanMatchRecord(
+        candidate_id=1,
+        engine=ENGINE_NAME_AUDFPRINT,
+        matched_database="db.pklz",
+        matched_track="Track One",
+        aligned_hashes=25,
+        confidence=0.9,
+    )
+    res_1 = LocalMatchResult(
+        candidate_path=sample_candidate.file_path,
+        candidate_id=1,
+        matches=(hit_1,),
+        databases_searched=1,
+        elapsed_seconds=0.1,
+    )
+    res_2 = LocalMatchResult(
+        candidate_path=second_cand.file_path,
+        candidate_id=2,
+        matches=(),
+        databases_searched=1,
+        elapsed_seconds=0.1,
+    )
+
+    def _fake_local_batch(candidates, target_databases, options=None, cancel_event=None, progress_callback=None):
+        if progress_callback:
+            progress_callback(1, 2, sample_candidate, res_1)
+            progress_callback(2, 2, second_cand, res_2)
+        return [res_1, res_2]
+
+    mock_local.batch_match.side_effect = _fake_local_batch
+
+    worker = MatcherWorker(
+        matcher_service=mock_local,
+        candidates=[sample_candidate, second_cand],
+        target_databases=[tmp_path / "db.pklz"],
+    )
+
+    completed_events: list[object] = []
+    match_events: list[ScanMatchRecord] = []
+    scan_completed_events: list[list] = []
+    worker.candidate_completed.connect(completed_events.append)
+    worker.match_detected.connect(match_events.append)
+    worker.scan_completed.connect(scan_completed_events.append)
+
+    worker.run()
+
+    mock_local.batch_match.assert_called_once()
+    mock_local.match_single_candidate.assert_not_called()
+    assert completed_events == [res_1, res_2]
+    assert len(match_events) == 1
+    assert scan_completed_events == [[res_1, res_2]]

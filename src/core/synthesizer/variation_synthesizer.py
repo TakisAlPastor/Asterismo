@@ -1,6 +1,7 @@
 """Acoustic pitch and tempo variation synthesizer for Long Scan identification."""
 from __future__ import annotations
 
+import concurrent.futures
 import contextlib
 from dataclasses import dataclass
 import logging
@@ -12,13 +13,17 @@ import threading
 from typing import Iterator, Sequence
 
 from src.core.config.constants import (
+    AUDFPRINT_DEFAULT_SAMPLERATE,
     BIN_NAME_FFMPEG,
     DEFAULT_LONG_SCAN_SEMITONE_STEPS,
     DEFAULT_LONG_SCAN_SPEED_DRIFT_STEPS,
+    DEFAULT_SYNTH_MAX_WORKERS,
+    FILTER_NAME_AFORMAT,
     FILTER_NAME_ARESAMPLE,
     FILTER_NAME_ASETRATE,
     FILTER_NAME_ATEMPO,
     FILTER_NAME_RUBBERBAND,
+    STREAM_POLL_INTERVAL_SECONDS,
     SYNTH_DEFAULT_SAMPLERATE,
     SYNTH_FFMPEG_TIMEOUT_SEC,
     SYNTH_TEMP_DIRNAME,
@@ -274,6 +279,189 @@ class VariationSynthesizerService:
         except Exception:
             self._safe_unlink(out_file)
             raise
+
+    def synthesize_variation_pcm(
+        self,
+        input_path: Path,
+        variation_type: str,
+        parameter_value: float,
+        target_sr: int = AUDFPRINT_DEFAULT_SAMPLERATE,
+        channels: int = 1,
+        use_rubberband: bool = True,
+        cancel_token: threading.Event | None = None,
+    ) -> tuple[bytes, str]:
+        """Synthesize a single variation directly to in-memory raw s16le PCM bytes without temp files."""
+        if cancel_token and cancel_token.is_set():
+            raise VariationSynthesizerCancelledError("Synthesis cancelled by user.")
+
+        resolved_input = input_path.resolve()
+        if not resolved_input.is_file():
+            raise VariationSynthesizerError(
+                f"Input audio file does not exist: '{resolved_input}'"
+            )
+
+        ffmpeg_bin = self._get_ffmpeg_path()
+        channel_prefix = f"{FILTER_NAME_AFORMAT}=channel_layouts=mono," if channels == 1 else ""
+
+        if variation_type == "speed_drift":
+            drift_scale = self.calculate_drift_scale(parameter_value)
+            target_rate = int(round(target_sr * drift_scale))
+            # Normalize to target_sr before asetrate so non-44.1 kHz inputs (e.g. 48/96 kHz)
+            # experience the exact requested drift ratio instead of a sample-rate pitch shift.
+            filter_str = (
+                f"{channel_prefix}{FILTER_NAME_ARESAMPLE}={target_sr},"
+                f"{FILTER_NAME_ASETRATE}={target_rate},"
+                f"{FILTER_NAME_ARESAMPLE}={target_sr}"
+            )
+            label = f"Speed Drift ({parameter_value:+.2f}%)"
+        elif variation_type == "semitone_pitch":
+            effective_rubberband = False
+            if use_rubberband:
+                effective_rubberband = self.has_rubberband_filter(ffmpeg_bin)
+                if not effective_rubberband:
+                    logger.warning(
+                        "FFmpeg '%s' lacks '%s' filter; falling back to asetrate+atempo+aresample.",
+                        ffmpeg_bin,
+                        FILTER_NAME_RUBBERBAND,
+                    )
+            pitch_scale = self.calculate_pitch_scale(parameter_value)
+            if effective_rubberband:
+                filter_str = (
+                    f"{channel_prefix}{FILTER_NAME_RUBBERBAND}=pitch={pitch_scale:.6f}:tempo=1.0,"
+                    f"{FILTER_NAME_ARESAMPLE}={target_sr}"
+                )
+            else:
+                target_rate = int(round(target_sr * pitch_scale))
+                tempo_scale = 1.0 / pitch_scale
+                filter_str = (
+                    f"{channel_prefix}{FILTER_NAME_ARESAMPLE}={target_sr},"
+                    f"{FILTER_NAME_ASETRATE}={target_rate},"
+                    f"{FILTER_NAME_ATEMPO}={tempo_scale:.6f},"
+                    f"{FILTER_NAME_ARESAMPLE}={target_sr}"
+                )
+            label = f"Pitch Shift ({parameter_value:+.1f} st)"
+        else:
+            raise VariationSynthesizerError(
+                f"Unknown variation_type: '{variation_type}'. Expected 'speed_drift' or 'semitone_pitch'."
+            )
+
+        cmd = [
+            str(ffmpeg_bin),
+            "-y",
+            "-vn",
+            "-i",
+            str(resolved_input),
+            "-filter:a",
+            filter_str,
+            "-f",
+            "s16le",
+            "-ac",
+            str(channels),
+            "-ar",
+            str(target_sr),
+            "-",
+        ]
+
+        result = self._runner.run_binary(
+            cmd,
+            timeout=SYNTH_FFMPEG_TIMEOUT_SEC,
+            cancel_event=cancel_token,
+        )
+        if cancel_token and cancel_token.is_set():
+            raise VariationSynthesizerCancelledError("Synthesis cancelled by user.")
+
+        if not result.is_success:
+            err_detail = (
+                result.stderr.strip() or f"FFmpeg exited with code {result.returncode}"
+            )
+            raise VariationSynthesizerError(
+                f"FFmpeg PCM variation synthesis failed for '{resolved_input.name}': {err_detail}"
+            )
+
+        return result.stdout, label
+
+    def synthesize_variations_pcm_parallel(
+        self,
+        input_path: Path,
+        semitone_steps: Sequence[float] = DEFAULT_LONG_SCAN_SEMITONE_STEPS,
+        speed_drift_steps: Sequence[float] = DEFAULT_LONG_SCAN_SPEED_DRIFT_STEPS,
+        target_sr: int = AUDFPRINT_DEFAULT_SAMPLERATE,
+        channels: int = 1,
+        use_rubberband: bool = True,
+        max_workers: int | None = None,
+        cancel_token: threading.Event | None = None,
+    ) -> list[tuple[bytes, str]]:
+        """Synthesize configured speed drift and semitone variations to PCM concurrently.
+
+        Returns ``(pcm_bytes, label)`` pairs in deterministic input order and exits
+        promptly without waiting for stuck workers when ``cancel_token`` is set.
+        """
+        if cancel_token and cancel_token.is_set():
+            raise VariationSynthesizerCancelledError("Long Scan synthesis cancelled.")
+
+        specs: list[tuple[str, float]] = []
+        for drift in speed_drift_steps:
+            if not math.isclose(drift, 0.0, abs_tol=1e-5):
+                specs.append(("speed_drift", drift))
+        for semitones in semitone_steps:
+            if not math.isclose(semitones, 0.0, abs_tol=1e-5):
+                specs.append(("semitone_pitch", semitones))
+
+        if not specs:
+            return []
+
+        if use_rubberband and any(vtype == "semitone_pitch" for vtype, _ in specs):
+            self.has_rubberband_filter(self._get_ffmpeg_path())
+
+        default_workers = min(DEFAULT_SYNTH_MAX_WORKERS, os.cpu_count() or 1)
+        requested_workers = max_workers if max_workers is not None else default_workers
+        effective_workers = max(1, min(requested_workers, len(specs)))
+
+        results: list[tuple[bytes, str] | None] = [None] * len(specs)
+        # Manage executor manually so cancellation can return without blocking in shutdown(wait=True)
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=effective_workers)
+        try:
+            future_to_idx: dict[concurrent.futures.Future[tuple[bytes, str]], int] = {}
+            for idx, (var_type, param_val) in enumerate(specs):
+                if cancel_token and cancel_token.is_set():
+                    raise VariationSynthesizerCancelledError(
+                        "Long Scan synthesis cancelled."
+                    )
+                fut = pool.submit(
+                    self.synthesize_variation_pcm,
+                    input_path=input_path,
+                    variation_type=var_type,
+                    parameter_value=param_val,
+                    target_sr=target_sr,
+                    channels=channels,
+                    use_rubberband=use_rubberband,
+                    cancel_token=cancel_token,
+                )
+                future_to_idx[fut] = idx
+
+            pending: set[concurrent.futures.Future[tuple[bytes, str]]] = set(
+                future_to_idx.keys()
+            )
+            while pending:
+                if cancel_token and cancel_token.is_set():
+                    raise VariationSynthesizerCancelledError(
+                        "Long Scan synthesis cancelled."
+                    )
+                done, pending = concurrent.futures.wait(
+                    pending,
+                    timeout=STREAM_POLL_INTERVAL_SECONDS,
+                    return_when=concurrent.futures.FIRST_COMPLETED,
+                )
+                for fut in done:
+                    idx = future_to_idx[fut]
+                    results[idx] = fut.result()
+        except Exception:
+            pool.shutdown(wait=False, cancel_futures=True)
+            raise
+        else:
+            pool.shutdown(wait=True)
+
+        return [item for item in results if item is not None]
 
     def _safe_unlink(self, file_path: Path) -> None:
         """Safely delete a temporary file without raising exceptions."""

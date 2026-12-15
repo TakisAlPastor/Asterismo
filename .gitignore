@@ -75,6 +75,10 @@ temp/
 output/
 logs/
 *.log
+archive/
+databases/
+input/
+logs/
 
 # IDE & OS files
 .vscode/

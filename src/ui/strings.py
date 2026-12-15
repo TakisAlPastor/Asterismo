@@ -81,3 +81,18 @@ SETTINGS_DIAG_DESCRIPTION = (
     "Inspect and download external binary dependencies "
     "(FFmpeg, FFprobe, Chromaprint fpcalc) with SHA-256 verification."
 )
+
+# ---------------------------------------------------------------------------
+# Database Catalog View
+# ---------------------------------------------------------------------------
+CATALOG_LOADING_TRACKS = "Loading tracks..."
+CATALOG_TRACKS_COUNT_FMT = "Registered Tracks: {count:,}"
+CATALOG_TRACKS_ERROR_FMT = "Error loading tracks: {error}"
+CATALOG_TRACKS_FILE_NOT_FOUND = "Error: Database file not found on disk."
+
+# ---------------------------------------------------------------------------
+# Scanner View
+# ---------------------------------------------------------------------------
+SCANNER_RECONCILING_CANDIDATES = "Reconciling candidate files..."
+SCANNER_RECONCILE_COMPLETE_FMT = "Candidates refreshed ({total} files)."
+SCANNER_RECONCILE_ERROR_FMT = "Error reconciling candidates: {error}"

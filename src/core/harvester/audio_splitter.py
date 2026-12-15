@@ -165,16 +165,22 @@ class AudioSplitterService:
         if not files:
             return {}
 
+        if cancel_event is not None and cancel_event.is_set():
+            raise AudioSplitterCancelledError(
+                "Parallel duration probing cancelled.")
+
         effective_workers = max(1, min(len(files), worker_count))
         results: dict[Path, float | None] = {}
 
-        with ThreadPoolExecutor(max_workers=effective_workers) as pool:
+        pool = ThreadPoolExecutor(max_workers=effective_workers)
+        cancelled = False
+        try:
             future_to_file = {
                 pool.submit(self.probe_duration, f): f for f in files
             }
             for future in as_completed(future_to_file):
                 if cancel_event is not None and cancel_event.is_set():
-                    pool.shutdown(wait=False, cancel_futures=True)
+                    cancelled = True
                     raise AudioSplitterCancelledError(
                         "Parallel duration probing cancelled.")
                 file_path = future_to_file[future]
@@ -184,6 +190,11 @@ class AudioSplitterService:
                     logger.debug(
                         "Parallel probe error for %s: %s", file_path, exc)
                     results[file_path] = None
+        finally:
+            if cancelled:
+                pool.shutdown(wait=False, cancel_futures=True)
+            else:
+                pool.shutdown(wait=True)
 
         return results
 
@@ -396,23 +407,70 @@ class AudioSplitterService:
             cancel_event=cancel_event,
         )
 
+        if cancel_event is not None and cancel_event.is_set():
+            raise AudioSplitterCancelledError(
+                "Directory audio split processing cancelled.")
+
+        effective_workers = max(1, min(total_audio, worker_count))
+        ordered_results: list[AudioSplitResult | None] = [None] * total_audio
+
+        if effective_workers == 1:
+            for idx, file_path in enumerate(audio_files):
+                if cancel_event is not None and cancel_event.is_set():
+                    raise AudioSplitterCancelledError(
+                        "Directory audio split processing cancelled.")
+
+                if progress_callback is not None:
+                    progress_callback(file_path.name, idx + 1, total_audio)
+
+                ordered_results[idx] = self.split_file_in_place(
+                    file_path=file_path,
+                    threshold_seconds=threshold_seconds,
+                    segment_seconds=segment_seconds,
+                    duration=durations.get(file_path),
+                    cancel_event=cancel_event,
+                )
+        else:
+            pool = ThreadPoolExecutor(max_workers=effective_workers)
+            cancelled = False
+            try:
+                future_to_entry = {
+                    pool.submit(
+                        self.split_file_in_place,
+                        file_path=file_path,
+                        threshold_seconds=threshold_seconds,
+                        segment_seconds=segment_seconds,
+                        duration=durations.get(file_path),
+                        cancel_event=cancel_event,
+                    ): (idx, file_path)
+                    for idx, file_path in enumerate(audio_files)
+                }
+                completed_count = 0
+                for future in as_completed(future_to_entry):
+                    if cancel_event is not None and cancel_event.is_set():
+                        cancelled = True
+                        raise AudioSplitterCancelledError(
+                            "Directory audio split processing cancelled.")
+                    idx, file_path = future_to_entry[future]
+                    res = future.result()
+                    ordered_results[idx] = res
+                    completed_count += 1
+                    if progress_callback is not None:
+                        progress_callback(
+                            file_path.name, completed_count, total_audio)
+            except AudioSplitterCancelledError:
+                cancelled = True
+                raise
+            finally:
+                if cancelled:
+                    pool.shutdown(wait=False, cancel_futures=True)
+                else:
+                    pool.shutdown(wait=True)
+
         for idx, file_path in enumerate(audio_files):
-            if cancel_event is not None and cancel_event.is_set():
-                raise AudioSplitterCancelledError(
-                    "Directory audio split processing cancelled.")
-
-            if progress_callback is not None:
-                progress_callback(file_path.name, idx + 1, total_audio)
-
-            cached_duration = durations.get(file_path)
-
-            res = self.split_file_in_place(
-                file_path=file_path,
-                threshold_seconds=threshold_seconds,
-                segment_seconds=segment_seconds,
-                duration=cached_duration,
-                cancel_event=cancel_event,
-            )
+            res = ordered_results[idx]
+            if res is None:
+                continue
 
             if res.duration_seconds is None:
                 unreadable_count += 1

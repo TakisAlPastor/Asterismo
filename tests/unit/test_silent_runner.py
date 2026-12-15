@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import subprocess
 import sys
 import threading
@@ -16,7 +17,7 @@ from src.core.config.constants import (
     WIN32_CREATE_NO_WINDOW,
     WIN32_SW_HIDE,
 )
-from src.core.process.runner import ProcessResult, SilentProcessRunner
+from src.core.process.runner import BinaryProcessResult, ProcessResult, SilentProcessRunner
 
 
 class TestSilentProcessRunner:
@@ -450,3 +451,163 @@ class TestSilentProcessRunner:
         _, kwargs = mock_popen.call_args
         assert kwargs["env"]["DYLD_LIBRARY_PATH"] == "/usr/local/lib"
         assert kwargs["env"]["PYINSTALLER_RESET_ENVIRONMENT"] == "1"
+
+    def test_run_binary_captures_large_binary_stdout_and_concurrent_stderr(self) -> None:
+        """Verify run_binary drains large raw binary stdout and concurrent stderr without pipe deadlock."""
+        runner = SilentProcessRunner()
+        script = (
+            "import sys\n"
+            "chunk = bytes(range(256)) * 64\n"  # 16 KiB per iteration
+            "err_line = ('stderr_diag_' + 'x' * 1000 + '\\n').encode('utf-8')\n"
+            "for i in range(16):\n"  # 256 KiB binary stdout + ~16 KiB*4 stderr
+            "    sys.stdout.buffer.write(chunk)\n"
+            "    sys.stdout.buffer.flush()\n"
+            "    for _ in range(4):\n"
+            "        sys.stderr.buffer.write(err_line)\n"
+            "    sys.stderr.buffer.flush()\n"
+        )
+        expected_stdout = bytes(range(256)) * 64 * 16
+
+        result = runner.run_binary([sys.executable, "-c", script], timeout=10.0)
+
+        assert isinstance(result, BinaryProcessResult)
+        assert result.is_success is True
+        assert result.returncode == 0
+        assert result.stdout == expected_stdout
+        assert "stderr_diag_" in result.stderr
+        assert len(runner._active_processes) == 0
+
+    def test_run_binary_captures_nonzero_exit_and_stderr(self) -> None:
+        """Verify run_binary returns raw stdout bytes and decoded stderr on non-zero exit."""
+        runner = SilentProcessRunner()
+        script = (
+            "import sys\n"
+            "sys.stdout.buffer.write(b'\\x00\\xff\\x80\\x7f')\n"
+            "sys.stdout.buffer.flush()\n"
+            "sys.stderr.write('binary_fail_msg\\n')\n"
+            "sys.exit(7)\n"
+        )
+
+        result = runner.run_binary([sys.executable, "-c", script], timeout=10.0)
+
+        assert isinstance(result, BinaryProcessResult)
+        assert result.is_success is False
+        assert result.returncode == 7
+        assert result.stdout == b"\x00\xff\x80\x7f"
+        assert "binary_fail_msg" in result.stderr
+        assert len(runner._active_processes) == 0
+
+    def test_run_binary_cancel_event_terminates_process_promptly(self) -> None:
+        """Verify setting cancel_event terminates an active binary subprocess without blocking."""
+        runner = SilentProcessRunner()
+        cancel_event = threading.Event()
+        cmd = [sys.executable, "-c", "import time; time.sleep(5)"]
+
+        timer = threading.Timer(0.15, cancel_event.set)
+        timer.start()
+        started = time.monotonic()
+        try:
+            result = runner.run_binary(cmd, cancel_event=cancel_event, timeout=5.0)
+        finally:
+            timer.cancel()
+        elapsed = time.monotonic() - started
+
+        assert isinstance(result, BinaryProcessResult)
+        assert elapsed < 2.0
+        assert result.is_success is False
+        assert result.returncode != 0
+        assert len(runner._active_processes) == 0
+
+    def test_run_binary_timeout_raises_and_cleans_up(self) -> None:
+        """Verify run_binary raises TimeoutExpired and clears active process registry on timeout."""
+        runner = SilentProcessRunner()
+        cmd = [sys.executable, "-c", "import time; time.sleep(5)"]
+
+        started = time.monotonic()
+        with pytest.raises(subprocess.TimeoutExpired):
+            runner.run_binary(cmd, timeout=0.3)
+        elapsed = time.monotonic() - started
+
+        assert elapsed < 2.0
+        assert len(runner._active_processes) == 0
+
+    @patch("subprocess.Popen")
+    def test_run_binary_applies_win32_stealth_flags_and_binary_mode(
+        self, mock_popen: MagicMock
+    ) -> None:
+        """Verify run_binary spawns in binary mode with Win32 CREATE_NO_WINDOW and SW_HIDE flags."""
+        runner = SilentProcessRunner()
+        mock_proc = MagicMock()
+        mock_proc.pid = 8801
+        mock_proc.stdout = io.BytesIO(b"\x01\x02\x03\x04")
+        mock_proc.stderr = io.BytesIO(b"diag\n")
+        mock_proc.returncode = 0
+        mock_proc.wait.return_value = 0
+        mock_popen.return_value = mock_proc
+
+        class _FakeStartupInfo:
+            def __init__(self) -> None:
+                self.dwFlags = 0
+                self.wShowWindow = 0
+
+        fake_startf_useshowwindow = 0x00000001
+
+        with (
+            patch("sys.platform", "win32"),
+            patch("subprocess.STARTUPINFO", _FakeStartupInfo, create=True),
+            patch(
+                "subprocess.STARTF_USESHOWWINDOW",
+                fake_startf_useshowwindow,
+                create=True,
+            ),
+        ):
+            result = runner.run_binary(["dummy_ffmpeg", "-i", "in.wav"], timeout=5.0)
+
+        assert result.stdout == b"\x01\x02\x03\x04"
+        assert "diag" in result.stderr
+        mock_popen.assert_called_once()
+        _, kwargs = mock_popen.call_args
+        assert kwargs.get("text", False) is False
+        assert kwargs["creationflags"] == WIN32_CREATE_NO_WINDOW
+        startupinfo = kwargs["startupinfo"]
+        assert startupinfo is not None
+        assert startupinfo.wShowWindow == WIN32_SW_HIDE
+        assert startupinfo.dwFlags & fake_startf_useshowwindow
+
+    @patch("subprocess.Popen")
+    def test_run_binary_sanitizes_frozen_linux_and_macos_env(
+        self, mock_popen: MagicMock, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Verify run_binary sanitizes dynamic-linker env vars for frozen Linux and macOS external binaries."""
+        runner = SilentProcessRunner()
+
+        def _make_proc(pid: int) -> MagicMock:
+            proc = MagicMock()
+            proc.pid = pid
+            proc.stdout = io.BytesIO(b"")
+            proc.stderr = io.BytesIO(b"")
+            proc.returncode = 0
+            proc.wait.return_value = 0
+            return proc
+
+        mock_popen.side_effect = [_make_proc(8802), _make_proc(8803)]
+
+        # Frozen Linux
+        monkeypatch.setattr(sys, "frozen", True, raising=False)
+        monkeypatch.setattr(sys, "platform", "linux")
+        monkeypatch.setenv("LD_LIBRARY_PATH", "/tmp/.mount_Asterismo/usr/bin/_internal")
+        monkeypatch.setenv("LD_LIBRARY_PATH_ORIG", "/usr/local/lib")
+
+        runner.run_binary(["/usr/bin/ffmpeg", "-i", "a.wav"], timeout=5.0)
+        _, linux_kwargs = mock_popen.call_args_list[0]
+        assert linux_kwargs["env"]["LD_LIBRARY_PATH"] == "/usr/local/lib"
+
+        # Frozen macOS
+        monkeypatch.setattr(sys, "platform", "darwin")
+        monkeypatch.setenv("DYLD_LIBRARY_PATH", "/bundle/Frameworks")
+        monkeypatch.setenv("DYLD_LIBRARY_PATH_ORIG", "/usr/local/lib")
+
+        runner.run_binary(["/usr/local/bin/ffmpeg", "-i", "a.wav"], timeout=5.0)
+        _, mac_kwargs = mock_popen.call_args_list[1]
+        assert mac_kwargs["env"]["DYLD_LIBRARY_PATH"] == "/usr/local/lib"
+        assert mac_kwargs["env"]["PYINSTALLER_RESET_ENVIRONMENT"] == "1"

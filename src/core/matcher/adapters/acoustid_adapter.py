@@ -49,6 +49,7 @@ class AcoustIDAdapter:
         self._locator = locator or BinaryLocator()
         self._runner = runner or SilentProcessRunner()
         self._http_client = http_client
+        self._owned_client: httpx.AsyncClient | None = None
         self._rate_limit_delay = rate_limit_delay
         self._min_score = min_score
         self._last_request_time: float = 0.0
@@ -99,6 +100,14 @@ class AcoustIDAdapter:
             raise RecognitionEngineError(
                 f"Failed to parse fpcalc JSON output: {exc}") from exc
 
+    def _get_client(self) -> httpx.AsyncClient:
+        """Return injected AsyncClient or lazily create/recreate an owned pooled client."""
+        if self._http_client is not None:
+            return self._http_client
+        if self._owned_client is None or self._owned_client.is_closed:
+            self._owned_client = httpx.AsyncClient(timeout=DEFAULT_HTTP_TIMEOUT_SEC)
+        return self._owned_client
+
     async def identify(
         self,
         audio_path: Path,
@@ -138,15 +147,10 @@ class AcoustIDAdapter:
 
         try:
             self._last_request_time = time.monotonic()
-            if self._http_client is not None:
-                resp = await self._http_client.post(ACOUSTID_LOOKUP_ENDPOINT, data=params)
-                resp.raise_for_status()
-                payload = resp.json()
-            else:
-                async with httpx.AsyncClient(timeout=DEFAULT_HTTP_TIMEOUT_SEC) as client:
-                    resp = await client.post(ACOUSTID_LOOKUP_ENDPOINT, data=params)
-                    resp.raise_for_status()
-                    payload = resp.json()
+            client = self._get_client()
+            resp = await client.post(ACOUSTID_LOOKUP_ENDPOINT, data=params)
+            resp.raise_for_status()
+            payload = resp.json()
         except Exception as exc:
             logger.warning("AcoustID request failed for %s: %s",
                            audio_path.name, exc)
@@ -201,5 +205,8 @@ class AcoustIDAdapter:
         return tuple(matches)
 
     async def aclose(self) -> None:
-        """Release underlying network sessions, connection pools, or child resources."""
-        # Ephemeral httpx clients are closed per-request in async with blocks
+        """Release internally owned httpx.AsyncClient without closing injected clients."""
+        client = self._owned_client
+        self._owned_client = None
+        if client is not None and not client.is_closed:
+            await client.aclose()

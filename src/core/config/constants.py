@@ -47,6 +47,8 @@ MIGRATION_V2_VERSION: int = 2
 MIGRATION_V2_NAME: str = "002_milestone2_harvester_and_catalog"
 MIGRATION_V3_VERSION: int = 3
 MIGRATION_V3_NAME: str = "003_scan_candidates_and_matches"
+MIGRATION_V4_VERSION: int = 4
+MIGRATION_V4_NAME: str = "004_pklz_track_cache"
 
 # Local Matcher & Candidate Scanning Constants
 LOCAL_MATCH_MIN_HASH_THRESHOLD: int = 5
@@ -118,6 +120,8 @@ TRACKING_QUERY_PREFIX: str = "utm_"
 PART_FILE_SUFFIX: str = ".part"
 PKLZ_EXTENSION: str = ".pklz"
 PKLZ_TEMP_SUFFIX: str = ".pklz.tmp"
+PKLZ_DEFAULT_COMPRESSLEVEL: int = 2
+PKLZ_STATS_MARKER_PREFIX: str = "ASTERISMO_PKLZ_STATS "
 FFMPEG_SLICE_TIMEOUT_SEC: float = 300.0
 FFPROBE_TIMEOUT_SEC: float = 30.0
 DEFAULT_PROBE_WORKER_COUNT: int = 4
@@ -271,6 +275,8 @@ DEFAULT_ALLOW_CLOUD_LONG_SCAN: bool = False
 SYNTH_TEMP_DIRNAME: str = ".tmp_variations"
 SYNTH_DEFAULT_SAMPLERATE: int = 44100
 SYNTH_FFMPEG_TIMEOUT_SEC: float = 120.0
+DEFAULT_SYNTH_MAX_WORKERS: int = 4
+FILTER_NAME_AFORMAT: str = "aformat"
 FILTER_NAME_RUBBERBAND: str = "rubberband"
 FILTER_NAME_ASETRATE: str = "asetrate"
 FILTER_NAME_ARESAMPLE: str = "aresample"

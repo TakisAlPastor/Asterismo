@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 from pathlib import Path
-from unittest.mock import MagicMock
+import threading
+from unittest.mock import MagicMock, patch
+import weakref
 
 from PySide6.QtCore import QEventLoop, QTimer
 from PySide6.QtWidgets import QApplication
@@ -162,3 +164,96 @@ def test_dependency_doctor_view_consecutive_diagnostics_do_not_crash(
     assert view._worker_thread is None
     assert view._worker is None
     assert mock_doctor_service.check_audfprint.call_count == 2
+
+
+def test_dependency_doctor_view_keeps_worker_alive_until_qthread_wait_completes(
+    qapp: QApplication,
+) -> None:
+    """Verify DoctorWorker is not released before QThread.wait() finishes during teardown."""
+    release_worker = threading.Event()
+    ok_status = DependencyStatus(name="mock", state=DependencyState.OK)
+
+    def _gated_check(*_args: object, **_kwargs: object) -> DependencyStatus:
+        release_worker.wait(timeout=2.0)
+        return ok_status
+
+    mock_doctor_service = MagicMock(spec=DependencyDoctorService)
+    mock_doctor_service.check_binary.side_effect = _gated_check
+    mock_doctor_service.check_audfprint.return_value = ok_status
+    mock_doctor_service.check_python_packages.return_value = ok_status
+
+    view = DependencyDoctorView(doctor_service=mock_doctor_service)
+    view.start_diagnostics()
+
+    thread = view._worker_thread
+    worker = view._worker
+    assert thread is not None
+    assert worker is not None
+    worker_ref = weakref.ref(worker)
+    del worker
+
+    worker_alive_on_wait: list[bool] = []
+    original_wait = thread.wait
+
+    def _spy_wait(timeout_ms: int = -1) -> bool:
+        worker_alive_on_wait.append(worker_ref() is not None)
+        return original_wait(timeout_ms)
+
+    with patch.object(thread, "wait", side_effect=_spy_wait):
+        release_worker.set()
+        _wait_for_thread_completion(qapp, view)
+
+    assert worker_alive_on_wait
+    assert worker_alive_on_wait[0] is True
+    assert view._worker is None
+    assert view._worker_thread is None
+
+
+def test_harvester_view_keeps_worker_alive_until_qthread_wait_completes(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    """Verify HarvesterWorker is not released before QThread.wait() finishes during teardown."""
+    release_worker = threading.Event()
+    summary = HarvestRunSummary(
+        tasks_completed=0,
+        tasks_skipped=0,
+        tasks_failed=0,
+        pklz_files_created=(),
+        was_stopped=False,
+    )
+
+    def _gated_run(*_args: object, **_kwargs: object) -> HarvestRunSummary:
+        release_worker.wait(timeout=2.0)
+        return summary
+
+    mock_service = MagicMock(spec=HarvesterService)
+    mock_service.list_queue.return_value = []
+    mock_service.run_queue.side_effect = _gated_run
+    mock_settings_repo = MagicMock(spec=SettingsRepository)
+    mock_settings_repo.load.return_value = AppSettings(paths=WorkspacePaths.default(tmp_path))
+
+    view = HarvesterView(harvester_service=mock_service, settings_repo=mock_settings_repo)
+    view._start_queue_btn.click()
+
+    thread = view._worker_thread
+    worker = view._worker
+    assert thread is not None
+    assert worker is not None
+    worker_ref = weakref.ref(worker)
+    del worker
+
+    worker_alive_on_wait: list[bool] = []
+    original_wait = thread.wait
+
+    def _spy_wait(timeout_ms: int = -1) -> bool:
+        worker_alive_on_wait.append(worker_ref() is not None)
+        return original_wait(timeout_ms)
+
+    with patch.object(thread, "wait", side_effect=_spy_wait):
+        release_worker.set()
+        _wait_for_thread_completion(qapp, view)
+
+    assert worker_alive_on_wait
+    assert worker_alive_on_wait[0] is True
+    assert view._worker is None
+    assert view._worker_thread is None

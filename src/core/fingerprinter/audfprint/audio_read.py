@@ -48,6 +48,21 @@ HAVE_FFMPEG = True
 _AUDIO_STREAM_RE = re.compile(r"stream\s+#\d+:\d+.*audio:")
 _STDERR_TAIL_LINES = 20
 _STDERR_PREVIEW_CHARS = 500
+_ACTIVE_PROCS_LOCK = threading.Lock()
+_ACTIVE_FFMPEG_PROCS = set()
+
+
+def terminate_active_ffmpeg_processes():
+    """Terminate all active FFmpegAudioFile subprocesses tracked in-process."""
+    with _ACTIVE_PROCS_LOCK:
+        procs = list(_ACTIVE_FFMPEG_PROCS)
+        _ACTIVE_FFMPEG_PROCS.clear()
+    for proc in procs:
+        if proc.poll() is None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
 
 try:
     from src.core.process.env_utils import (
@@ -256,6 +271,8 @@ class FFmpegAudioFile(object):
             startupinfo=startupinfo,
             env=_sanitize_frozen_external_env(os.environ),
         )
+        with _ACTIVE_PROCS_LOCK:
+            _ACTIVE_FFMPEG_PROCS.add(self.proc)
 
         # Start another thread to consume the standard output of the
         # process, which contains raw audio data.
@@ -395,6 +412,8 @@ class FFmpegAudioFile(object):
         """Close the ffmpeg process used to perform the decoding."""
         # Kill the process if it is still running and close stream descriptors
         if hasattr(self, 'proc') and self.proc is not None:
+            with _ACTIVE_PROCS_LOCK:
+                _ACTIVE_FFMPEG_PROCS.discard(self.proc)
             if self.proc.returncode is None:
                 try:
                     self.proc.kill()

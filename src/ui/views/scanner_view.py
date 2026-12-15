@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
+import time
 from PySide6.QtCore import QEvent, QObject, QPoint, Qt, QThread, Signal, Slot
 from PySide6.QtGui import QKeyEvent
 from PySide6.QtWidgets import (
@@ -73,6 +74,8 @@ from src.ui.theme import (
     LAYOUT_SPACING_SMALL,
     LAYOUT_SPACING_STD,
 )
+from src.ui import strings as ui_strings
+from src.ui.workers.candidate_worker import CandidateReconcileWorker
 from src.ui.workers.lifecycle import (
     finalize_finished_qthread,
     is_thread_running,
@@ -123,9 +126,13 @@ class ScannerView(QWidget):
         )
 
         self._candidates: list[ScanCandidateRecord] = []
+        self._match_counts: dict[int, int] = {}
         self._catalog_entries: list[PklzCatalogEntry] = []
         self._worker_thread: QThread | None = None
         self._worker: MatcherWorker | None = None
+        self._reconcile_thread: QThread | None = None
+        self._reconcile_worker: CandidateReconcileWorker | None = None
+        self._shutting_down: bool = False
 
         self._init_ui()
         settings = self._settings_repo.load() if self._settings_repo else None
@@ -133,7 +140,8 @@ class ScannerView(QWidget):
             self.set_scan_mode(settings.scan_mode)
             self._cb_allow_cloud_long_scan.setChecked(settings.allow_cloud_long_scan)
         self.reload_databases()
-        self.reload_candidates()
+        self.refresh_candidates_from_db()
+        self.start_candidate_reconciliation()
         self.refresh_credential_status()
 
     def showEvent(self, event: QEvent) -> None:
@@ -183,7 +191,7 @@ class ScannerView(QWidget):
         cand_toolbar.addWidget(self._btn_select_unscanned)
 
         self._btn_refresh_cand = QPushButton("Refresh Files", left_widget)
-        self._btn_refresh_cand.clicked.connect(self.reload_candidates)
+        self._btn_refresh_cand.clicked.connect(self.start_candidate_reconciliation)
         cand_toolbar.addWidget(self._btn_refresh_cand)
 
         self._btn_purge_missing = QPushButton("Purge Missing", left_widget)
@@ -684,7 +692,7 @@ class ScannerView(QWidget):
         if deleted > 0:
             self.log_requested.emit(
                 f"[-] Purged {deleted} missing candidate(s) from database.")
-        self.reload_candidates()
+        self.refresh_candidates_from_db()
 
     @Slot()
     def _delete_selected_candidates(self) -> None:
@@ -706,22 +714,91 @@ class ScannerView(QWidget):
             deleted = self._candidate_repo.delete_candidates(cand_ids)
             self.log_requested.emit(
                 f"[-] Removed {deleted} candidate(s) from database.")
-            self.reload_candidates()
+            self.refresh_candidates_from_db()
+
+    @Slot()
+    def refresh_candidates_from_db(self) -> None:
+        """Reload candidates and single-query match counts directly from SQLite."""
+        self._candidates = self._candidate_repo.list_candidates()
+        raw_counts = self._candidate_repo.get_match_counts_by_candidate()
+        self._match_counts = dict(raw_counts) if isinstance(raw_counts, dict) else {}
+        self._apply_candidate_filter(self._cand_filter_combo.text())
+
+    @Slot()
+    def start_candidate_reconciliation(self) -> None:
+        """Reconcile input_dir on a background QThread without blocking the Qt main thread."""
+        if self._shutting_down or is_thread_running(self._reconcile_thread):
+            return
+
+        settings = self._settings_repo.load() if self._settings_repo else None
+        if settings is None:
+            return
+        input_dir = settings.paths.input_dir
+        if not input_dir.is_dir():
+            return
+
+        if not is_thread_running(self._worker_thread):
+            self._status_label.setText(ui_strings.SCANNER_RECONCILING_CANDIDATES)
+
+        self._reconcile_thread = QThread(self)
+        self._reconcile_worker = CandidateReconcileWorker(
+            reconciler=self._reconciler,
+            input_dir=input_dir,
+            probe_durations=False,
+        )
+        self._reconcile_worker.moveToThread(self._reconcile_thread)
+
+        self._reconcile_thread.started.connect(self._reconcile_worker.run)
+        self._reconcile_worker.status_changed.connect(self._on_reconcile_status)
+        self._reconcile_worker.reconciliation_completed.connect(
+            self._on_reconcile_completed
+        )
+        self._reconcile_worker.error_occurred.connect(self._on_reconcile_error)
+        self._reconcile_worker.finished.connect(self._reconcile_thread.quit)
+        self._reconcile_worker.finished.connect(self._reconcile_worker.deleteLater)
+        self._reconcile_thread.finished.connect(self._on_reconcile_teardown)
+
+        self._reconcile_thread.start()
+
+    @Slot(str)
+    def _on_reconcile_status(self, message: str) -> None:
+        if not self._shutting_down and not is_thread_running(self._worker_thread):
+            self._status_label.setText(message)
+
+    @Slot(object)
+    def _on_reconcile_completed(self, result: object) -> None:
+        if self._shutting_down:
+            return
+        self.refresh_candidates_from_db()
+        if not is_thread_running(self._worker_thread) and result is not None:
+            total = getattr(result, "total_candidates", len(self._candidates))
+            self._status_label.setText(
+                ui_strings.SCANNER_RECONCILE_COMPLETE_FMT.format(total=total)
+            )
+
+    @Slot(str)
+    def _on_reconcile_error(self, err: str) -> None:
+        if self._shutting_down:
+            return
+        msg = ui_strings.SCANNER_RECONCILE_ERROR_FMT.format(error=err)
+        if not is_thread_running(self._worker_thread):
+            self._status_label.setText(msg)
+        self.log_requested.emit(f"[!] {msg}")
+
+    @Slot()
+    def _on_reconcile_teardown(self) -> None:
+        thread = self._reconcile_thread
+        worker = self._reconcile_worker
+        self._reconcile_worker = None
+        self._reconcile_thread = None
+        finalize_finished_qthread(thread, worker=worker)
+        del worker
 
     @Slot()
     def reload_candidates(self) -> None:
-        """Scan configured input_audio_dir and refresh candidate table."""
-        settings = self._settings_repo.load()
-        input_dir = settings.paths.input_dir
-        if input_dir.is_dir():
-            try:
-                self._reconciler.reconcile_directory(
-                    input_dir, probe_durations=False)
-            except Exception as exc:
-                logger.warning("Error reconciling candidates: %s", exc)
-
-        self._candidates = self._candidate_repo.list_candidates()
-        self._apply_candidate_filter(self._cand_filter_combo.text())
+        """Refresh candidate table from SQLite immediately and trigger async disk reconciliation."""
+        self.refresh_candidates_from_db()
+        self.start_candidate_reconciliation()
 
     @Slot(str)
     def export_report(self, format_type: str = REPORT_FORMAT_JSON) -> Path | None:
@@ -799,13 +876,12 @@ class ScannerView(QWidget):
             long_text = cand.long_scanned_at[:19] if cand.long_scanned_at else "-"
             self._cand_table.setItem(row, 5, QTableWidgetItem(long_text))
 
-            # Matches Count
-            matches = self._candidate_repo.get_matches_for_candidate(
-                cand.id) if cand.id else []
-            match_item = QTableWidgetItem(str(len(matches)))
-            if matches:
+            # Matches Count (preloaded in memory via single GROUP BY query)
+            match_count = self._match_counts.get(cand.id, 0) if cand.id else 0
+            match_item = QTableWidgetItem(str(match_count))
+            if match_count > 0:
                 match_item.setForeground(Qt.GlobalColor.cyan)
-                match_item.setToolTip(f"{len(matches)} match hits detected")
+                match_item.setToolTip(f"{match_count} match hits detected")
             self._cand_table.setItem(row, 6, match_item)
 
     # ------------------- Database Selector Helpers -------------------
@@ -1056,17 +1132,22 @@ class ScannerView(QWidget):
             self._status_label.setText("Cancelling scan...")
 
     def request_cancel(self) -> None:
-        """Request cooperative cancellation of active scan worker without altering UI if idle."""
+        """Request cooperative cancellation of active scan and candidate reconciliation workers."""
+        self._shutting_down = True
         if self._worker is not None and is_thread_running(self._worker_thread):
             self._worker.cancel()
+        if self._reconcile_worker is not None and is_thread_running(self._reconcile_thread):
+            self._reconcile_worker.cancel()
 
     def shutdown_worker(self, timeout_ms: int = WORKER_SHUTDOWN_TIMEOUT_MS) -> bool:
-        """Stop active MatcherWorker thread boundedly before window teardown."""
+        """Stop active MatcherWorker and CandidateReconcileWorker threads within shared budget."""
         self.request_cancel()
+        deadline = time.monotonic() + max(0, int(timeout_ms)) / 1000.0
+
         thread = self._worker_thread
         worker = self._worker
 
-        def _disconnect() -> None:
+        def _disconnect_scan() -> None:
             if worker is not None:
                 for sig, slot in (
                     (worker.status_changed, self._status_label.setText),
@@ -1086,15 +1167,46 @@ class ScannerView(QWidget):
                 except RuntimeError:
                     pass
 
-        stopped = shutdown_qthread(
+        rem_ms = max(0, int((deadline - time.monotonic()) * 1000.0))
+        stopped_scan = shutdown_qthread(
             thread,
             worker,
-            timeout_ms=timeout_ms,
-            disconnect_signals=_disconnect,
+            timeout_ms=rem_ms,
+            disconnect_signals=_disconnect_scan,
         )
         self._worker = None
         self._worker_thread = None
-        return stopped
+
+        rec_thread = self._reconcile_thread
+        rec_worker = self._reconcile_worker
+
+        def _disconnect_reconcile() -> None:
+            if rec_worker is not None:
+                for sig, slot in (
+                    (rec_worker.status_changed, self._on_reconcile_status),
+                    (rec_worker.reconciliation_completed, self._on_reconcile_completed),
+                    (rec_worker.error_occurred, self._on_reconcile_error),
+                ):
+                    try:
+                        sig.disconnect(slot)
+                    except RuntimeError:
+                        pass
+            if rec_thread is not None:
+                try:
+                    rec_thread.finished.disconnect(self._on_reconcile_teardown)
+                except RuntimeError:
+                    pass
+
+        rem_ms = max(0, int((deadline - time.monotonic()) * 1000.0))
+        stopped_reconcile = shutdown_qthread(
+            rec_thread,
+            rec_worker,
+            timeout_ms=rem_ms,
+            disconnect_signals=_disconnect_reconcile,
+        )
+        self._reconcile_worker = None
+        self._reconcile_thread = None
+        return stopped_scan and stopped_reconcile
 
     @Slot(str, str)
     def _on_variation_progress(self, filename: str, variation_label: str) -> None:
@@ -1109,13 +1221,13 @@ class ScannerView(QWidget):
 
     @Slot(object)
     def _on_candidate_completed(self, result: object) -> None:
-        """Update candidate table row state when a candidate completes."""
-        self.reload_candidates()
+        """Update candidate table row state from SQLite without walking disk."""
+        self.refresh_candidates_from_db()
 
     @Slot(list)
     def _on_scan_completed(self, results: list) -> None:
-        """Process scan completion event."""
-        self.reload_candidates()
+        """Process scan completion event from SQLite without walking disk."""
+        self.refresh_candidates_from_db()
         self._status_label.setText(
             f"Scan finished. Processed {len(results)} tracks.")
 
@@ -1123,9 +1235,11 @@ class ScannerView(QWidget):
     def _on_worker_teardown(self) -> None:
         """Restore button states when worker terminates."""
         thread = self._worker_thread
+        worker = self._worker
         self._worker = None
         self._worker_thread = None
-        finalize_finished_qthread(thread)
+        finalize_finished_qthread(thread, worker=worker)
+        del worker
         self._btn_start_scan.setEnabled(True)
         self._btn_cancel_scan.setEnabled(False)
         self._progress_bar.setVisible(False)

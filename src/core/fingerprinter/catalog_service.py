@@ -138,7 +138,7 @@ class CatalogService:
                 prefix, batch_idx = extract_prefix_and_batch(
                     resolved_file, resolved_root)
 
-                self._repo.upsert_entry(
+                entry = self._repo.upsert_entry(
                     file_path=stats.file_path,
                     prefix_label=prefix,
                     batch_index=batch_idx,
@@ -147,6 +147,8 @@ class CatalogService:
                     file_size_bytes=stats.file_size_bytes,
                     sha256_hash=stats.sha256_hash,
                 )
+                if stats.track_names:
+                    self._repo.upsert_track_cache(entry.id, stats.track_names)
                 new_or_updated += 1
             except (FingerprintBuilderError, OSError) as exc:
                 logger.warning(
@@ -179,22 +181,49 @@ class CatalogService:
             raise CatalogServiceError(
                 f"Inspection failed for {file_path.name}: {exc}") from exc
 
-    def get_database_track_names(self, file_path: Path) -> list[str]:
-        """Load and extract track title strings from a target .pklz hash table."""
-        ensure_audfprint_importable()
-        import hash_table  # type: ignore[import-not-found]
+    def get_cached_database_track_names(self, file_path: Path) -> list[str] | None:
+        """Return cached track names from SQLite if the file exists and its size matches."""
+        resolved_path = file_path.resolve()
+        if not resolved_path.is_file():
+            return None
+        cached = self._repo.get_track_cache(resolved_path)
+        if cached is None:
+            return None
+        cached_size, cached_names = cached
+        try:
+            current_size = resolved_path.stat().st_size
+        except OSError:
+            return None
+        if current_size != cached_size:
+            return None
+        return cached_names
 
+    def get_database_track_names(self, file_path: Path) -> list[str]:
+        """Load and extract track title strings from SQLite cache or a target .pklz hash table."""
         resolved_path = file_path.resolve()
         if not resolved_path.is_file():
             raise CatalogServiceError(
                 f"Database file not found: {resolved_path}")
 
+        cached = self.get_cached_database_track_names(resolved_path)
+        if cached is not None:
+            return cached
+
+        ensure_audfprint_importable()
+        import hash_table  # type: ignore[import-not-found]
+
         try:
             ht = hash_table.HashTable(str(resolved_path))
-            return [str(n) for n in getattr(ht, "names", []) if n is not None]
+            names = [str(n) for n in getattr(ht, "names", []) if n is not None]
         except Exception as exc:
             raise CatalogServiceError(
                 f"Failed to read track names from {file_path.name}: {exc}") from exc
+
+        # Backfill SQLite track cache when the archive is registered in pklz_catalog
+        entry = self._repo.get_by_path(resolved_path)
+        if entry is not None:
+            self._repo.upsert_track_cache(entry.id, names)
+        return names
 
     def list_catalog(self, prefix_label: str | None = None) -> list[PklzCatalogEntry]:
         """Fetch indexed catalog entries from SQLite."""

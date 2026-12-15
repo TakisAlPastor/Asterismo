@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import threading
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 import pytest
 
 from src.core.config.constants import MEMORY_DB_TARGET
@@ -33,7 +33,9 @@ def test_reconcile_discovers_audio_and_ignores_others(
     """Verify recursive audio discovery and skipping non-audio files."""
     repo = CandidateRepository(memory_db)
     mock_splitter = MagicMock()
-    mock_splitter.probe_duration.return_value = 142.5
+    mock_splitter.probe_durations_parallel.side_effect = (
+        lambda files, **kwargs: {f: 142.5 for f in files}
+    )
 
     reconciler = CandidateReconciler(
         candidate_repo=repo, splitter=mock_splitter)
@@ -217,3 +219,50 @@ def test_reconcile_discovers_mp4_webm_and_ignores_hidden_staging_dirs(
     assert res.discovered_files == 4
     discovered_names = {c.file_name for c in repo.list_candidates()}
     assert discovered_names == {"clip.mp3", "clip.wav", "video_audio.mp4", "stream.webm"}
+
+
+def test_reconcile_preloads_candidates_in_single_query_and_probes_in_parallel(
+    memory_db: DatabaseManager, tmp_path: Path
+) -> None:
+    """Verify CandidateReconciler preloads in one query, uses probe_durations_parallel, and batches writes."""
+    repo = CandidateRepository(memory_db)
+    mock_splitter = MagicMock()
+    mock_splitter.probe_durations_parallel.side_effect = (
+        lambda files, **kwargs: {f: 180.0 for f in files}
+    )
+    reconciler = CandidateReconciler(candidate_repo=repo, splitter=mock_splitter)
+
+    input_dir = tmp_path / "audio"
+    input_dir.mkdir()
+    for name in ("a.mp3", "b.mp3", "c.mp3"):
+        (input_dir / name).write_bytes(b"AUDIO_BYTES")
+
+    with (
+        patch.object(repo, "list_candidates", wraps=repo.list_candidates) as list_spy,
+        patch.object(
+            repo, "get_candidate_by_path", wraps=repo.get_candidate_by_path
+        ) as get_by_path_spy,
+        patch.object(
+            repo,
+            "apply_reconciliation_batch",
+            wraps=repo.apply_reconciliation_batch,
+        ) as batch_spy,
+    ):
+        res1 = reconciler.reconcile_directory(input_dir, probe_durations=True)
+
+    assert res1.discovered_files == 3
+    assert res1.new_candidates == 3
+    assert res1.total_candidates == 3
+    assert list_spy.call_count == 1
+    assert get_by_path_spy.call_count == 0
+    assert batch_spy.call_count == 1
+    mock_splitter.probe_durations_parallel.assert_called_once()
+    assert len(mock_splitter.probe_durations_parallel.call_args[0][0]) == 3
+    mock_splitter.probe_duration.assert_not_called()
+
+    # Second run with durations already cached should not re-probe
+    mock_splitter.probe_durations_parallel.reset_mock()
+    res2 = reconciler.reconcile_directory(input_dir, probe_durations=True)
+    assert res2.new_candidates == 0
+    assert res2.updated_candidates == 0
+    mock_splitter.probe_durations_parallel.assert_not_called()

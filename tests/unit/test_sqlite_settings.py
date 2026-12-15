@@ -641,13 +641,15 @@ class TestAtomicMigrations:
     def test_all_migrations_v1_to_v3_and_trigger_migration_roundtrip(
         self, tmp_path: Path, use_memory: bool
     ) -> None:
-        """Existing V1-V3 migrations and compound trigger migrations apply and roll back cleanly."""
+        """Existing migrations and compound trigger migrations apply and roll back cleanly."""
         target: Path | str = MEMORY_DB_TARGET if use_memory else tmp_path / "all_migrations.db"
         db = DatabaseManager(target)
         try:
-            v4_trigger = Migration(
-                version=4,
-                name="trigger_test_v4",
+            next_version = ALL_MIGRATIONS[-1].version + 1
+            expected_count = len(ALL_MIGRATIONS) + 1
+            next_trigger = Migration(
+                version=next_version,
+                name=f"trigger_test_v{next_version}",
                 up_sql="""
                 CREATE TABLE trigger_audit (id INTEGER PRIMARY KEY, msg TEXT NOT NULL);
                 CREATE TRIGGER trg_settings_audit AFTER INSERT ON app_settings
@@ -660,10 +662,10 @@ class TestAtomicMigrations:
                 DROP TABLE IF EXISTS trigger_audit;
                 """,
             )
-            manager = MigrationManager(db, migrations=(*ALL_MIGRATIONS, v4_trigger))
+            manager = MigrationManager(db, migrations=(*ALL_MIGRATIONS, next_trigger))
 
-            assert manager.apply_all() == 4
-            assert manager.current_version() == 4
+            assert manager.apply_all() == expected_count
+            assert manager.current_version() == next_version
 
             db.execute(
                 "INSERT INTO app_settings (key, value_json) VALUES (?, ?);",
@@ -673,12 +675,87 @@ class TestAtomicMigrations:
             assert audit is not None
             assert audit["msg"] == "added; theme"
 
-            assert manager.rollback_to(0) == 4
+            assert manager.rollback_to(0) == expected_count
             assert manager.current_version() == 0
             remaining_tables = db.query_all(
                 "SELECT name FROM sqlite_master WHERE type='table' AND name != 'schema_migrations' AND name NOT LIKE 'sqlite_%';"
             )
             assert remaining_tables == []
+        finally:
+            db.close()
+
+    @pytest.mark.parametrize("use_memory", [False, True], ids=["file_wal", "memory"])
+    def test_migration_v4_upgrade_from_v3_cascade_and_rollback(
+        self, tmp_path: Path, use_memory: bool
+    ) -> None:
+        """MIGRATION_V4 upgrades V3 atomically without data loss, enforces ON DELETE CASCADE, and rolls back cleanly."""
+        from src.core.config.constants import MIGRATION_V4_NAME, MIGRATION_V4_VERSION
+        from src.core.database.migrations import MIGRATION_V2, MIGRATION_V3, MIGRATION_V4
+
+        assert MIGRATION_V4.version == MIGRATION_V4_VERSION == 4
+        assert MIGRATION_V4.name == MIGRATION_V4_NAME == "004_pklz_track_cache"
+        assert MIGRATION_V4 in ALL_MIGRATIONS
+
+        target: Path | str = MEMORY_DB_TARGET if use_memory else tmp_path / "v4_upgrade.db"
+        db = DatabaseManager(target)
+        try:
+            # Start at V3 with existing data
+            v3_manager = MigrationManager(
+                db, migrations=(MIGRATION_V1, MIGRATION_V2, MIGRATION_V3)
+            )
+            assert v3_manager.apply_all() == 3
+            assert v3_manager.current_version() == 3
+
+            db.execute(
+                """
+                INSERT INTO pklz_catalog (
+                    file_path, file_name, prefix_label, batch_index,
+                    track_count, total_hashes, file_size_bytes, sha256_hash
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+                """,
+                ("/tmp/db1.pklz", "db1.pklz", "pack", 1, 2, 100, 512, "abc123"),
+            )
+            cat_row = db.query_one("SELECT id FROM pklz_catalog WHERE file_name = ?;", ("db1.pklz",))
+            assert cat_row is not None
+            catalog_id = int(cat_row["id"])
+
+            # Upgrade to V4
+            v4_manager = MigrationManager(db, migrations=ALL_MIGRATIONS)
+            assert v4_manager.apply_all() == 1
+            assert v4_manager.current_version() == 4
+
+            # Existing catalog row preserved
+            preserved = db.query_one("SELECT file_name, sha256_hash FROM pklz_catalog WHERE id = ?;", (catalog_id,))
+            assert preserved is not None
+            assert preserved["file_name"] == "db1.pklz"
+            assert preserved["sha256_hash"] == "abc123"
+
+            # Insert cache row and verify ON DELETE CASCADE
+            db.execute(
+                "INSERT INTO pklz_track_cache (catalog_id, track_names_json) VALUES (?, ?);",
+                (catalog_id, '["Song A", "Song B"]'),
+            )
+            db.execute("DELETE FROM pklz_catalog WHERE id = ?;", (catalog_id,))
+            cache_after_delete = db.query_one(
+                "SELECT count(*) AS cnt FROM pklz_track_cache WHERE catalog_id = ?;",
+                (catalog_id,),
+            )
+            assert cache_after_delete is not None
+            assert cache_after_delete["cnt"] == 0
+
+            # Rollback to V3 drops pklz_track_cache cleanly
+            assert v4_manager.rollback_to(3) == 1
+            assert v4_manager.current_version() == 3
+            table_row = db.query_one(
+                "SELECT count(*) AS cnt FROM sqlite_master WHERE type='table' AND name='pklz_track_cache';"
+            )
+            assert table_row is not None
+            assert table_row["cnt"] == 0
+
+            # Re-apply V4 and rollback all the way to V0
+            assert v4_manager.apply_all() == 1
+            assert v4_manager.rollback_to(0) == 4
+            assert v4_manager.current_version() == 0
         finally:
             db.close()
 

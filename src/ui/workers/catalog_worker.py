@@ -66,3 +66,46 @@ class CatalogWorker(QObject):
             self.error_occurred.emit(str(exc))
         finally:
             self.finished.emit()
+
+
+class CatalogTrackLoaderWorker(QObject):
+    """QThread worker loading track names from an uncached .pklz archive off the Qt main thread."""
+
+    tracks_loaded = Signal(int, list)  # (request_id, track_names)
+    error_occurred = Signal(int, str)  # (request_id, error_message)
+    finished = Signal()
+
+    def __init__(
+        self,
+        catalog_service: CatalogService,
+        request_id: int,
+        file_path: Path,
+        parent: QObject | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._service = catalog_service
+        self._request_id = request_id
+        self._file_path = file_path
+        self._cancel_event = threading.Event()
+
+    def cancel(self) -> None:
+        """Signal cooperative cancellation before emitting results."""
+        self._cancel_event.set()
+
+    @Slot()
+    def run(self) -> None:
+        """Load track names via CatalogService and emit generation-tagged results."""
+        try:
+            if self._cancel_event.is_set():
+                return
+            track_names = self._service.get_database_track_names(self._file_path)
+            if not self._cancel_event.is_set():
+                self.tracks_loaded.emit(self._request_id, track_names)
+        except Exception as exc:
+            logger.warning(
+                "CatalogTrackLoaderWorker failed for %s: %s", self._file_path.name, exc
+            )
+            if not self._cancel_event.is_set():
+                self.error_occurred.emit(self._request_id, str(exc))
+        finally:
+            self.finished.emit()

@@ -7,29 +7,29 @@ Ensures `.pklz` acoustic fingerprint compilation fails fast instead of producing
 ## Requirements
 
 ### Requirement: Zero-Hash `.pklz` Rejection and Unreadable Track Isolation
-`Analyzer.ingest()` SHALL NOT register tracks in `HashTable.names` when zero hashes are extracted, `audfprint.py` SHALL NOT raise `ZeroDivisionError` when total decoded duration is zero, and `FingerprintBuilderService` SHALL reject any compiled batch with `total_hashes == 0` by raising `FingerprintBuilderError` without saving or cataloging an empty `.pklz` file.
+`Analyzer.ingest()` SHALL NOT register tracks in `HashTable.names` when zero hashes are extracted, `audfprint.py` SHALL NOT raise `ZeroDivisionError` when total decoded duration is zero, and `FingerprintBuilderService` SHALL reject any compiled batch with `total_hashes == 0` by raising `FingerprintBuilderError` without saving or cataloging an empty `.pklz` file, including under parallel in-process extraction and single-pass subprocess metadata emission.
 
 #### Scenario: In-process batch with all unreadable files fails without writing a 0-hash `.pklz`
-- **GIVEN** a batch of audio files where decoding fails or yields 0 hashes for every track
+- **GIVEN** a batch of audio files where decoding fails or yields 0 hashes for every track (with `worker_count == 1` or `worker_count > 1`)
 - **WHEN** `FingerprintBuilderService.build_batch_inprocess()` or `build_batches()` runs
 - **THEN** no `.pklz` or temporary `.tmp` file SHALL remain on disk, no entry SHALL be inserted into `pklz_catalog`, and `FingerprintBuilderError` SHALL be raised with the unreadable file count and diagnostic guidance.
 
 #### Scenario: Subprocess batch with all unreadable files fails cleanly without ZeroDivisionError
 - **GIVEN** a subprocess or multi-part batch where every input audio file fails to decode under `-C` (`--continue-on-error`)
-- **WHEN** `audfprint.py` executes `new` and `FingerprintBuilderService.build_batch_subprocess()` inspects the result
-- **THEN** `audfprint.py` SHALL NOT crash with `ZeroDivisionError`, `build_batch_subprocess()` SHALL unlink any temporary archive and raise `FingerprintBuilderError`, and no 0-hash `.pklz` SHALL be saved or cataloged.
+- **WHEN** `audfprint.py` executes `new` (with `--compress-level` and `--basename-only`) and `FingerprintBuilderService.build_batch_subprocess()` inspects the structured stats or archive result
+- **THEN** `audfprint.py` SHALL NOT crash with `ZeroDivisionError`, `build_batch_subprocess()` SHALL unlink any temporary archive and part intermediates and raise `FingerprintBuilderError`, and no 0-hash `.pklz` SHALL be saved or cataloged.
 
 #### Scenario: Partial batch excludes unreadable tracks from HashTable.names and logs summary
 - **GIVEN** a batch containing both valid audio files and an unreadable file
-- **WHEN** `FingerprintBuilderService.build_batches()` and `HarvesterService.run_local_disk_folder()` compile the batch
-- **THEN** only valid tracks with `> 0` hashes SHALL appear in `ht.names`, the unreadable file SHALL be reported in `unreadable_files`, the resulting `.pklz` SHALL have `total_hashes > 0`, temporary files SHALL use a single `.pklz.tmp` suffix (never `.pklz.pklz.tmp`), and `run_local_disk_folder()` SHALL log per-batch track, hash, and unreadable counts.
+- **WHEN** `FingerprintBuilderService.build_batches()` and `HarvesterService.run_local_disk_folder()` compile the batch (either via parallel in-process extraction or single-pass subprocess build)
+- **THEN** only valid tracks with `> 0` hashes SHALL appear in `ht.names` in deterministic order, the unreadable file SHALL be reported in `unreadable_files`, the resulting `.pklz` SHALL have `total_hashes > 0`, temporary files SHALL use a single `.pklz.tmp` suffix (never `.pklz.pklz.tmp`), and `run_local_disk_folder()` SHALL log per-batch track, hash, and unreadable counts.
 
 ### Requirement: Cross-Platform Track Name Sanitization and FFmpeg Stream Parsing
-Track display names extracted from `.pklz` databases SHALL strip both POSIX `/` and Windows `\` path prefixes regardless of host OS, `audio_read.FFmpegAudioFile._get_info()` SHALL match FFmpeg audio stream headers specifically with stderr diagnostics on EOF, and `audfprint_match.process_info()` SHALL use modern `psutil` APIs on all platforms.
+Track display names extracted from `.pklz` databases (including names sanitized before saving via `audfprint.py --basename-only` or via `builder._sanitize_hashtable_names()`) SHALL strip both POSIX `/` and Windows `\` path prefixes regardless of host OS, `audio_read.FFmpegAudioFile._get_info()` SHALL match FFmpeg audio stream headers specifically with stderr diagnostics on EOF, and `audfprint_match.process_info()` SHALL use modern `psutil` APIs on all platforms.
 
 #### Scenario: Windows-authored `.pklz` path displays bare filename on Linux and macOS
 - **GIVEN** a `.pklz` track entry containing a Windows path such as `C:\Users\demo\Music\song.mp3`
-- **WHEN** `extract_crossplatform_filename()` runs in `builder._sanitize_hashtable_names()`, `ScannerView`, or `MatcherWorker` on Linux, macOS, or Windows
+- **WHEN** `extract_crossplatform_filename()` runs in `audfprint.py --basename-only`, `builder._sanitize_hashtable_names()`, `ScannerView`, or `MatcherWorker` on Linux, macOS, or Windows
 - **THEN** it SHALL resolve `"song.mp3"` rather than returning the full Windows path string.
 
 #### Scenario: Linux path or metadata containing colon and "audio:" does not break FFmpeg header parsing

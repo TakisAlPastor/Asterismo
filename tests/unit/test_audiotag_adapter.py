@@ -4,7 +4,7 @@ from __future__ import annotations
 import asyncio
 from pathlib import Path
 import threading
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from src.core.config.constants import ENGINE_NAME_AUDIOTAG
@@ -335,5 +335,80 @@ def test_audiotag_adapter_polling_timeout_and_expired_key_breaker(dummy_audio_fi
         unconfigured = AudioTagAdapter(api_key="", locator=mock_locator)
         with pytest.raises(RecognitionEngineError, match="not configured"):
             await unconfigured.identify(dummy_audio_file)
+
+    asyncio.run(_run())
+
+
+def test_audiotag_adapter_reuses_owned_client_recreates_after_aclose_and_keeps_external_open(
+    dummy_audio_file: Path,
+) -> None:
+    """Verify AudioTagAdapter reuses owned AsyncClient across upload/polls, recreates after aclose(), and keeps external open."""
+    async def _run() -> None:
+        mock_locator = MagicMock()
+        mock_locator.locate.return_value = None
+
+        created_clients: list[MagicMock] = []
+
+        def _make_async_client(*args: object, **kwargs: object) -> MagicMock:
+            client = MagicMock()
+            client.is_closed = False
+
+            async def _aclose() -> None:
+                client.is_closed = True
+
+            client.aclose = AsyncMock(side_effect=_aclose)
+            wait_resp = MagicMock()
+            wait_resp.json.return_value = {
+                "success": True,
+                "job_status": "wait",
+                "token": "tok_pool",
+            }
+            done_resp = MagicMock()
+            done_resp.json.return_value = {
+                "success": True,
+                "result": "not found",
+            }
+            client.post = AsyncMock(side_effect=[wait_resp, done_resp])
+            created_clients.append(client)
+            return client
+
+        with patch(
+            "src.core.matcher.adapters.audiotag_adapter.httpx.AsyncClient",
+            side_effect=_make_async_client,
+        ):
+            adapter = AudioTagAdapter(
+                api_key="valid_key",
+                locator=mock_locator,
+                cooldown_min=0.0,
+                cooldown_max=0.0,
+                poll_interval=0.0,
+            )
+            # Upload + poll share one client
+            await adapter.identify(dummy_audio_file)
+            assert len(created_clients) == 1
+            assert created_clients[0].post.await_count == 2
+            created_clients[0].aclose.assert_not_awaited()
+
+            await adapter.aclose()
+            created_clients[0].aclose.assert_awaited_once()
+
+            # Recreates cleanly after aclose()
+            await adapter.identify(dummy_audio_file)
+            assert len(created_clients) == 2
+            await adapter.aclose()
+            created_clients[1].aclose.assert_awaited_once()
+
+        # External client must not be closed by aclose()
+        external_client = MagicMock()
+        external_client.aclose = AsyncMock()
+        ext_adapter = AudioTagAdapter(
+            api_key="valid_key",
+            locator=mock_locator,
+            http_client=external_client,
+            cooldown_min=0.0,
+            cooldown_max=0.0,
+        )
+        await ext_adapter.aclose()
+        external_client.aclose.assert_not_awaited()
 
     asyncio.run(_run())

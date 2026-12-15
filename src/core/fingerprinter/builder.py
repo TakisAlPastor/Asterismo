@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import os
 import re
@@ -9,8 +10,8 @@ import shutil
 import sys
 import tempfile
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, as_completed, wait
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Sequence
 import threading
@@ -36,8 +37,11 @@ from src.core.config.constants import (
     DEFAULT_FP_WORKER_COUNT,
     DEP_KEY_PYTHON,
     ENV_ASTERISMO_FFMPEG_BIN,
+    PKLZ_DEFAULT_COMPRESSLEVEL,
     PKLZ_EXTENSION,
+    PKLZ_STATS_MARKER_PREFIX,
     PKLZ_TEMP_SUFFIX,
+    STREAM_POLL_INTERVAL_SECONDS,
     UTF8_ENCODING,
 )
 from src.core.config.models import PklzCatalogEntry
@@ -80,6 +84,7 @@ class PklzInspectionStats:
     maxtime: int
     file_size_bytes: int
     sha256_hash: str
+    track_names: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -185,6 +190,92 @@ class FingerprintBuilderService:
                 "Failed sanitizing hashtable track names in %s: %s", pklz_path.name, exc)
             return 0
 
+    def _sanitize_and_inspect_hashtable(
+        self,
+        pklz_path: Path,
+        compute_sha256: bool = True,
+    ) -> PklzInspectionStats:
+        """Load a .pklz once, sanitize non-bare track names if needed, and return stats."""
+        ensure_audfprint_importable()
+        import hash_table  # type: ignore[import-not-found]
+
+        if not pklz_path.is_file():
+            raise FingerprintBuilderError(f"Database file not found: {pklz_path}")
+
+        try:
+            ht = hash_table.HashTable(str(pklz_path))
+        except Exception as exc:
+            raise FingerprintBuilderError(
+                f"Failed loading {pklz_path.name}: {exc}"
+            ) from exc
+
+        changed = False
+        for i in range(len(ht.names)):
+            if ht.names[i] is not None:
+                clean = extract_crossplatform_filename(str(ht.names[i]))
+                if clean != ht.names[i]:
+                    ht.names[i] = clean
+                    changed = True
+        if changed:
+            ht.save(str(pklz_path))
+
+        return self.inspect_hashtable(
+            ht, file_path=pklz_path, compute_sha256=compute_sha256
+        )
+
+    @staticmethod
+    def _parse_stats_marker_line(line: str) -> dict[str, Any] | None:
+        """Parse an ``ASTERISMO_PKLZ_STATS <json>`` line emitted by audfprint.py."""
+        if not line.startswith(PKLZ_STATS_MARKER_PREFIX):
+            return None
+        raw_json = line[len(PKLZ_STATS_MARKER_PREFIX):].strip()
+        try:
+            parsed = json.loads(raw_json)
+        except json.JSONDecodeError as exc:
+            logger.warning("Failed parsing structured pklz stats JSON: %s", exc)
+            return None
+        return parsed if isinstance(parsed, dict) else None
+
+    @staticmethod
+    def _build_stats_from_payload(
+        payload: dict[str, Any],
+        file_path: Path,
+        compute_sha256: bool = True,
+    ) -> PklzInspectionStats:
+        """Construct PklzInspectionStats from structured audfprint stdout metadata."""
+        raw_names = payload.get("track_names") or ()
+        track_names = tuple(str(n) for n in raw_names if n is not None)
+        track_count = int(payload.get("track_count", len(track_names)))
+        total_hashes = int(payload.get("total_hashes", 0))
+        stored_hashes = int(payload.get("stored_hashes", total_hashes))
+        dropped_hashes = max(0, total_hashes - stored_hashes)
+        dropped_pct = (
+            (100.0 * dropped_hashes / max(1, total_hashes))
+            if total_hashes > 0
+            else 0.0
+        )
+        file_size = file_path.stat().st_size if file_path.exists() else 0
+        sha256 = (
+            compute_file_sha256(file_path)
+            if (compute_sha256 and file_path.exists())
+            else ""
+        )
+        return PklzInspectionStats(
+            file_path=file_path,
+            track_count=track_count,
+            total_hashes=total_hashes,
+            stored_hashes=stored_hashes,
+            dropped_hashes=dropped_hashes,
+            dropped_percent=dropped_pct,
+            sample_rate=int(payload.get("sample_rate", AUDFPRINT_DEFAULT_SAMPLERATE)),
+            hashbits=int(payload.get("hashbits", AUDFPRINT_DEFAULT_HASHBITS)),
+            bucketsize=int(payload.get("bucketsize", AUDFPRINT_DEFAULT_BUCKETSIZE)),
+            maxtime=int(payload.get("maxtime", AUDFPRINT_DEFAULT_MAXTIME)),
+            file_size_bytes=file_size,
+            sha256_hash=sha256,
+            track_names=track_names,
+        )
+
     def inspect_hashtable(
         self,
         ht: Any,
@@ -192,9 +283,14 @@ class FingerprintBuilderService:
         compute_sha256: bool = True,
     ) -> PklzInspectionStats:
         """Inspect an in-memory HashTable instance directly without disk re-reading."""
-        track_count = sum(1 for n in ht.names if n is not None)
+        track_names = tuple(str(n) for n in ht.names if n is not None)
+        track_count = len(track_names)
         total_hashes = int(np.sum(ht.counts))
-        stored_hashes = int(np.sum(np.minimum(ht.depth, ht.counts)))
+        bucketsize = int(ht.depth)
+        if isinstance(ht.counts, (np.ndarray, list, tuple)):
+            stored_hashes = int(np.sum(np.minimum(bucketsize, ht.counts)))
+        else:
+            stored_hashes = total_hashes
         dropped_hashes = max(0, total_hashes - stored_hashes)
         dropped_pct = (100.0 * dropped_hashes /
                        max(1, total_hashes)) if total_hashes > 0 else 0.0
@@ -202,8 +298,7 @@ class FingerprintBuilderService:
         sample_rate = int(ht.params.get(
             "samplerate", AUDFPRINT_DEFAULT_SAMPLERATE))
         hashbits = int(ht.hashbits)
-        bucketsize = int(ht.depth)
-        maxtime = int(1 << ht.maxtimebits)
+        maxtime = int(1 << int(ht.maxtimebits))
         file_size = file_path.stat().st_size if file_path.exists() else 0
         sha256 = compute_file_sha256(file_path) if (
             compute_sha256 and file_path.exists()) else ""
@@ -221,6 +316,7 @@ class FingerprintBuilderService:
             maxtime=maxtime,
             file_size_bytes=file_size,
             sha256_hash=sha256,
+            track_names=track_names,
         )
 
     def inspect_pklz(self, pklz_path: Path, compute_sha256: bool = True) -> PklzInspectionStats:
@@ -250,7 +346,7 @@ class FingerprintBuilderService:
         if self._catalog_repo is None:
             return None
 
-        return self._catalog_repo.upsert_entry(
+        entry = self._catalog_repo.upsert_entry(
             file_path=stats.file_path,
             prefix_label=prefix_label,
             batch_index=batch_index,
@@ -259,6 +355,9 @@ class FingerprintBuilderService:
             file_size_bytes=stats.file_size_bytes,
             sha256_hash=stats.sha256_hash,
         )
+        if stats.track_names:
+            self._catalog_repo.upsert_track_cache(entry.id, stats.track_names)
+        return entry
 
     def build_batch_inprocess(
         self,
@@ -270,6 +369,7 @@ class FingerprintBuilderService:
         maxtime: int = AUDFPRINT_DEFAULT_MAXTIME,
         sample_rate: int = AUDFPRINT_DEFAULT_SAMPLERATE,
         shifts: int = AUDFPRINT_DEFAULT_SHIFTS,
+        worker_count: int = 1,
         cancel_event: threading.Event | None = None,
         progress_callback: Callable[[int, int, str], None] | None = None,
     ) -> tuple[Path, list[Path], Any]:
@@ -279,6 +379,7 @@ class FingerprintBuilderService:
         """
         ensure_audfprint_importable()
         import audfprint_analyze  # type: ignore[import-not-found]
+        import audio_read  # type: ignore[import-not-found]
         import hash_table  # type: ignore[import-not-found]
 
         # Ensure ffmpeg directory is prepended to PATH and ASTERISMO_FFMPEG_BIN is set for audio_read
@@ -286,14 +387,6 @@ class FingerprintBuilderService:
         if ffmpeg_path:
             os.environ["PATH"] = prepend_path_dir(os.environ, ffmpeg_path.parent)["PATH"]
             os.environ[ENV_ASTERISMO_FFMPEG_BIN] = str(ffmpeg_path)
-
-        analyzer = audfprint_analyze.Analyzer(density=density)
-        analyzer.target_sr = sample_rate
-        analyzer.shifts = shifts
-        analyzer.maxpksperframe = AUDFPRINT_DEFAULT_PKS_PER_FRAME
-        analyzer.maxpairsperpeak = AUDFPRINT_DEFAULT_FANOUT
-        analyzer.f_sd = AUDFPRINT_DEFAULT_FREQ_SD
-        analyzer.fail_on_error = False
 
         ht = hash_table.HashTable(
             hashbits=hashbits, depth=bucketsize, maxtime=maxtime)
@@ -307,28 +400,106 @@ class FingerprintBuilderService:
         if tmp_pklz.exists():
             tmp_pklz.unlink(missing_ok=True)
 
+        def _make_analyzer() -> Any:
+            local_analyzer = audfprint_analyze.Analyzer(density=density)
+            local_analyzer.target_sr = sample_rate
+            local_analyzer.shifts = shifts
+            local_analyzer.maxpksperframe = AUDFPRINT_DEFAULT_PKS_PER_FRAME
+            local_analyzer.maxpairsperpeak = AUDFPRINT_DEFAULT_FANOUT
+            local_analyzer.f_sd = AUDFPRINT_DEFAULT_FREQ_SD
+            local_analyzer.fail_on_error = False
+            return local_analyzer
+
         try:
-            for idx, file_path in enumerate(audio_files):
-                if cancel_event is not None and cancel_event.is_set():
-                    raise FingerprintBuilderCancelledError(
-                        f"Fingerprinting cancelled at #{idx}")
+            if worker_count > 1 and total_files >= 2:
+                max_workers = min(worker_count, total_files)
+                extracted: list[np.ndarray | None] = [None] * total_files
+                completed_count = 0
 
-                file_str = str(file_path.resolve())
-                if progress_callback is not None:
-                    progress_callback(idx + 1, total_files, file_path.name)
+                def _extract_hashes(idx: int, file_path: Path) -> tuple[int, Path, np.ndarray | None]:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise FingerprintBuilderCancelledError(
+                            f"Fingerprinting cancelled at #{idx}")
+                    local_analyzer = _make_analyzer()
+                    try:
+                        hashes = local_analyzer.wavfile2hashes(str(file_path.resolve()))
+                    except Exception as exc:
+                        logger.warning("Failed ingesting %s: %s", file_path.name, exc)
+                        return idx, file_path, None
+                    if hashes is None or len(hashes) == 0:
+                        return idx, file_path, None
+                    return idx, file_path, hashes
 
+                pool = ThreadPoolExecutor(max_workers=max_workers)
+                pending: set[Future[tuple[int, Path, np.ndarray | None]]] = {
+                    pool.submit(_extract_hashes, idx, file_path)
+                    for idx, file_path in enumerate(audio_files)
+                }
+                cancelled = False
                 try:
-                    dur, num_hashes = analyzer.ingest(ht, file_str)
-                    if dur <= 0.0 or num_hashes == 0:
+                    while pending:
+                        if cancel_event is not None and cancel_event.is_set():
+                            cancelled = True
+                            audio_read.terminate_active_ffmpeg_processes()
+                            for fut in pending:
+                                fut.cancel()
+                            pool.shutdown(wait=False, cancel_futures=True)
+                            raise FingerprintBuilderCancelledError(
+                                "Fingerprinting cancelled during parallel extraction.")
+
+                        done, pending = wait(
+                            pending,
+                            timeout=STREAM_POLL_INTERVAL_SECONDS,
+                            return_when=FIRST_COMPLETED,
+                        )
+                        for fut in done:
+                            idx, file_path, hashes = fut.result()
+                            extracted[idx] = hashes
+                            completed_count += 1
+                            if progress_callback is not None:
+                                progress_callback(completed_count, total_files, file_path.name)
+                except FingerprintBuilderCancelledError:
+                    if not cancelled:
+                        audio_read.terminate_active_ffmpeg_processes()
+                        pool.shutdown(wait=False, cancel_futures=True)
+                    raise
+                except Exception:
+                    pool.shutdown(wait=False, cancel_futures=True)
+                    raise
+                else:
+                    pool.shutdown(wait=True)
+
+                for file_path, hashes in zip(audio_files, extracted):
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise FingerprintBuilderCancelledError(
+                            "Fingerprinting cancelled before storing hashes.")
+                    if hashes is None or len(hashes) == 0:
                         unreadable.append(file_path)
                     else:
-                        # Ensure track name in hash table is clean canonical filename, not staging directory
-                        if len(ht.names) > 0 and ht.names[-1] is not None:
-                            ht.names[-1] = file_path.name
-                except Exception as exc:
-                    logger.warning("Failed ingesting %s: %s",
-                                   file_path.name, exc)
-                    unreadable.append(file_path)
+                        ht.store(file_path.name, hashes)
+            else:
+                analyzer = _make_analyzer()
+                for idx, file_path in enumerate(audio_files):
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise FingerprintBuilderCancelledError(
+                            f"Fingerprinting cancelled at #{idx}")
+
+                    file_str = str(file_path.resolve())
+                    if progress_callback is not None:
+                        progress_callback(idx + 1, total_files, file_path.name)
+
+                    try:
+                        dur, num_hashes = analyzer.ingest(ht, file_str)
+                        if dur <= 0.0 or num_hashes == 0:
+                            unreadable.append(file_path)
+                        else:
+                            # Ensure track name in hash table is clean canonical filename, not staging directory
+                            if len(ht.names) > 0 and ht.names[-1] is not None:
+                                ht.names[-1] = file_path.name
+                    except Exception as exc:
+                        logger.warning("Failed ingesting %s: %s",
+                                       file_path.name, exc)
+                        unreadable.append(file_path)
 
             if cancel_event is not None and cancel_event.is_set():
                 raise FingerprintBuilderCancelledError(
@@ -360,6 +531,30 @@ class FingerprintBuilderService:
         progress_callback: Callable[[int, int, str], None] | None = None,
     ) -> tuple[Path, list[Path]]:
         """Build a .pklz file executing isolated audfprint CLI subprocess worker(s)."""
+        final_path, unreadable, _stats = self._build_batch_subprocess_with_stats(
+            audio_files=audio_files,
+            output_pklz=output_pklz,
+            work_dir=work_dir,
+            parts=parts,
+            density=density,
+            cancel_event=cancel_event,
+            progress_callback=progress_callback,
+            compute_sha256=False,
+        )
+        return final_path, unreadable
+
+    def _build_batch_subprocess_with_stats(
+        self,
+        audio_files: Sequence[Path],
+        output_pklz: Path,
+        work_dir: Path,
+        parts: int = 1,
+        density: float = AUDFPRINT_DEFAULT_DENSITY,
+        cancel_event: threading.Event | None = None,
+        progress_callback: Callable[[int, int, str], None] | None = None,
+        compute_sha256: bool = True,
+    ) -> tuple[Path, list[Path], PklzInspectionStats]:
+        """Build a .pklz file via audfprint subprocess(es) and return inspection stats."""
         audfprint_dir = ensure_audfprint_importable()
 
         work_dir.mkdir(parents=True, exist_ok=True)
@@ -385,6 +580,48 @@ class FingerprintBuilderService:
         unreadable: list[Path] = []
         total_files = len(audio_files)
 
+        def _finalize_tmp_pklz(
+            parsed_stats: dict[str, Any] | None,
+        ) -> tuple[Path, list[Path], PklzInspectionStats]:
+            if parsed_stats is not None:
+                total_hashes = int(parsed_stats.get("total_hashes", 0))
+                if total_hashes <= 0:
+                    tmp_pklz.unlink(missing_ok=True)
+                    raise FingerprintBuilderError(
+                        f"Compiled 0 acoustic hashes from {total_files} file(s) "
+                        f"({len(unreadable)} unreadable). Check that FFmpeg can decode the input audio."
+                    )
+                os.replace(tmp_pklz, output_pklz)
+                stats = self._build_stats_from_payload(
+                    parsed_stats, file_path=output_pklz, compute_sha256=compute_sha256
+                )
+                return output_pklz, unreadable, stats
+
+            # Fallback when structured stats marker is absent: single load to sanitize & inspect
+            fallback_stats = self._sanitize_and_inspect_hashtable(
+                tmp_pklz, compute_sha256=False
+            )
+            if fallback_stats.total_hashes <= 0:
+                tmp_pklz.unlink(missing_ok=True)
+                raise FingerprintBuilderError(
+                    f"Compiled 0 acoustic hashes from {total_files} file(s) "
+                    f"({len(unreadable)} unreadable). Check that FFmpeg can decode the input audio."
+                )
+            os.replace(tmp_pklz, output_pklz)
+            file_size = output_pklz.stat().st_size if output_pklz.exists() else 0
+            sha256 = (
+                compute_file_sha256(output_pklz)
+                if (compute_sha256 and output_pklz.exists())
+                else ""
+            )
+            final_stats = replace(
+                fallback_stats,
+                file_path=output_pklz,
+                file_size_bytes=file_size,
+                sha256_hash=sha256,
+            )
+            return output_pklz, unreadable, final_stats
+
         if parts <= 1:
             list_file = work_dir / f"{output_pklz.stem}.txt"
             list_file.write_text("\n".join(str(f.resolve())
@@ -398,6 +635,9 @@ class FingerprintBuilderService:
                     str(density),
                     "--ncores",
                     "1",
+                    "--compress-level",
+                    str(PKLZ_DEFAULT_COMPRESSLEVEL),
+                    "--basename-only",
                     "--dbase",
                     str(tmp_pklz),
                     "--list",
@@ -407,7 +647,13 @@ class FingerprintBuilderService:
                 unbuffered=True,
             )
 
+            captured_stats: list[dict[str, Any]] = []
+
             def _handle_line(line: str) -> None:
+                parsed = self._parse_stats_marker_line(line)
+                if parsed is not None:
+                    captured_stats.append(parsed)
+                    return
                 if line.startswith(_UNREADABLE_MARKER):
                     raw_path = line[len(_UNREADABLE_MARKER):].rstrip(" skipping")
                     unreadable.append(Path(raw_path))
@@ -434,21 +680,13 @@ class FingerprintBuilderService:
                         f"audfprint failed with code {res.returncode}: {res.stderr or res.stdout}"
                     )
 
-                total_hashes = self._sanitize_hashtable_names(tmp_pklz)
-                if total_hashes <= 0:
-                    tmp_pklz.unlink(missing_ok=True)
-                    raise FingerprintBuilderError(
-                        f"Compiled 0 acoustic hashes from {total_files} file(s) "
-                        f"({len(unreadable)} unreadable). Check that FFmpeg can decode the input audio."
-                    )
-                os.replace(tmp_pklz, output_pklz)
-                return output_pklz, unreadable
+                return _finalize_tmp_pklz(captured_stats[-1] if captured_stats else None)
             finally:
                 list_file.unlink(missing_ok=True)
                 if tmp_pklz.exists():
                     tmp_pklz.unlink(missing_ok=True)
         else:
-            # Multi-part parallel mode with newmerge
+            # Multi-part parallel mode with uncompressed intermediates and cancellable newmerge
             effective_parts = min(parts, len(audio_files))
             part_lists = [
                 work_dir / f"{output_pklz.stem}.part{k + 1}.txt" for k in range(effective_parts)]
@@ -474,6 +712,9 @@ class FingerprintBuilderService:
                         str(density),
                         "--ncores",
                         "1",
+                        "--compress-level",
+                        "0",
+                        "--basename-only",
                         "--dbase",
                         str(p_db),
                         "--list",
@@ -512,6 +753,9 @@ class FingerprintBuilderService:
                                for k in range(effective_parts)]
                     for fut in as_completed(futures):
                         if not fut.result():
+                            if cancel_event is not None and cancel_event.is_set():
+                                raise FingerprintBuilderCancelledError(
+                                    "Subprocess part batch cancelled.")
                             raise FingerprintBuilderError(
                                 "One or more audfprint part jobs failed.")
 
@@ -519,10 +763,13 @@ class FingerprintBuilderService:
                     raise FingerprintBuilderCancelledError(
                         "Cancelled before merging parts.")
 
-                # Merge part databases using newmerge
+                # Merge part databases using cancellable newmerge
                 merge_cmd = build_audfprint_command(
                     [
                         "newmerge",
+                        "--compress-level",
+                        str(PKLZ_DEFAULT_COMPRESSLEVEL),
+                        "--basename-only",
                         "--dbase",
                         str(tmp_pklz),
                         *(str(db) for db in part_dbs),
@@ -530,22 +777,30 @@ class FingerprintBuilderService:
                     audfprint_dir=audfprint_dir,
                     unbuffered=True,
                 )
-                merge_res = self._runner.run(
-                    merge_cmd, timeout=AUDFPRINT_BATCH_TIMEOUT_SEC, env=env)
+                merge_stats: list[dict[str, Any]] = []
+
+                def _handle_merge_line(line: str) -> None:
+                    parsed = self._parse_stats_marker_line(line)
+                    if parsed is not None:
+                        merge_stats.append(parsed)
+
+                merge_res = self._runner.run_streaming(
+                    merge_cmd,
+                    on_stdout_line=_handle_merge_line,
+                    cancel_event=cancel_event,
+                    timeout=AUDFPRINT_BATCH_TIMEOUT_SEC,
+                    env=env,
+                    cwd=str(work_dir),
+                )
+                if cancel_event is not None and cancel_event.is_set():
+                    raise FingerprintBuilderCancelledError(
+                        "Cancelled while merging parts.")
                 if not merge_res.is_success or not tmp_pklz.is_file():
                     raise FingerprintBuilderError(
                         f"audfprint newmerge failed with code {merge_res.returncode}: {merge_res.stderr}"
                     )
 
-                total_hashes = self._sanitize_hashtable_names(tmp_pklz)
-                if total_hashes <= 0:
-                    tmp_pklz.unlink(missing_ok=True)
-                    raise FingerprintBuilderError(
-                        f"Compiled 0 acoustic hashes from {total_files} file(s) "
-                        f"({len(unreadable)} unreadable). Check that FFmpeg can decode the input audio."
-                    )
-                os.replace(tmp_pklz, output_pklz)
-                return output_pklz, unreadable
+                return _finalize_tmp_pklz(merge_stats[-1] if merge_stats else None)
             finally:
                 for path in (*part_lists, *part_dbs):
                     path.unlink(missing_ok=True)
@@ -605,8 +860,9 @@ class FingerprintBuilderService:
 
                 t0 = time.monotonic()
                 in_memory_ht = None
+                subprocess_stats: PklzInspectionStats | None = None
                 if parts > 1:
-                    final_path, unreadable = self.build_batch_subprocess(
+                    final_path, unreadable, subprocess_stats = self._build_batch_subprocess_with_stats(
                         audio_files=batch_tracks,
                         output_pklz=target_pklz,
                         work_dir=effective_work_dir,
@@ -614,18 +870,22 @@ class FingerprintBuilderService:
                         density=density,
                         cancel_event=cancel_event,
                         progress_callback=progress_callback,
+                        compute_sha256=True,
                     )
                 else:
                     final_path, unreadable, in_memory_ht = self.build_batch_inprocess(
                         audio_files=batch_tracks,
                         output_pklz=target_pklz,
                         density=density,
+                        worker_count=worker_count,
                         cancel_event=cancel_event,
                         progress_callback=progress_callback,
                     )
                 elapsed = time.monotonic() - t0
 
-                if in_memory_ht is not None:
+                if subprocess_stats is not None:
+                    stats = subprocess_stats
+                elif in_memory_ht is not None:
                     stats = self.inspect_hashtable(
                         in_memory_ht, final_path, compute_sha256=True)
                 else:
