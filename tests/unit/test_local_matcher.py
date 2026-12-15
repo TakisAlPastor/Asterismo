@@ -572,3 +572,312 @@ def test_extract_hashes_from_pcm_empty_and_odd_byte_guards(
 
     assert len(even_hashes) > 0
     assert np.array_equal(odd_hashes, even_hashes)
+
+
+def test_match_batch_against_databases_loads_each_pklz_once_and_no_gc_collect(
+    memory_db: DatabaseManager, tmp_path: Path
+) -> None:
+    """Verify match_batch_against_databases loads each .pklz once across all items without gc.collect()."""
+    from src.core.matcher.local_matcher import BatchQueryItem
+
+    repo = CandidateRepository(memory_db)
+    service = LocalMatcherService(candidate_repo=repo)
+
+    db1 = tmp_path / "db1.pklz"
+    db2 = tmp_path / "db2.pklz"
+    db1.write_bytes(b"DB1")
+    db2.write_bytes(b"DB2")
+
+    q1 = BatchQueryItem(
+        item_key="c1",
+        candidate_key="c1",
+        candidate_id=1,
+        query_hashes=np.array([[10, 100]], dtype=np.int32),
+    )
+    q2 = BatchQueryItem(
+        item_key="c2",
+        candidate_key="c2",
+        candidate_id=2,
+        query_hashes=np.array([[20, 200]], dtype=np.int32),
+    )
+    q3 = BatchQueryItem(
+        item_key="c3",
+        candidate_key="c3",
+        candidate_id=3,
+        query_hashes=np.array([[30, 300]], dtype=np.int32),
+    )
+
+    ht1 = MagicMock(names=["Track A"])
+    ht2 = MagicMock(names=["Track B"])
+
+    with (
+        patch("hash_table.HashTable", side_effect=[ht1, ht2]) as mock_ht_cls,
+        patch("audfprint_analyze.Analyzer") as mock_analyzer_cls,
+        patch("audfprint_match.Matcher") as mock_matcher_cls,
+        patch("gc.collect") as mock_gc_collect,
+    ):
+        mock_analyzer = MagicMock()
+        mock_analyzer.n_hop = 256
+        mock_analyzer.target_sr = 11025
+        mock_analyzer_cls.return_value = mock_analyzer
+
+        mock_matcher = MagicMock()
+        mock_matcher.match_hashes.side_effect = [
+            [[0, 10, 1.0, 15]],  # db1 x c1
+            [],                  # db1 x c2
+            [],                  # db1 x c3
+            [],                  # db2 x c1
+            [[0, 12, 2.0, 18]],  # db2 x c2
+            [],                  # db2 x c3
+        ]
+        mock_matcher_cls.return_value = mock_matcher
+
+        matches_by_item = service.match_batch_against_databases(
+            query_items=[q1, q2, q3],
+            target_databases=[db1, db2],
+            options=MatchOptions(stop_on_first_match=False),
+        )
+
+    assert mock_ht_cls.call_count == 2
+    mock_gc_collect.assert_not_called()
+    assert len(matches_by_item["c1"]) == 1
+    assert matches_by_item["c1"][0].matched_track == "Track A"
+    assert len(matches_by_item["c2"]) == 1
+    assert matches_by_item["c2"][0].matched_track == "Track B"
+    assert matches_by_item["c3"] == []
+
+
+def test_match_batch_against_databases_per_candidate_early_stop(
+    memory_db: DatabaseManager, tmp_path: Path
+) -> None:
+    """Early stop skips remaining variations and databases only for the matched candidate."""
+    from src.core.matcher.local_matcher import BatchQueryItem
+
+    repo = CandidateRepository(memory_db)
+    service = LocalMatcherService(candidate_repo=repo)
+
+    db1 = tmp_path / "db1.pklz"
+    db2 = tmp_path / "db2.pklz"
+    db1.write_bytes(b"DB1")
+    db2.write_bytes(b"DB2")
+
+    # Candidate A has two variations; Candidate B has one variation
+    item_a_v1 = BatchQueryItem("A:v1", "A", 1, np.array([[1, 10]], dtype=np.int32))
+    item_a_v2 = BatchQueryItem("A:v2", "A", 1, np.array([[2, 20]], dtype=np.int32))
+    item_b_v1 = BatchQueryItem("B:v1", "B", 2, np.array([[3, 30]], dtype=np.int32))
+
+    ht1 = MagicMock(names=["Hit A in DB1"])
+    ht2 = MagicMock(names=["Hit B in DB2"])
+
+    matched_queries: list[tuple[object, int]] = []
+
+    def _fake_match_hashes(ht: object, qh: np.ndarray) -> list[list[float]]:
+        tag = int(qh[0, 0])
+        matched_queries.append((ht, tag))
+        if ht is ht1 and tag == 1:
+            return [[0, 20, 0.0, 25]]  # Conclusive hit for A:v1 (>= 15)
+        if ht is ht2 and tag == 3:
+            return [[0, 18, 0.0, 22]]  # Conclusive hit for B:v1
+        return []
+
+    with (
+        patch("hash_table.HashTable", side_effect=[ht1, ht2]) as mock_ht_cls,
+        patch("audfprint_analyze.Analyzer") as mock_analyzer_cls,
+        patch("audfprint_match.Matcher") as mock_matcher_cls,
+    ):
+        mock_analyzer = MagicMock()
+        mock_analyzer.n_hop = 256
+        mock_analyzer.target_sr = 11025
+        mock_analyzer_cls.return_value = mock_analyzer
+
+        mock_matcher = MagicMock()
+        mock_matcher.match_hashes.side_effect = _fake_match_hashes
+        mock_matcher_cls.return_value = mock_matcher
+
+        result = service.match_batch_against_databases(
+            query_items=[item_a_v1, item_a_v2, item_b_v1],
+            target_databases=[db1, db2],
+            options=MatchOptions(stop_on_first_match=True, early_stop_threshold=15),
+        )
+
+    assert mock_ht_cls.call_count == 2
+    # A:v2 must be skipped on db1 AND db2; A:v1 must be skipped on db2; B:v1 runs on both
+    assert matched_queries == [(ht1, 1), (ht1, 3), (ht2, 3)]
+    assert len(result["A:v1"]) == 1
+    assert result["A:v2"] == []
+    assert len(result["B:v1"]) == 1
+    assert result["B:v1"][0].matched_track == "Hit B in DB2"
+
+
+def test_match_batch_against_databases_skips_missing_and_corrupt_pklz(
+    memory_db: DatabaseManager, tmp_path: Path
+) -> None:
+    """Missing and corrupt .pklz databases are skipped without aborting batch matching."""
+    from src.core.matcher.local_matcher import BatchQueryItem
+
+    repo = CandidateRepository(memory_db)
+    service = LocalMatcherService(candidate_repo=repo)
+
+    missing_db = tmp_path / "missing.pklz"
+    corrupt_db = tmp_path / "corrupt.pklz"
+    valid_db = tmp_path / "valid.pklz"
+    corrupt_db.write_bytes(b"NOT_A_VALID_PKLZ")
+    valid_db.write_bytes(b"VALID_PKLZ")
+
+    item = BatchQueryItem("c1", "c1", 1, np.array([[5, 55]], dtype=np.int32))
+    ht_valid = MagicMock(names=["Recovered Track"])
+
+    def _open_ht(path_str: str) -> MagicMock:
+        if Path(path_str).name == "corrupt.pklz":
+            raise RuntimeError("corrupt pickle stream")
+        return ht_valid
+
+    with (
+        patch("hash_table.HashTable", side_effect=_open_ht) as mock_ht_cls,
+        patch("audfprint_analyze.Analyzer") as mock_analyzer_cls,
+        patch("audfprint_match.Matcher") as mock_matcher_cls,
+    ):
+        mock_analyzer = MagicMock()
+        mock_analyzer.n_hop = 256
+        mock_analyzer.target_sr = 11025
+        mock_analyzer_cls.return_value = mock_analyzer
+
+        mock_matcher = MagicMock()
+        mock_matcher.match_hashes.return_value = [[0, 16, 4.0, 20]]
+        mock_matcher_cls.return_value = mock_matcher
+
+        result = service.match_batch_against_databases(
+            query_items=[item],
+            target_databases=[missing_db, corrupt_db, valid_db],
+            options=MatchOptions(stop_on_first_match=False),
+        )
+
+    # missing_db is skipped before HashTable(), corrupt_db raises and is skipped, valid_db succeeds
+    assert mock_ht_cls.call_count == 2
+    assert len(result["c1"]) == 1
+    assert result["c1"][0].matched_track == "Recovered Track"
+
+
+def test_batch_match_outer_db_inversion_and_thread_safe_env_setup(
+    memory_db: DatabaseManager, tmp_path: Path
+) -> None:
+    """batch_match loads each .pklz once across all candidates and prepares env before worker threads."""
+    repo = CandidateRepository(memory_db)
+    candidates = []
+    for idx in range(3):
+        f = tmp_path / f"track_{idx}.mp3"
+        f.write_bytes(f"AUDIO_{idx}".encode())
+        candidates.append(repo.upsert_candidate(f, f.name, f.name, len(f.read_bytes())))
+
+    db1 = tmp_path / "lib1.pklz"
+    db2 = tmp_path / "lib2.pklz"
+    db1.write_bytes(b"L1")
+    db2.write_bytes(b"L2")
+
+    service = LocalMatcherService(candidate_repo=repo)
+    env_caller_threads: list[int] = []
+    orig_ensure_env = service._ensure_environment
+
+    def _tracked_ensure_env() -> None:
+        env_caller_threads.append(threading.get_ident())
+        orig_ensure_env()
+
+    main_tid = threading.get_ident()
+    ht1 = MagicMock(names=["Lib1 Song"])
+    ht2 = MagicMock(names=["Lib2 Song"])
+
+    with (
+        patch.object(service, "_ensure_environment", side_effect=_tracked_ensure_env),
+        patch("audfprint_analyze.Analyzer") as mock_analyzer_cls,
+        patch("hash_table.HashTable", side_effect=[ht1, ht2]) as mock_ht_cls,
+        patch("audfprint_match.Matcher") as mock_matcher_cls,
+        patch("gc.collect") as mock_gc_collect,
+    ):
+        mock_analyzer = MagicMock()
+        mock_analyzer.wavfile2hashes.return_value = [[10, 123]]
+        mock_analyzer.n_hop = 256
+        mock_analyzer.target_sr = 11025
+        mock_analyzer_cls.return_value = mock_analyzer
+
+        mock_matcher = MagicMock()
+        mock_matcher.match_hashes.return_value = [[0, 10, 0.0, 12]]
+        mock_matcher_cls.return_value = mock_matcher
+
+        results = service.batch_match(
+            candidates=candidates,
+            target_databases=[db1, db2],
+            options=MatchOptions(stop_on_first_match=False),
+        )
+
+    assert len(results) == 3
+    assert mock_ht_cls.call_count == 2  # O(D), not O(C * D) = 6
+    mock_gc_collect.assert_not_called()
+    # _ensure_environment must only have run on the calling thread, never inside worker threads
+    assert env_caller_threads == [main_tid]
+    for cand in candidates:
+        assert cand.id is not None
+        persisted = repo.get_candidate_by_id(cand.id)
+        assert persisted is not None
+        assert persisted.quick_scanned_at is not None
+        assert len(repo.get_matches_for_candidate(cand.id)) == 2
+
+
+def test_batch_match_non_blocking_cancel_terminates_audio_read_ffmpeg(
+    memory_db: DatabaseManager, tmp_path: Path
+) -> None:
+    """Cancellation during parallel extraction exits promptly and terminates active audio_read FFmpeg procs."""
+    import time
+
+    repo = CandidateRepository(memory_db)
+    c1_file = tmp_path / "slow1.mp3"
+    c2_file = tmp_path / "slow2.mp3"
+    c1_file.write_bytes(b"1")
+    c2_file.write_bytes(b"2")
+    c1 = repo.upsert_candidate(c1_file, "slow1.mp3", "slow1.mp3", 1)
+    c2 = repo.upsert_candidate(c2_file, "slow2.mp3", "slow2.mp3", 1)
+
+    db1 = tmp_path / "db1.pklz"
+    db1.write_bytes(b"DB1")
+
+    service = LocalMatcherService(candidate_repo=repo)
+    cancel_event = threading.Event()
+    release_workers = threading.Event()
+    started = threading.Event()
+
+    def _blocking_extract(_path: str) -> list[list[int]]:
+        started.set()
+        release_workers.wait(timeout=5.0)
+        return [[1, 2]]
+
+    def _trigger_cancel() -> None:
+        started.wait(timeout=2.0)
+        cancel_event.set()
+
+    canceller = threading.Thread(target=_trigger_cancel, daemon=True)
+    canceller.start()
+
+    with (
+        patch("audfprint_analyze.Analyzer") as mock_analyzer_cls,
+        patch("hash_table.HashTable") as mock_ht_cls,
+        patch("audio_read.terminate_active_ffmpeg_processes") as mock_term_ffmpeg,
+    ):
+        mock_analyzer = MagicMock()
+        mock_analyzer.wavfile2hashes.side_effect = _blocking_extract
+        mock_analyzer_cls.return_value = mock_analyzer
+
+        try:
+            t0 = time.monotonic()
+            with pytest.raises(LocalMatcherCancelledError):
+                service.batch_match(
+                    candidates=[c1, c2],
+                    target_databases=[db1],
+                    cancel_event=cancel_event,
+                )
+            elapsed = time.monotonic() - t0
+        finally:
+            release_workers.set()
+            canceller.join(timeout=2.0)
+
+        assert elapsed < 1.5, f"Cancellation blocked for {elapsed:.2f}s waiting on ThreadPoolExecutor"
+        mock_term_ffmpeg.assert_called_once()
+        mock_ht_cls.assert_not_called()
