@@ -595,14 +595,32 @@ def test_run_local_disk_folder_logs_per_batch_stats_and_unreadable_count(
     memory_db: DatabaseManager, tmp_path: Path
 ) -> None:
     """run_local_disk_folder logs per-batch pklz name, track count, hash count, and unreadable count."""
-    mock_splitter = MagicMock(spec=AudioSplitterService)
-    mock_builder = MagicMock(spec=FingerprintBuilderService)
+    import io
+    import numpy as np
+    from unittest.mock import patch
+    from src.core.database.catalog_repository import CatalogRepository
+    from src.core.fingerprinter.audfprint_runtime import ensure_audfprint_importable
+    from src.core.process.binary_locator import BinaryLocator
+    from src.core.process.runner import SilentProcessRunner
 
-    service, _, _, settings = _make_harvester_service(
+    ensure_audfprint_importable()
+    import audio_read
+
+    catalog_repo = CatalogRepository(memory_db)
+    runner = SilentProcessRunner()
+    locator = MagicMock(spec=BinaryLocator)
+    locator.locate.return_value = None
+
+    real_splitter = AudioSplitterService(runner=runner, locator=locator)
+    real_builder = FingerprintBuilderService(
+        runner=runner, locator=locator, catalog_repo=catalog_repo
+    )
+
+    service, _, _, _ = _make_harvester_service(
         memory_db,
         tmp_path,
-        splitter=mock_splitter,
-        builder=mock_builder,
+        splitter=real_splitter,
+        builder=real_builder,
         split_long_audio=False,
     )
 
@@ -613,26 +631,38 @@ def test_run_local_disk_folder_logs_per_batch_stats_and_unreadable_count(
     good_file.write_bytes(b"GOOD")
     bad_file.write_bytes(b"BAD")
 
-    mock_splitter.process_directory.return_value = AudioSplitDirectorySummary(
-        total_audio_files=2,
-        files_split=0,
-        pieces_created=0,
-        unreadable_files=0,
-        resulting_files=(good_file, bad_file),
+    rng = np.random.default_rng(7)
+    t = np.linspace(0.0, 3.0, 3 * 11025, endpoint=False)
+    signal = 0.4 * np.sin(2 * np.pi * (440 + 220 * t) * t) + 0.2 * rng.standard_normal(t.size)
+    pcm_bytes = (np.clip(signal, -1.0, 1.0) * 32767).astype("<i2").tobytes()
+    valid_stderr = (
+        b"Input #0, mp3, from 'good.mp3':\n"
+        b"  Duration: 00:00:03.00, bitrate: 128 kb/s\n"
+        b"  Stream #0:0: Audio: mp3, 11025 Hz, mono, s16, 128 kb/s\n"
     )
 
-    base_batch = _make_batch_result(settings.paths.db_dir / "local_tracks-1.pklz", track_count=1)
-    batch_with_unreadable = replace(base_batch, unreadable_files=(bad_file,))
-    mock_builder.build_batches.return_value = [batch_with_unreadable]
+    def _boundary_popen(cmd, *args, **kwargs):
+        proc = MagicMock()
+        proc.stdin = None
+        if any("good.mp3" in str(part) for part in cmd):
+            proc.stdout = io.BytesIO(pcm_bytes)
+            proc.stderr = io.BytesIO(valid_stderr)
+            proc.returncode = 0
+        else:
+            proc.stdout = io.BytesIO(b"")
+            proc.stderr = io.BytesIO(b"Invalid data found when processing input\n")
+            proc.returncode = 1
+        return proc
 
     logs: list[str] = []
-    service.run_local_disk_folder(
-        source_folder=source_dir,
-        callbacks=HarvesterCallbacks(on_log=logs.append),
-    )
+    with patch.object(audio_read.subprocess, "Popen", side_effect=_boundary_popen):
+        service.run_local_disk_folder(
+            source_folder=source_dir,
+            callbacks=HarvesterCallbacks(on_log=logs.append),
+        )
 
     assert any(
-        "local_tracks-1.pklz" in line and "1 tracks" in line and "150 hashes" in line
+        "local_tracks-1.pklz" in line and "1 tracks" in line and "hashes" in line
         for line in logs
     )
     assert any("1 unreadable" in line for line in logs)

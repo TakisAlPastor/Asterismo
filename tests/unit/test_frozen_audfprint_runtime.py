@@ -64,7 +64,7 @@ class TestAudioReadFrozenAndParsing:
         assert kwargs["env"]["LD_LIBRARY_PATH"] == "/usr/lib/host_orig"
         assert kwargs["env"]["PYINSTALLER_RESET_ENVIRONMENT"] == "1"
 
-    def test_get_info_ignores_non_stream_audio_colon_and_parses_stream_header(
+    def test_ffmpeg_audio_file_ignores_non_stream_audio_colon_in_stderr(
         self, tmp_path: Path
     ) -> None:
         _, _, _, audio_read, _ = _import_audfprint_modules()
@@ -90,7 +90,7 @@ class TestAudioReadFrozenAndParsing:
                 assert f.channels_orig == 2
                 assert f.duration == pytest.approx(4.5, abs=0.05)
 
-    def test_get_info_eof_surfaces_stderr_preview(self, tmp_path: Path) -> None:
+    def test_ffmpeg_audio_file_eof_surfaces_stderr_preview(self, tmp_path: Path) -> None:
         _, _, _, audio_read, _ = _import_audfprint_modules()
         dummy_audio = tmp_path / "broken.wav"
         dummy_audio.write_bytes(b"not audio")
@@ -114,40 +114,64 @@ class TestAudfprintAnalyzeAndCliGuards:
     """Verify Analyzer.ingest skips 0-hash tracks and audfprint.py guards zero duration."""
 
     def test_ingest_skips_hashtable_store_when_zero_hashes(
-        self, monkeypatch: pytest.MonkeyPatch
+        self, tmp_path: Path
     ) -> None:
-        _, audfprint_analyze, _, _, hash_table = _import_audfprint_modules()
+        _, audfprint_analyze, _, audio_read, hash_table = _import_audfprint_modules()
         analyzer = audfprint_analyze.Analyzer()
+        analyzer.fail_on_error = False
         ht = hash_table.HashTable(hashbits=20, depth=100, maxtime=16384)
 
-        monkeypatch.setattr(analyzer, "wavfile2hashes", lambda _fn: [])
-        dur, nhashes = analyzer.ingest(ht, "unreadable.mp3")
+        unreadable = tmp_path / "unreadable.mp3"
+        unreadable.write_bytes(b"NOT_AUDIO")
+
+        def _failing_popen(*args, **kwargs):
+            proc = MagicMock()
+            proc.stdout = io.BytesIO(b"")
+            proc.stderr = io.BytesIO(b"Invalid data found when processing input\n")
+            proc.stdin = None
+            proc.returncode = 1
+            return proc
+
+        with patch.object(audio_read.subprocess, "Popen", side_effect=_failing_popen):
+            dur, nhashes = analyzer.ingest(ht, str(unreadable))
 
         assert dur == 0.0
         assert nhashes == 0
         assert len(ht.names) == 0
 
     def test_do_cmd_new_handles_zero_total_duration_without_zero_division(
-        self, monkeypatch: pytest.MonkeyPatch
+        self, tmp_path: Path
     ) -> None:
-        audfprint, audfprint_analyze, _, _, hash_table = _import_audfprint_modules()
+        audfprint, audfprint_analyze, _, audio_read, hash_table = _import_audfprint_modules()
         analyzer = audfprint_analyze.Analyzer()
         analyzer.fail_on_error = False
         ht = hash_table.HashTable(hashbits=20, depth=100, maxtime=16384)
 
-        monkeypatch.setattr(analyzer, "wavfile2hashes", lambda _fn: [])
+        bad1 = tmp_path / "bad1.mp3"
+        bad2 = tmp_path / "bad2.mp3"
+        bad1.write_bytes(b"NOT_AUDIO")
+        bad2.write_bytes(b"NOT_AUDIO")
         reported: list[str] = []
 
-        audfprint.do_cmd(
-            "new",
-            analyzer,
-            ht,
-            ["bad1.mp3", "bad2.mp3"],
-            None,
-            ".",
-            "hashes",
-            reported.extend,
-        )
+        def _failing_popen(*args, **kwargs):
+            proc = MagicMock()
+            proc.stdout = io.BytesIO(b"")
+            proc.stderr = io.BytesIO(b"Invalid data found when processing input\n")
+            proc.stdin = None
+            proc.returncode = 1
+            return proc
+
+        with patch.object(audio_read.subprocess, "Popen", side_effect=_failing_popen):
+            audfprint.do_cmd(
+                "new",
+                analyzer,
+                ht,
+                [str(bad1), str(bad2)],
+                None,
+                ".",
+                "hashes",
+                reported.extend,
+            )
 
         assert any("0.0 hashes/sec" in msg for msg in reported)
         assert len(ht.names) == 0

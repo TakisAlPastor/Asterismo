@@ -716,46 +716,54 @@ def test_splitter_error_cancellation_and_rollback_paths(tmp_path: Path) -> None:
 
 
 def test_builder_inprocess_rejects_zero_hash_batch_without_writing_or_cataloging(
+    memory_db,
     tmp_path: Path,
 ) -> None:
     """In-process batch producing 0 hashes raises FingerprintBuilderError without saving or cataloging."""
+    import io
+    from src.core.database.catalog_repository import CatalogRepository
+    from src.core.fingerprinter.audfprint_runtime import ensure_audfprint_importable
+
+    ensure_audfprint_importable()
+    import audio_read
+
+    catalog_repo = CatalogRepository(memory_db)
     mock_runner = MagicMock(spec=SilentProcessRunner)
     mock_locator = MagicMock(spec=BinaryLocator)
     mock_locator.locate.return_value = None
-    mock_catalog = MagicMock()
     service = FingerprintBuilderService(
-        runner=mock_runner, locator=mock_locator, catalog_repo=mock_catalog
+        runner=mock_runner, locator=mock_locator, catalog_repo=catalog_repo
     )
 
     bad_audio = tmp_path / "corrupt.mp3"
     bad_audio.write_bytes(b"NOT_AUDIO")
     out_dir = tmp_path / "dbs"
 
-    mock_ht = MagicMock()
-    mock_ht.names = []
-    mock_ht.counts = [0, 0]
-    mock_ht.save.side_effect = lambda p: Path(p).write_bytes(b"EMPTY")
+    def _failing_popen(*args, **kwargs):
+        proc = MagicMock()
+        proc.stdout = io.BytesIO(b"")
+        proc.stderr = io.BytesIO(b"Invalid data found when processing input\n")
+        proc.stdin = None
+        proc.returncode = 1
+        return proc
 
-    with (
-        patch("audfprint_analyze.Analyzer") as mock_analyzer_cls,
-        patch("hash_table.HashTable", return_value=mock_ht),
-    ):
-        mock_analyzer = MagicMock()
-        mock_analyzer.ingest.return_value = (0.0, 0)
-        mock_analyzer_cls.return_value = mock_analyzer
-
+    with patch.object(audio_read.subprocess, "Popen", side_effect=_failing_popen):
         with pytest.raises(FingerprintBuilderError, match="0"):
             service.build_batches([bad_audio], out_dir, "broken")
 
     assert list(out_dir.glob("*.pklz*")) == []
-    mock_ht.save.assert_not_called()
-    mock_catalog.upsert_entry.assert_not_called()
+    assert catalog_repo.list_entries() == []
 
 
 def test_builder_subprocess_rejects_zero_hash_batch_and_uses_single_tmp_suffix(
     tmp_path: Path,
 ) -> None:
     """Subprocess batch with 0 hashes unlinks temp archive, uses single .pklz.tmp, and raises."""
+    from src.core.fingerprinter.audfprint_runtime import ensure_audfprint_importable
+
+    ensure_audfprint_importable()
+    import hash_table
+
     mock_runner = MagicMock(spec=SilentProcessRunner)
     mock_locator = MagicMock(spec=BinaryLocator)
     ffmpeg_bin = tmp_path / "bin" / "ffmpeg"
@@ -771,19 +779,16 @@ def test_builder_subprocess_rejects_zero_hash_batch_and_uses_single_tmp_suffix(
     def _run_zero(cmd, on_stdout_line=None, **kwargs):
         dbase_path = Path(cmd[cmd.index("--dbase") + 1])
         seen_dbase_args.append(dbase_path)
-        dbase_path.write_bytes(b"ZERO_PKLZ")
+        empty_ht = hash_table.HashTable(hashbits=20, depth=100, maxtime=16384)
+        empty_ht.save(str(dbase_path))
         if on_stdout_line is not None:
             on_stdout_line(f"wavfile2peaks: Error reading {bad_audio} skipping")
         return ProcessResult(returncode=0, stdout="", stderr="", command=tuple(cmd))
 
     mock_runner.run_streaming.side_effect = _run_zero
-    mock_ht = MagicMock()
-    mock_ht.names = []
-    mock_ht.counts = [0, 0]
 
-    with patch("hash_table.HashTable", return_value=mock_ht):
-        with pytest.raises(FingerprintBuilderError, match="0"):
-            service.build_batch_subprocess([bad_audio], out_pklz, work_dir=work_dir, parts=1)
+    with pytest.raises(FingerprintBuilderError, match="0"):
+        service.build_batch_subprocess([bad_audio], out_pklz, work_dir=work_dir, parts=1)
 
     assert len(seen_dbase_args) == 1
     assert seen_dbase_args[0].name == "zero.pklz.tmp"
@@ -791,10 +796,17 @@ def test_builder_subprocess_rejects_zero_hash_batch_and_uses_single_tmp_suffix(
     assert list(out_pklz.parent.glob("*.tmp")) == []
 
 
-def test_builder_propagates_ffmpeg_bin_and_exact_path_and_sanitizes_windows_names(
+def test_builder_inprocess_propagates_ffmpeg_bin_and_exact_path(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Builder sets ASTERISMO_FFMPEG_BIN, prepends PATH without substring collision, and cleans Win paths."""
+    """In-process builder sets ASTERISMO_FFMPEG_BIN and prepends PATH without substring collision."""
+    import io
+    import numpy as np
+    from src.core.fingerprinter.audfprint_runtime import ensure_audfprint_importable
+
+    ensure_audfprint_importable()
+    import audio_read
+
     mock_runner = MagicMock(spec=SilentProcessRunner)
     mock_locator = MagicMock(spec=BinaryLocator)
     ffmpeg_bin = tmp_path / "bin" / "ffmpeg"
@@ -807,40 +819,75 @@ def test_builder_propagates_ffmpeg_bin_and_exact_path_and_sanitizes_windows_name
     monkeypatch.delenv("ASTERISMO_FFMPEG_BIN", raising=False)
 
     audio = tmp_path / "track.wav"
-    audio.write_bytes(b"RIFF")
+    audio.write_bytes(b"RIFF0000WAVE")
     out_pklz = tmp_path / "out" / "batch.pklz"
-    saved_tmp_paths: list[Path] = []
 
-    mock_ht = MagicMock()
-    mock_ht.names = [r"C:\Users\demo\Music\win_song.mp3"]
-    mock_ht.counts = [100]
+    # Synthetic 3s multi-tone PCM stream at 11025 Hz so real Analyzer produces hashes.
+    rng = np.random.default_rng(42)
+    t = np.linspace(0.0, 3.0, 3 * 11025, endpoint=False)
+    signal = 0.4 * np.sin(2 * np.pi * (440 + 220 * t) * t) + 0.2 * rng.standard_normal(t.size)
+    pcm_bytes = (np.clip(signal, -1.0, 1.0) * 32767).astype("<i2").tobytes()
+    stderr_payload = (
+        b"Input #0, wav, from 'track.wav':\n"
+        b"  Duration: 00:00:03.00, bitrate: 176 kb/s\n"
+        b"  Stream #0:0: Audio: pcm_s16le, 11025 Hz, mono, s16, 176 kb/s\n"
+    )
 
-    def _fake_save(path_str: str) -> None:
-        p = Path(path_str)
-        saved_tmp_paths.append(p)
-        p.write_bytes(b"PKLZ")
+    def _fake_popen(*args, **kwargs):
+        proc = MagicMock()
+        proc.stdout = io.BytesIO(pcm_bytes)
+        proc.stderr = io.BytesIO(stderr_payload)
+        proc.stdin = None
+        proc.returncode = 0
+        return proc
 
-    mock_ht.save.side_effect = _fake_save
+    with patch.object(audio_read.subprocess, "Popen", side_effect=_fake_popen):
+        built_path, unreadable, _ = service.build_batch_inprocess([audio], out_pklz)
 
-    with (
-        patch("audfprint_analyze.Analyzer") as mock_analyzer_cls,
-        patch("hash_table.HashTable", return_value=mock_ht),
-    ):
-        mock_analyzer = MagicMock()
-        mock_analyzer.ingest.return_value = (10.0, 100)
-        mock_analyzer_cls.return_value = mock_analyzer
-        service.build_batch_inprocess([audio], out_pklz)
-
+    assert built_path == out_pklz
+    assert unreadable == []
+    assert out_pklz.is_file()
+    assert list(out_pklz.parent.glob("*.tmp")) == []
     assert os.environ["ASTERISMO_FFMPEG_BIN"] == str(ffmpeg_bin)
     assert os.environ["PATH"].split(sep)[0] == str(ffmpeg_bin.parent)
-    assert saved_tmp_paths[0].name == "batch.pklz.tmp"
 
-    # Also verify _sanitize_hashtable_names handles Windows-style backslash paths on POSIX
-    win_ht = MagicMock()
-    win_ht.names = [r"C:\Users\demo\Music\win_song.mp3", "/home/user/posix_song.flac", None]
-    win_ht.counts = [50, 60]
-    with patch("hash_table.HashTable", return_value=win_ht):
-        service._sanitize_hashtable_names(out_pklz)
 
-    assert win_ht.names == ["win_song.mp3", "posix_song.flac", None]
-    win_ht.save.assert_called_once_with(str(out_pklz))
+def test_builder_subprocess_sanitizes_windows_and_posix_track_names_in_pklz(
+    tmp_path: Path,
+) -> None:
+    """Subprocess builder normalizes Windows backslash and POSIX track paths to bare filenames."""
+    import numpy as np
+    from src.core.fingerprinter.audfprint_runtime import ensure_audfprint_importable
+
+    ensure_audfprint_importable()
+    import hash_table
+
+    mock_runner = MagicMock(spec=SilentProcessRunner)
+    mock_locator = MagicMock(spec=BinaryLocator)
+    mock_locator.locate.return_value = None
+    service = FingerprintBuilderService(runner=mock_runner, locator=mock_locator)
+
+    audio = tmp_path / "win_song.mp3"
+    audio.write_bytes(b"AUDIO")
+    work_dir = tmp_path / "work"
+    out_pklz = tmp_path / "out" / "sanitized.pklz"
+
+    def _run_with_windows_names(cmd, on_stdout_line=None, **kwargs):
+        dbase_path = Path(cmd[cmd.index("--dbase") + 1])
+        ht = hash_table.HashTable(hashbits=20, depth=100, maxtime=16384)
+        hashes = np.array([[10, 12345], [20, 67890]], dtype=np.int32)
+        ht.store(r"C:\Users\demo\Music\win_song.mp3", hashes)
+        ht.store("/home/user/posix_song.flac", hashes)
+        ht.save(str(dbase_path))
+        return ProcessResult(returncode=0, stdout="", stderr="", command=tuple(cmd))
+
+    mock_runner.run_streaming.side_effect = _run_with_windows_names
+
+    built_path, unreadable = service.build_batch_subprocess(
+        [audio], out_pklz, work_dir=work_dir, parts=1
+    )
+
+    assert built_path == out_pklz
+    assert unreadable == []
+    saved_ht = hash_table.HashTable(str(out_pklz))
+    assert saved_ht.names == ["win_song.mp3", "posix_song.flac"]

@@ -388,7 +388,7 @@ def test_scanner_view_displays_bare_filename_for_windows_authored_track_on_posix
         settings_repo=settings_repo,
     )
     view._cand_table.selectRow(0)
-    view._on_candidate_selected()
+    qapp.processEvents()
 
     assert view._matches_table.rowCount() == 1
     assert view._matches_table.item(0, 1).text() == "win_track.mp3"

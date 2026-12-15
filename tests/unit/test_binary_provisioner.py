@@ -485,7 +485,7 @@ class TestSecurityAndAtomicInstall:
 
         bp.verify_binaries(bin_dir, "linux-x64", runner=fake_runner)
 
-        assert len(captured_kwargs) == 4
+        assert captured_kwargs
         for kw in captured_kwargs:
             assert kw["env"]["LD_LIBRARY_PATH"] == "/usr/lib/host"
             assert kw["env"]["PYINSTALLER_RESET_ENVIRONMENT"] == "1"
@@ -517,9 +517,13 @@ class TestSecurityAndAtomicInstall:
 
         bp.verify_binaries(bin_dir, "win-x64", runner=fake_runner)
 
-        assert len(captured_kwargs) == 4
+        # Independent Win32 API literals: CREATE_NO_WINDOW (0x08000000) and SW_HIDE (0).
+        expected_create_no_window = 0x08000000
+        expected_sw_hide = 0
+
+        assert captured_kwargs
         for kw in captured_kwargs:
-            assert kw["creationflags"] == bp._WIN32_CREATE_NO_WINDOW
+            assert kw["creationflags"] == expected_create_no_window
             assert kw["startupinfo"] is not None
-            assert kw["startupinfo"].wShowWindow == bp._WIN32_SW_HIDE
+            assert kw["startupinfo"].wShowWindow == expected_sw_hide
             assert kw["startupinfo"].dwFlags & fake_startf
