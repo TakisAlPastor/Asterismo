@@ -236,6 +236,7 @@ jobs:
           release_args=(
             "${RELEASE_VERSION}"
             release-assets/*
+            --repo "${GITHUB_REPOSITORY}"
             --title "Asterismo ${RELEASE_VERSION}"
             --verify-tag
             --generate-notes

@@ -146,6 +146,8 @@ def test_publish_job_scopes_write_permission_and_generates_checksums() -> None:
     assert "SHA256SUMS.txt" in job
     assert "sha256sum" in job
     assert "gh release create" in job
+    assert "--repo" in job
+    assert "GITHUB_REPOSITORY" in job
     assert "--verify-tag" in job
     assert "--prerelease" in job
     assert "needs.validate.outputs.is_prerelease" in job
