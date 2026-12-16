@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "mode": "operate",
+  "direction": "canon",
+  "seedReference": "seed:e955d04f544d6834",
+  "primaryTarget": "src/ui/main_window.py",
+  "themeFile": "src/ui/theme.py",
+  "iconsFile": "src/ui/icons.py",
+  "stringsFile": "src/ui/strings.py",
+  "themes": ["dark", "light", "system"]
+}

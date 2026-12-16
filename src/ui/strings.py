@@ -7,6 +7,32 @@ hardcoded user-facing copy across widgets and dialogs.
 from __future__ import annotations
 
 # ---------------------------------------------------------------------------
+# App Shell & Navigation
+# ---------------------------------------------------------------------------
+NAV_SCANNER = "Multi-Engine Scanner"
+NAV_HARVESTER = "Media Harvester"
+NAV_CATALOG = "Database Catalog"
+NAV_SETTINGS = "Settings"
+
+SHELL_STATUS_READY = "Ready"
+SHELL_STATUS_SETTINGS_SAVED = "Settings saved."
+SHELL_LOG_INITIALIZED_FMT = "{app_name} desktop workbench initialized."
+SHELL_LOG_CLOSING = "Closing application, stopping active workers and subprocesses..."
+SHELL_DOCTOR_OK = "External Binaries: Ready"
+SHELL_DOCTOR_MISSING_FMT = "Binaries Missing ({count})"
+SHELL_LOGS_TOGGLE_SHOW_FMT = "Logs ({count})"
+SHELL_LOGS_TOGGLE_HIDE_FMT = "Hide Logs ({count})"
+
+# ---------------------------------------------------------------------------
+# Log Console
+# ---------------------------------------------------------------------------
+LOG_TITLE = "Activity & Diagnostics Log"
+LOG_BTN_CLEAR = "Clear"
+LOG_BTN_COPY = "Copy All"
+LOG_BTN_COLLAPSE = "Hide"
+LOG_BTN_EXPAND = "Show"
+
+# ---------------------------------------------------------------------------
 # Dependency Doctor View & Dialog
 # ---------------------------------------------------------------------------
 DOCTOR_DIALOG_TITLE = "System Diagnostics & External Binaries"
@@ -75,24 +101,108 @@ STARTUP_BANNER_BTN_SETUP = "Open Dependency Doctor"
 STARTUP_BANNER_BTN_DISMISS = "Dismiss"
 
 # ---------------------------------------------------------------------------
-# Settings View
+# Multi-Engine Scanner View
 # ---------------------------------------------------------------------------
-SETTINGS_DIAG_DESCRIPTION = (
-    "Inspect and download external binary dependencies "
-    "(FFmpeg, FFprobe, Chromaprint fpcalc) with SHA-256 verification."
+SCANNER_TITLE = "Multi-Engine Scanner"
+SCANNER_SCOPE_FMT = "{selected} of {total} candidates selected · {dbs} .pklz DBs armed"
+SCANNER_MODE_QUICK = "Quick Scan"
+SCANNER_MODE_LONG = "Long Scan"
+SCANNER_BTN_ADVANCED = "Advanced Options"
+SCANNER_BTN_EXPORT = "Export Report"
+SCANNER_BTN_START = "Start Scan"
+SCANNER_BTN_CANCEL = "Cancel"
+SCANNER_BTN_SELECT_ALL = "Select All"
+SCANNER_BTN_SELECT_UNSCANNED = "Select Unscanned"
+SCANNER_BTN_REFRESH_FILES = "Refresh Files"
+SCANNER_BTN_PURGE_MISSING = "Purge Missing"
+SCANNER_BTN_DB_ALL = "Select All"
+SCANNER_BTN_DB_NONE = "Deselect All"
+SCANNER_BTN_DB_REFRESH = "Refresh"
+
+SCANNER_SECTION_CANDIDATES = "Candidate Queue"
+SCANNER_SECTION_MATCHES = "Match Evidence"
+SCANNER_SECTION_DATABASES = "Target .pklz Databases"
+SCANNER_ADVANCED_ENGINES_LABEL = "Active Engines"
+SCANNER_ADVANCED_BEHAVIOR_LABEL = "Scan Guardrails"
+
+SCANNER_CB_LOCAL = "Local .pklz"
+SCANNER_CB_SHAZAM = "Shazam"
+SCANNER_CB_ACOUSTID = "AcoustID"
+SCANNER_CB_AUDIOTAG = "AudioTag"
+SCANNER_CB_EARLY_STOP = "Early stop on high-confidence match"
+SCANNER_CB_ALLOW_CLOUD_LONG = "Allow cloud engines during Long Scan"
+
+SCANNER_EMPTY_CANDIDATES = (
+    "No candidate audio files found in your input folder. "
+    "Drop unknown snippets into the input directory and click Refresh Files."
+)
+SCANNER_EMPTY_MATCHES = (
+    "Select a scanned candidate to inspect engine hits, timecode offsets, and confidence."
+)
+SCANNER_EMPTY_DBS = (
+    "No .pklz databases available. Build one in Media Harvester or check Database Catalog."
+)
+
+SCANNER_RECONCILING_CANDIDATES = "Reconciling candidate files..."
+SCANNER_RECONCILE_COMPLETE_FMT = "Candidates refreshed ({total} files)."
+SCANNER_RECONCILE_ERROR_FMT = "Error reconciling candidates: {error}"
+
+# ---------------------------------------------------------------------------
+# Media Harvester View
+# ---------------------------------------------------------------------------
+HARVESTER_TITLE = "Media Harvester"
+HARVESTER_SUBTITLE = "Download archives, split long audio, and compile local .pklz fingerprint databases."
+HARVESTER_BTN_OPTIONS = "Harvest Options"
+HARVESTER_BTN_START = "Start Harvest"
+HARVESTER_BTN_CANCEL = "Cancel"
+HARVESTER_BTN_ADD = "Add to Queue"
+HARVESTER_BTN_IMPORT = "Import .txt..."
+HARVESTER_BTN_EXPORT = "Export .txt..."
+HARVESTER_BTN_REMOVE = "Remove Selected"
+HARVESTER_BTN_CLEAR = "Clear Queue"
+HARVESTER_SECTION_QUEUE = "Harvest Queue"
+HARVESTER_URL_PLACEHOLDER = "Paste YouTube, SoundCloud, or web directory URL..."
+HARVESTER_PREFIX_PLACEHOLDER = "Database prefix (e.g. euro_80s_radio)"
+HARVESTER_EMPTY_QUEUE = (
+    "Queue is empty. Paste a channel, playlist, or archive URL above, or import a .txt list."
 )
 
 # ---------------------------------------------------------------------------
 # Database Catalog View
 # ---------------------------------------------------------------------------
+CATALOG_TITLE = "Database Catalog"
+CATALOG_BTN_BROWSE = "Browse..."
+CATALOG_BTN_RECONCILE = "Reconcile Disk"
+CATALOG_BTN_CLEAN_MISSING = "Clean Missing"
+CATALOG_METRIC_DBS = "Databases"
+CATALOG_METRIC_TRACKS = "Total Tracks"
+CATALOG_METRIC_MISSING = "Missing on Disk"
+CATALOG_METRIC_SIZE = "Total Size"
+CATALOG_SECTION_DATABASES = "Compiled .pklz Archives"
+CATALOG_SECTION_TRACKS = "Track Inspector"
+CATALOG_SEARCH_PLACEHOLDER = "Filter tracks in selected database..."
+CATALOG_EMPTY_TRACKS = "Select a .pklz database on the left to inspect its registered tracks."
 CATALOG_LOADING_TRACKS = "Loading tracks..."
 CATALOG_TRACKS_COUNT_FMT = "Registered Tracks: {count:,}"
 CATALOG_TRACKS_ERROR_FMT = "Error loading tracks: {error}"
 CATALOG_TRACKS_FILE_NOT_FOUND = "Error: Database file not found on disk."
 
 # ---------------------------------------------------------------------------
-# Scanner View
+# Settings View
 # ---------------------------------------------------------------------------
-SCANNER_RECONCILING_CANDIDATES = "Reconciling candidate files..."
-SCANNER_RECONCILE_COMPLETE_FMT = "Candidates refreshed ({total} files)."
-SCANNER_RECONCILE_ERROR_FMT = "Error reconciling candidates: {error}"
+SETTINGS_TITLE = "Settings"
+SETTINGS_SECTION_GENERAL = "Appearance & Scan Defaults"
+SETTINGS_SECTION_PATHS = "Workspace Directories"
+SETTINGS_SECTION_SECRETS = "Cloud Recognition & Notifications"
+SETTINGS_SECTION_DIAGNOSTICS = "External Binaries"
+SETTINGS_BTN_SAVE = "Save Settings"
+SETTINGS_BTN_RESET = "Reset to Defaults"
+SETTINGS_BTN_BROWSE = "Browse..."
+SETTINGS_BTN_SHOW = "Show"
+SETTINGS_BTN_HIDE = "Hide"
+SETTINGS_BTN_TEST_WEBHOOK = "Test Webhook"
+SETTINGS_BTN_OPEN_DOCTOR = "Open Dependency Doctor"
+SETTINGS_DIAG_DESCRIPTION = (
+    "Inspect and download external binary dependencies "
+    "(FFmpeg, FFprobe, Chromaprint fpcalc) with SHA-256 verification."
+)

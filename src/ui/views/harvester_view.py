@@ -41,6 +41,7 @@ from src.ui.theme import (
     FONT_SIZE_SUBHEADER,
     FONT_SIZE_TITLE,
     LAYOUT_MARGIN_STD,
+    LAYOUT_SPACING_SMALL,
     LAYOUT_SPACING_STD,
 )
 from src.core.config.constants import WORKER_SHUTDOWN_TIMEOUT_MS
@@ -77,119 +78,178 @@ class HarvesterView(QWidget):
 
     def _init_ui(self) -> None:
         main_layout = QVBoxLayout(self)
-        main_layout.setContentsMargins(
-            LAYOUT_MARGIN_STD, LAYOUT_MARGIN_STD, LAYOUT_MARGIN_STD, LAYOUT_MARGIN_STD
-        )
-        main_layout.setSpacing(LAYOUT_SPACING_STD)
+        main_layout.setContentsMargins(0, 0, 0, 0)
+        main_layout.setSpacing(0)
 
-        # Title
-        title_label = QLabel("Archive Harvester & .pklz Builder", self)
-        title_label.setProperty("class", "title")
-        main_layout.addWidget(title_label)
-
-        scroll_area = QScrollArea(self)
-        scroll_area.setWidgetResizable(True)
-        scroll_area.setFrameShape(QFrame.Shape.NoFrame)
-
-        container = QWidget()
-        container_layout = QVBoxLayout(container)
-        container_layout.setSpacing(LAYOUT_SPACING_STD)
-
-        # ----------------------------------------------------------------------
-        # Card 1: URL & Web Directory Harvesting Queue (US-2.1, US-2.3)
-        # ----------------------------------------------------------------------
-        queue_card = QFrame(container)
-        queue_card.setProperty("class", "card")
-        queue_layout = QVBoxLayout(queue_card)
-
-        queue_title = QLabel("URL & Open Directory Queue", queue_card)
-        queue_title.setProperty("class", "header")
-        queue_layout.addWidget(queue_title)
-
-        queue_desc = QLabel(
-            "Batch ingest YouTube channels/playlists, Archive.org items, or open HTTP web directories. "
-            "Supports channel @handles, deduplication against previously compiled items, and cookie authentication.",
-            queue_card,
-        )
-        queue_desc.setProperty("class", "muted")
-        queue_layout.addWidget(queue_desc)
-
-        # Add Links Row
-        add_row = QHBoxLayout()
-        self._url_input = QLineEdit(queue_card)
-        self._url_input.setPlaceholderText(
-            "Enter URL, @handle, or open directory link (space/newline separated)...")
-        add_row.addWidget(self._url_input, stretch=3)
-
-        self._add_btn = QPushButton("Add to Queue", queue_card)
-        self._add_btn.setProperty("class", "primary")
-        self._add_btn.clicked.connect(self.on_add_links)
-        add_row.addWidget(self._add_btn)
-
-        self._import_btn = QPushButton("Import .txt...", queue_card)
-        self._import_btn.clicked.connect(self.on_import_links)
-        add_row.addWidget(self._import_btn)
-
-        self._export_btn = QPushButton("Export .txt...", queue_card)
-        self._export_btn.clicked.connect(self.on_export_links)
-        add_row.addWidget(self._export_btn)
-
-        queue_layout.addLayout(add_row)
-
-        # Quick Options Bar
-        opts_row = QHBoxLayout()
-        opts_row.setSpacing(LAYOUT_SPACING_STD)
-        opts_row.addWidget(QLabel("Browser Cookies:", queue_card))
-        self._cookie_combo = QComboBox(queue_card)
-        self._cookie_combo.addItems([e.value for e in BrowserCookieSource])
         settings = self._settings_repo.load()
+
+        # 1. Top Action Bar (consistent 56px workbench header)
+        topbar = QFrame(self)
+        topbar.setProperty("class", "topbar")
+        top_layout = QHBoxLayout(topbar)
+        top_layout.setContentsMargins(LAYOUT_MARGIN_STD, 10, LAYOUT_MARGIN_STD, 10)
+        top_layout.setSpacing(LAYOUT_SPACING_STD)
+
+        title_label = QLabel("Media Harvester", topbar)
+        title_label.setProperty("class", "title")
+        top_layout.addWidget(title_label)
+
+        self._status_label = QLabel("Ready", topbar)
+        self._status_label.setVisible(False)
+
+        self._backoff_banner = QLabel("", topbar)
+        self._backoff_banner.setProperty("class", "pill-warn")
+        self._backoff_banner.setVisible(False)
+        top_layout.addWidget(self._backoff_banner)
+        top_layout.addStretch(1)
+
+        self._options_toggle_btn = QPushButton("Harvest Options", topbar)
+        self._options_toggle_btn.setProperty("class", "ghost")
+        self._options_toggle_btn.setCheckable(True)
+        self._options_toggle_btn.setChecked(False)
+        self._options_toggle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        top_layout.addWidget(self._options_toggle_btn)
+
+        self._pause_btn = QPushButton("Pause", topbar)
+        self._pause_btn.setEnabled(False)
+        self._pause_btn.clicked.connect(self.on_toggle_pause)
+        top_layout.addWidget(self._pause_btn)
+
+        self._skip_btn = QPushButton("Skip Link", topbar)
+        self._skip_btn.setEnabled(False)
+        self._skip_btn.clicked.connect(self.on_skip_link)
+        top_layout.addWidget(self._skip_btn)
+
+        self._stop_btn = QPushButton("Stop", topbar)
+        self._stop_btn.setProperty("class", "danger")
+        self._stop_btn.setEnabled(False)
+        self._stop_btn.clicked.connect(self.on_stop)
+        top_layout.addWidget(self._stop_btn)
+
+        self._start_queue_btn = QPushButton("Start Queue", topbar)
+        self._start_queue_btn.setProperty("class", "primary")
+        self._start_queue_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._start_queue_btn.clicked.connect(self.start_queue_harvest)
+        top_layout.addWidget(self._start_queue_btn)
+
+        main_layout.addWidget(topbar)
+
+        # 2. Progressive-Disclosure Harvest Options Drawer (collapsed by default)
+        self._options_drawer = QFrame(self)
+        self._options_drawer.setProperty("class", "drawer")
+        self._options_drawer.setVisible(False)
+        self._options_toggle_btn.toggled.connect(self._options_drawer.setVisible)
+
+        opts_row = QHBoxLayout(self._options_drawer)
+        opts_row.setContentsMargins(LAYOUT_MARGIN_STD, 10, LAYOUT_MARGIN_STD, 10)
+        opts_row.setSpacing(LAYOUT_SPACING_STD)
+
+        cookie_lbl = QLabel("Browser Cookies:", self._options_drawer)
+        cookie_lbl.setProperty("class", "muted")
+        opts_row.addWidget(cookie_lbl)
+        self._cookie_combo = QComboBox(self._options_drawer)
+        self._cookie_combo.addItems([e.value for e in BrowserCookieSource])
         self._cookie_combo.setCurrentText(settings.cookies_browser.value)
         self._cookie_combo.currentTextChanged.connect(
-            self.on_cookie_source_changed)
+            self.on_cookie_source_changed
+        )
         opts_row.addWidget(self._cookie_combo)
 
-        self._keep_cb = QCheckBox("Keep Downloaded Audio", queue_card)
+        self._keep_cb = QCheckBox("Keep Downloaded Audio", self._options_drawer)
         self._keep_cb.setChecked(settings.keep_downloaded_audio)
         self._keep_cb.toggled.connect(self.on_keep_audio_changed)
         opts_row.addWidget(self._keep_cb)
 
-        self._split_cb = QCheckBox("Split Long Audio", queue_card)
+        self._split_cb = QCheckBox("Split Long Audio", self._options_drawer)
         self._split_cb.setChecked(settings.split_long_audio)
         self._split_cb.toggled.connect(self.on_split_option_changed)
         opts_row.addWidget(self._split_cb)
 
-        self._threshold_label = QLabel("Threshold (s):", queue_card)
+        self._threshold_label = QLabel("Threshold (s):", self._options_drawer)
+        self._threshold_label.setProperty("class", "muted")
         opts_row.addWidget(self._threshold_label)
-        self._threshold_spin = QSpinBox(queue_card)
+        self._threshold_spin = QSpinBox(self._options_drawer)
         self._threshold_spin.setRange(MIN_POSITIVE_INT, 86400)
         self._threshold_spin.setValue(settings.split_threshold_seconds)
         self._threshold_spin.setEnabled(settings.split_long_audio)
         self._threshold_spin.valueChanged.connect(self.on_threshold_changed)
         opts_row.addWidget(self._threshold_spin)
 
-        self._segment_label = QLabel("Segment (s):", queue_card)
+        self._segment_label = QLabel("Segment (s):", self._options_drawer)
+        self._segment_label.setProperty("class", "muted")
         opts_row.addWidget(self._segment_label)
-        self._segment_spin = QSpinBox(queue_card)
+        self._segment_spin = QSpinBox(self._options_drawer)
         self._segment_spin.setRange(MIN_POSITIVE_INT, 86400)
         self._segment_spin.setValue(settings.split_segment_seconds)
         self._segment_spin.setEnabled(settings.split_long_audio)
         self._segment_spin.valueChanged.connect(self.on_segment_changed)
         opts_row.addWidget(self._segment_spin)
+        opts_row.addStretch(1)
 
-        opts_row.addStretch()
+        main_layout.addWidget(self._options_drawer)
 
-        self._remove_btn = QPushButton("Remove Selected", queue_card)
+        # Slim progress bar directly beneath topbar/drawer
+        self._progress_bar = QProgressBar(self)
+        self._progress_bar.setRange(0, 100)
+        self._progress_bar.setValue(0)
+        self._progress_bar.setFixedHeight(4)
+        self._progress_bar.setTextVisible(False)
+        main_layout.addWidget(self._progress_bar)
+
+        # 3. Main Workspace Body
+        workspace = QWidget(self)
+        ws_layout = QVBoxLayout(workspace)
+        ws_layout.setContentsMargins(
+            LAYOUT_MARGIN_STD, LAYOUT_MARGIN_STD, LAYOUT_MARGIN_STD, LAYOUT_MARGIN_STD
+        )
+        ws_layout.setSpacing(LAYOUT_SPACING_STD)
+
+        # Ingestion Row
+        add_row = QHBoxLayout()
+        add_row.setSpacing(LAYOUT_SPACING_SMALL)
+        self._url_input = QLineEdit(workspace)
+        self._url_input.setPlaceholderText(
+            "Paste YouTube, Archive.org, @handle, or open web directory URL..."
+        )
+        self._url_input.setClearButtonEnabled(True)
+        self._url_input.returnPressed.connect(self.on_add_links)
+        add_row.addWidget(self._url_input, stretch=1)
+
+        self._add_btn = QPushButton("Add to Queue", workspace)
+        self._add_btn.setProperty("class", "primary")
+        self._add_btn.clicked.connect(self.on_add_links)
+        add_row.addWidget(self._add_btn)
+
+        self._import_btn = QPushButton("Import .txt...", workspace)
+        self._import_btn.clicked.connect(self.on_import_links)
+        add_row.addWidget(self._import_btn)
+
+        self._export_btn = QPushButton("Export .txt...", workspace)
+        self._export_btn.clicked.connect(self.on_export_links)
+        add_row.addWidget(self._export_btn)
+        ws_layout.addLayout(add_row)
+
+        # Queue Section Header + Table Actions
+        queue_header = QHBoxLayout()
+        queue_header.setSpacing(LAYOUT_SPACING_SMALL)
+        queue_lbl = QLabel("Harvest Queue", workspace)
+        queue_lbl.setProperty("class", "section-label")
+        queue_header.addWidget(queue_lbl)
+        queue_header.addStretch(1)
+
+        self._remove_btn = QPushButton("Remove Selected", workspace)
+        self._remove_btn.setProperty("class", "ghost")
         self._remove_btn.clicked.connect(self.on_remove_selected)
-        opts_row.addWidget(self._remove_btn)
+        queue_header.addWidget(self._remove_btn)
 
-        self._clear_done_btn = QPushButton("Clear Completed", queue_card)
+        self._clear_done_btn = QPushButton("Clear Completed", workspace)
+        self._clear_done_btn.setProperty("class", "ghost")
         self._clear_done_btn.clicked.connect(self.on_clear_completed)
-        opts_row.addWidget(self._clear_done_btn)
+        queue_header.addWidget(self._clear_done_btn)
+        ws_layout.addLayout(queue_header)
 
-        queue_layout.addLayout(opts_row)
-
-        # Queue Table
-        self._queue_table = QTableWidget(queue_card)
+        # Queue Table (primary vertical real estate)
+        self._queue_table = QTableWidget(workspace)
         self._queue_table.setColumnCount(7)
         self._queue_table.setHorizontalHeaderLabels([
             "ID",
@@ -200,111 +260,77 @@ class HarvesterView(QWidget):
             "Progress",
             "Details",
         ])
+        self._queue_table.verticalHeader().setVisible(False)
+        self._queue_table.verticalHeader().setDefaultSectionSize(32)
+        self._queue_table.setShowGrid(False)
+        self._queue_table.setAlternatingRowColors(True)
         self._queue_table.horizontalHeader().setSectionResizeMode(
-            1, QHeaderView.ResizeMode.Stretch)
+            0, QHeaderView.ResizeMode.ResizeToContents
+        )
         self._queue_table.horizontalHeader().setSectionResizeMode(
-            6, QHeaderView.ResizeMode.Stretch)
+            1, QHeaderView.ResizeMode.Stretch
+        )
+        self._queue_table.horizontalHeader().setSectionResizeMode(
+            2, QHeaderView.ResizeMode.ResizeToContents
+        )
+        self._queue_table.horizontalHeader().setSectionResizeMode(
+            3, QHeaderView.ResizeMode.ResizeToContents
+        )
+        self._queue_table.horizontalHeader().setSectionResizeMode(
+            4, QHeaderView.ResizeMode.ResizeToContents
+        )
+        self._queue_table.horizontalHeader().setSectionResizeMode(
+            5, QHeaderView.ResizeMode.ResizeToContents
+        )
+        self._queue_table.horizontalHeader().setSectionResizeMode(
+            6, QHeaderView.ResizeMode.Stretch
+        )
         self._queue_table.setSelectionBehavior(
-            QTableWidget.SelectionBehavior.SelectRows)
-        self._queue_table.setMinimumHeight(220)
-        queue_layout.addWidget(self._queue_table)
+            QTableWidget.SelectionBehavior.SelectRows
+        )
+        ws_layout.addWidget(self._queue_table, stretch=1)
 
-        # Execution Controls
-        ctrl_row = QHBoxLayout()
-        self._start_queue_btn = QPushButton("Start Queue", queue_card)
-        self._start_queue_btn.setProperty("class", "primary")
-        self._start_queue_btn.clicked.connect(self.start_queue_harvest)
-        ctrl_row.addWidget(self._start_queue_btn)
+        # 4. Compact Local Disk -> .pklz Compiler Strip
+        disk_panel = QFrame(workspace)
+        disk_panel.setProperty("class", "panel")
+        disk_layout = QVBoxLayout(disk_panel)
+        disk_layout.setContentsMargins(14, 12, 14, 12)
+        disk_layout.setSpacing(LAYOUT_SPACING_SMALL)
 
-        self._pause_btn = QPushButton("Pause", queue_card)
-        self._pause_btn.setEnabled(False)
-        self._pause_btn.clicked.connect(self.on_toggle_pause)
-        ctrl_row.addWidget(self._pause_btn)
-
-        self._skip_btn = QPushButton("Skip Link", queue_card)
-        self._skip_btn.setEnabled(False)
-        self._skip_btn.clicked.connect(self.on_skip_link)
-        ctrl_row.addWidget(self._skip_btn)
-
-        self._stop_btn = QPushButton("Stop", queue_card)
-        self._stop_btn.setEnabled(False)
-        self._stop_btn.clicked.connect(self.on_stop)
-        ctrl_row.addWidget(self._stop_btn)
-
-        ctrl_row.addStretch()
-        queue_layout.addLayout(ctrl_row)
-
-        container_layout.addWidget(queue_card)
-
-        # ----------------------------------------------------------------------
-        # Card 2: Local Audio on Disk -> .pklz Builder (US-2.2)
-        # ----------------------------------------------------------------------
-        disk_card = QFrame(container)
-        disk_card.setProperty("class", "card")
-        disk_layout = QVBoxLayout(disk_card)
-
-        disk_title = QLabel("Audio on Disk → .pklz Compiler", disk_card)
-        disk_title.setProperty("class", "header")
+        disk_title = QLabel("Compile Local Audio Folder to .pklz", disk_panel)
+        disk_title.setProperty("class", "section-label")
         disk_layout.addWidget(disk_title)
 
-        disk_desc = QLabel(
-            "Compile an existing local folder of audio files directly into .pklz acoustic landmark databases "
-            "with optional in-place slicing and automatic registration in the Database Catalog.",
-            disk_card,
-        )
-        disk_desc.setProperty("class", "muted")
-        disk_layout.addWidget(disk_desc)
-
         disk_row = QHBoxLayout()
-        disk_row.addWidget(QLabel("Source Folder:", disk_card))
-        self._disk_folder_edit = QLineEdit(disk_card)
+        disk_row.setSpacing(LAYOUT_SPACING_SMALL)
+        src_lbl = QLabel("Source Folder:", disk_panel)
+        src_lbl.setProperty("class", "muted")
+        disk_row.addWidget(src_lbl)
+
+        self._disk_folder_edit = QLineEdit(disk_panel)
         self._disk_folder_edit.setText(str(settings.paths.input_dir))
         disk_row.addWidget(self._disk_folder_edit, stretch=2)
 
-        self._disk_browse_btn = QPushButton("Browse...", disk_card)
+        self._disk_browse_btn = QPushButton("Browse...", disk_panel)
         self._disk_browse_btn.clicked.connect(self.on_browse_disk_folder)
         disk_row.addWidget(self._disk_browse_btn)
 
-        disk_row.addWidget(QLabel("Archive Prefix:", disk_card))
-        self._disk_prefix_edit = QLineEdit(disk_card)
-        self._disk_prefix_edit.setPlaceholderText(
-            "e.g. @MyArchive or Album_Name")
+        prefix_lbl = QLabel("Prefix:", disk_panel)
+        prefix_lbl.setProperty("class", "muted")
+        disk_row.addWidget(prefix_lbl)
+
+        self._disk_prefix_edit = QLineEdit(disk_panel)
+        self._disk_prefix_edit.setPlaceholderText("e.g. @MyArchive or Album_Name")
         disk_row.addWidget(self._disk_prefix_edit, stretch=1)
 
-        self._run_disk_btn = QPushButton(
-            "Build .pklz from Disk Folder", disk_card)
+        self._run_disk_btn = QPushButton("Build .pklz", disk_panel)
         self._run_disk_btn.clicked.connect(self.start_disk_build)
         disk_row.addWidget(self._run_disk_btn)
 
         disk_layout.addLayout(disk_row)
-        container_layout.addWidget(disk_card)
+        ws_layout.addWidget(disk_panel)
 
-        # ----------------------------------------------------------------------
-        # Section 3: Live Progress & Backoff Banner
-        # ----------------------------------------------------------------------
-        progress_card = QFrame(container)
-        progress_card.setProperty("class", "card")
-        progress_layout = QVBoxLayout(progress_card)
-
-        self._status_label = QLabel("Ready", progress_card)
-        self._status_label.setStyleSheet("font-weight: 600;")
-        progress_layout.addWidget(self._status_label)
-
-        self._progress_bar = QProgressBar(progress_card)
-        self._progress_bar.setRange(0, 100)
-        self._progress_bar.setValue(0)
-        progress_layout.addWidget(self._progress_bar)
-
-        self._backoff_banner = QLabel("", progress_card)
-        self._backoff_banner.setStyleSheet(
-            "color: #f59e0b; font-weight: bold;")
-        self._backoff_banner.setVisible(False)
-        progress_layout.addWidget(self._backoff_banner)
-
-        container_layout.addWidget(progress_card)
-
-        scroll_area.setWidget(container)
-        main_layout.addWidget(scroll_area)
+        main_layout.addWidget(workspace, stretch=1)
 
     # --------------------------------------------------------------------------
     # UI Slots & Event Handlers

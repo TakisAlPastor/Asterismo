@@ -5,7 +5,7 @@ import logging
 from pathlib import Path
 import time
 from PySide6.QtCore import QEvent, QObject, QPoint, Qt, QThread, Signal, Slot
-from PySide6.QtGui import QKeyEvent
+from PySide6.QtGui import QColor, QKeyEvent
 from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
@@ -70,6 +70,7 @@ from src.ui.theme import (
     FONT_SIZE_SMALL,
     FONT_SIZE_SUBHEADER,
     FONT_SIZE_TITLE,
+    LAYOUT_MARGIN_SMALL,
     LAYOUT_MARGIN_STD,
     LAYOUT_SPACING_SMALL,
     LAYOUT_SPACING_STD,
@@ -150,81 +151,99 @@ class ScannerView(QWidget):
         self.refresh_credential_status()
 
     def _init_ui(self) -> None:
-        """Construct layout and child widgets."""
+        """Construct clean desktop workbench layout for Multi-Engine Scanner."""
         root_layout = QVBoxLayout(self)
-        root_layout.setContentsMargins(
-            LAYOUT_MARGIN_STD, LAYOUT_MARGIN_STD, LAYOUT_MARGIN_STD, LAYOUT_MARGIN_STD)
-        root_layout.setSpacing(LAYOUT_SPACING_STD)
+        root_layout.setContentsMargins(0, 0, 0, 0)
+        root_layout.setSpacing(0)
 
-        # 1. Header & Controls Card
+        # 1. Top Action Bar & Progressive-Disclosure Advanced Drawer
         self._init_header(root_layout)
         self._init_controls_card(root_layout)
 
-        # 2. Main Horizontal Splitter: Candidates on left, Database selector on right
-        main_splitter = QSplitter(Qt.Orientation.Horizontal, self)
+        # Slim non-intrusive progress bar directly beneath topbar/drawer
+        self._progress_bar = QProgressBar(self)
+        self._progress_bar.setVisible(False)
+        self._progress_bar.setFixedHeight(4)
+        self._progress_bar.setTextVisible(False)
+        root_layout.addWidget(self._progress_bar)
 
-        # Left Container: Candidate Audio Table & Match Inspector
+        # 2. Main Workspace Area (Horizontal Split: Candidate Queue | Evidence + Databases)
+        workspace = QWidget(self)
+        workspace_layout = QVBoxLayout(workspace)
+        workspace_layout.setContentsMargins(
+            LAYOUT_MARGIN_STD, LAYOUT_MARGIN_STD, LAYOUT_MARGIN_STD, LAYOUT_MARGIN_STD
+        )
+        workspace_layout.setSpacing(0)
+
+        main_splitter = QSplitter(Qt.Orientation.Horizontal, workspace)
+        main_splitter.setChildrenCollapsible(False)
+
+        # Left Pane: Candidate Audio Queue
         left_widget = QWidget(main_splitter)
         left_layout = QVBoxLayout(left_widget)
-        left_layout.setContentsMargins(0, 0, 0, 0)
+        left_layout.setContentsMargins(0, 0, LAYOUT_MARGIN_SMALL, 0)
         left_layout.setSpacing(LAYOUT_SPACING_SMALL)
 
-        # Candidates Toolbar
-        cand_toolbar = QHBoxLayout()
-        cand_toolbar.addWidget(QLabel("Candidate Audio Tracks:", left_widget))
+        cand_header_row = QHBoxLayout()
+        cand_header_row.setSpacing(LAYOUT_SPACING_SMALL)
+        cand_title = QLabel(ui_strings.SCANNER_SECTION_CANDIDATES, left_widget)
+        cand_title.setProperty("class", "section-label")
+        cand_header_row.addWidget(cand_title)
+        cand_header_row.addStretch(1)
 
-        self._cand_filter_combo = QLineEdit(left_widget)
-        self._cand_filter_combo.setPlaceholderText(
-            "Filter candidate tracks...")
-        self._cand_filter_combo.textChanged.connect(
-            self._apply_candidate_filter)
-        cand_toolbar.addWidget(self._cand_filter_combo, 1)
-
-        self._btn_select_all_cand = QPushButton("Select All", left_widget)
+        self._btn_select_all_cand = QPushButton(ui_strings.SCANNER_BTN_SELECT_ALL, left_widget)
+        self._btn_select_all_cand.setProperty("class", "ghost")
         self._btn_select_all_cand.clicked.connect(self._select_all_candidates)
-        cand_toolbar.addWidget(self._btn_select_all_cand)
+        cand_header_row.addWidget(self._btn_select_all_cand)
 
         self._btn_select_unscanned = QPushButton(
-            "Select Unscanned", left_widget)
-        self._btn_select_unscanned.clicked.connect(
-            self._select_unscanned_candidates)
-        cand_toolbar.addWidget(self._btn_select_unscanned)
+            ui_strings.SCANNER_BTN_SELECT_UNSCANNED, left_widget
+        )
+        self._btn_select_unscanned.setProperty("class", "ghost")
+        self._btn_select_unscanned.clicked.connect(self._select_unscanned_candidates)
+        cand_header_row.addWidget(self._btn_select_unscanned)
 
-        self._btn_refresh_cand = QPushButton("Refresh Files", left_widget)
+        self._btn_refresh_cand = QPushButton(
+            ui_strings.SCANNER_BTN_REFRESH_FILES, left_widget
+        )
+        self._btn_refresh_cand.setProperty("class", "ghost")
         self._btn_refresh_cand.clicked.connect(self.start_candidate_reconciliation)
-        cand_toolbar.addWidget(self._btn_refresh_cand)
+        cand_header_row.addWidget(self._btn_refresh_cand)
 
-        self._btn_purge_missing = QPushButton("Purge Missing", left_widget)
+        self._btn_purge_missing = QPushButton(
+            ui_strings.SCANNER_BTN_PURGE_MISSING, left_widget
+        )
+        self._btn_purge_missing.setProperty("class", "ghost")
         self._btn_purge_missing.clicked.connect(self.purge_missing_candidates)
-        cand_toolbar.addWidget(self._btn_purge_missing)
+        cand_header_row.addWidget(self._btn_purge_missing)
+        left_layout.addLayout(cand_header_row)
 
-        self._btn_export_menu = QPushButton("Export Report", left_widget)
-        export_menu = QMenu(self._btn_export_menu)
-        action_csv = export_menu.addAction("Export as CSV (.csv)")
-        action_json = export_menu.addAction("Export as JSON (.json)")
-        action_md = export_menu.addAction("Export as Markdown (.md)")
-        action_csv.triggered.connect(lambda: self.export_report(REPORT_FORMAT_CSV))
-        action_json.triggered.connect(lambda: self.export_report(REPORT_FORMAT_JSON))
-        action_md.triggered.connect(lambda: self.export_report(REPORT_FORMAT_MD))
-        self._btn_export_menu.setMenu(export_menu)
-        cand_toolbar.addWidget(self._btn_export_menu)
+        self._cand_filter_combo = QLineEdit(left_widget)
+        self._cand_filter_combo.setPlaceholderText("Filter candidate tracks...")
+        self._cand_filter_combo.setClearButtonEnabled(True)
+        self._cand_filter_combo.textChanged.connect(self._apply_candidate_filter)
+        left_layout.addWidget(self._cand_filter_combo)
 
-        left_layout.addLayout(cand_toolbar)
-
-        # Candidate Table
         self._cand_table = QTableWidget(0, 7, left_widget)
         self._cand_table.setHorizontalHeaderLabels(
-            ["Target", "Status", "Filename", "Duration", "Quick Scanned", "Long Scanned", "Matches"]
+            ["Target", "Status", "Filename", "Duration", "Quick", "Long", "Matches"]
         )
+        self._cand_table.verticalHeader().setVisible(False)
+        self._cand_table.verticalHeader().setDefaultSectionSize(32)
+        self._cand_table.setShowGrid(False)
         self._cand_table.setAlternatingRowColors(True)
         self._cand_table.setSelectionBehavior(
-            QTableWidget.SelectionBehavior.SelectRows)
+            QTableWidget.SelectionBehavior.SelectRows
+        )
         self._cand_table.setEditTriggers(
-            QTableWidget.EditTrigger.NoEditTriggers)
+            QTableWidget.EditTrigger.NoEditTriggers
+        )
         self._cand_table.setContextMenuPolicy(
-            Qt.ContextMenuPolicy.CustomContextMenu)
+            Qt.ContextMenuPolicy.CustomContextMenu
+        )
         self._cand_table.customContextMenuRequested.connect(
-            self._show_cand_context_menu)
+            self._show_cand_context_menu
+        )
         self._cand_table.installEventFilter(self)
         header = self._cand_table.horizontalHeader()
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
@@ -234,217 +253,269 @@ class ScannerView(QWidget):
         header.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
         header.setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
         header.setSectionResizeMode(6, QHeaderView.ResizeMode.ResizeToContents)
-        self._cand_table.itemSelectionChanged.connect(
-            self._on_candidate_selected)
-        left_layout.addWidget(self._cand_table, 2)
-
-        # Bottom Sub-Table: Match Hits for selected candidate
-        self._matches_title = QLabel(
-            "Detected Hits (Select a candidate to view matches):", left_widget)
-        self._matches_title.setStyleSheet(
-            f"font-size: {FONT_SIZE_SMALL}px; font-weight: bold; color: #94a3b8;")
-        left_layout.addWidget(self._matches_title)
-
-        self._matches_table = QTableWidget(0, 6, left_widget)
-        self._matches_table.setHorizontalHeaderLabels(
-            ["Engine", "Matched Title", "Source Database",
-                "Aligned / Details", "Offset (s)", "Confidence"]
-        )
-        self._matches_table.setAlternatingRowColors(True)
-        self._matches_table.setEditTriggers(
-            QTableWidget.EditTrigger.NoEditTriggers)
-        m_header = self._matches_table.horizontalHeader()
-        m_header.setSectionResizeMode(
-            0, QHeaderView.ResizeMode.ResizeToContents)
-        m_header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        m_header.setSectionResizeMode(
-            2, QHeaderView.ResizeMode.ResizeToContents)
-        m_header.setSectionResizeMode(
-            3, QHeaderView.ResizeMode.ResizeToContents)
-        m_header.setSectionResizeMode(
-            4, QHeaderView.ResizeMode.ResizeToContents)
-        m_header.setSectionResizeMode(
-            5, QHeaderView.ResizeMode.ResizeToContents)
-        left_layout.addWidget(self._matches_table, 1)
+        self._cand_table.itemSelectionChanged.connect(self._on_candidate_selected)
+        left_layout.addWidget(self._cand_table, 1)
 
         main_splitter.addWidget(left_widget)
 
-        # Right Container: Lightweight Target Database Selector
-        right_widget = QFrame(main_splitter)
-        right_widget.setObjectName("card")
-        right_layout = QVBoxLayout(right_widget)
-        right_layout.setContentsMargins(
-            LAYOUT_MARGIN_STD, LAYOUT_MARGIN_STD, LAYOUT_MARGIN_STD, LAYOUT_MARGIN_STD)
-        right_layout.setSpacing(LAYOUT_SPACING_SMALL)
+        # Right Pane: Vertical Split (Match Evidence Inspector + Target .pklz Databases)
+        right_splitter = QSplitter(Qt.Orientation.Vertical, main_splitter)
+        right_splitter.setChildrenCollapsible(False)
 
-        right_title = QLabel("Target .pklz Databases", right_widget)
-        right_title.setStyleSheet(
-            f"font-size: {FONT_SIZE_SUBHEADER}px; font-weight: bold;")
-        right_layout.addWidget(right_title)
+        # Top-Right: Match Evidence Inspector
+        matches_widget = QWidget(right_splitter)
+        matches_layout = QVBoxLayout(matches_widget)
+        matches_layout.setContentsMargins(LAYOUT_MARGIN_SMALL, 0, 0, LAYOUT_MARGIN_SMALL)
+        matches_layout.setSpacing(LAYOUT_SPACING_SMALL)
 
-        db_actions_layout = QHBoxLayout()
-        self._btn_select_all_dbs = QPushButton("Select All", right_widget)
+        self._matches_title = QLabel(
+            ui_strings.SCANNER_SECTION_MATCHES, matches_widget
+        )
+        self._matches_title.setProperty("class", "section-label")
+        matches_layout.addWidget(self._matches_title)
+
+        self._matches_table = QTableWidget(0, 6, matches_widget)
+        self._matches_table.setHorizontalHeaderLabels(
+            ["Engine", "Title", "DB", "Details", "Offset", "Conf."]
+        )
+        self._matches_table.verticalHeader().setVisible(False)
+        self._matches_table.verticalHeader().setDefaultSectionSize(30)
+        self._matches_table.setShowGrid(False)
+        self._matches_table.setAlternatingRowColors(True)
+        self._matches_table.setSelectionBehavior(
+            QTableWidget.SelectionBehavior.SelectRows
+        )
+        self._matches_table.setEditTriggers(
+            QTableWidget.EditTrigger.NoEditTriggers
+        )
+        m_header = self._matches_table.horizontalHeader()
+        m_header.setMinimumSectionSize(52)
+        m_header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        m_header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        m_header.setSectionResizeMode(2, QHeaderView.ResizeMode.Interactive)
+        m_header.setSectionResizeMode(3, QHeaderView.ResizeMode.Interactive)
+        m_header.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+        m_header.setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
+        self._matches_table.setColumnWidth(2, 72)
+        self._matches_table.setColumnWidth(3, 72)
+        matches_layout.addWidget(self._matches_table, 1)
+        right_splitter.addWidget(matches_widget)
+
+        # Bottom-Right: Target .pklz Databases
+        db_widget = QWidget(right_splitter)
+        db_layout = QVBoxLayout(db_widget)
+        db_layout.setContentsMargins(LAYOUT_MARGIN_SMALL, LAYOUT_MARGIN_SMALL, 0, 0)
+        db_layout.setSpacing(LAYOUT_SPACING_SMALL)
+
+        db_header_row = QHBoxLayout()
+        db_header_row.setSpacing(4)
+        right_title = QLabel(ui_strings.SCANNER_SECTION_DATABASES, db_widget)
+        right_title.setProperty("class", "section-label")
+        db_header_row.addWidget(right_title)
+        db_header_row.addStretch(1)
+
+        self._btn_select_all_dbs = QPushButton(ui_strings.SCANNER_BTN_DB_ALL, db_widget)
+        self._btn_select_all_dbs.setProperty("class", "ghost")
         self._btn_select_all_dbs.clicked.connect(self._select_all_databases)
-        db_actions_layout.addWidget(self._btn_select_all_dbs)
+        db_header_row.addWidget(self._btn_select_all_dbs)
 
-        self._btn_deselect_all_dbs = QPushButton("Deselect All", right_widget)
-        self._btn_deselect_all_dbs.clicked.connect(
-            self._deselect_all_databases)
-        db_actions_layout.addWidget(self._btn_deselect_all_dbs)
+        self._btn_deselect_all_dbs = QPushButton(
+            ui_strings.SCANNER_BTN_DB_NONE, db_widget
+        )
+        self._btn_deselect_all_dbs.setProperty("class", "ghost")
+        self._btn_deselect_all_dbs.clicked.connect(self._deselect_all_databases)
+        db_header_row.addWidget(self._btn_deselect_all_dbs)
 
-        self._btn_refresh_dbs = QPushButton("Refresh", right_widget)
+        self._btn_refresh_dbs = QPushButton(ui_strings.SCANNER_BTN_DB_REFRESH, db_widget)
+        self._btn_refresh_dbs.setProperty("class", "ghost")
         self._btn_refresh_dbs.clicked.connect(self.reload_databases)
-        db_actions_layout.addWidget(self._btn_refresh_dbs)
+        db_header_row.addWidget(self._btn_refresh_dbs)
+        db_layout.addLayout(db_header_row)
 
-        right_layout.addLayout(db_actions_layout)
-
-        self._db_tree = QTreeWidget(right_widget)
+        self._db_tree = QTreeWidget(db_widget)
         self._db_tree.setHeaderLabels(["Database / Collection", "Tracks"])
         self._db_tree.header().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         self._db_tree.header().setSectionResizeMode(
-            1, QHeaderView.ResizeMode.ResizeToContents)
+            1, QHeaderView.ResizeMode.ResizeToContents
+        )
         self._db_tree.itemChanged.connect(self._on_db_tree_item_changed)
-        right_layout.addWidget(self._db_tree, 1)
+        db_layout.addWidget(self._db_tree, 1)
 
         self._selected_dbs_summary_label = QLabel(
-            "Selected: 0 databases (0 tracks)", right_widget)
-        self._selected_dbs_summary_label.setStyleSheet(
-            "color: #94a3b8; font-weight: 600;")
-        right_layout.addWidget(self._selected_dbs_summary_label)
+            "Selected: 0 databases (0 tracks)", db_widget
+        )
+        self._selected_dbs_summary_label.setProperty("class", "mono")
+        db_layout.addWidget(self._selected_dbs_summary_label)
 
-        main_splitter.addWidget(right_widget)
-        main_splitter.setSizes([650, 350])
-        root_layout.addWidget(main_splitter, 1)
+        right_splitter.addWidget(db_widget)
+        right_splitter.setSizes([360, 260])
+
+        main_splitter.addWidget(right_splitter)
+        main_splitter.setSizes([680, 420])
+        workspace_layout.addWidget(main_splitter, 1)
+        root_layout.addWidget(workspace, 1)
 
     def _init_header(self, parent_layout: QVBoxLayout) -> None:
-        header_widget = QWidget(self)
-        layout = QVBoxLayout(header_widget)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(2)
+        """Build the 56px top action bar with segmented scan mode and primary CTA."""
+        topbar = QFrame(self)
+        topbar.setProperty("class", "topbar")
+        top_layout = QHBoxLayout(topbar)
+        top_layout.setContentsMargins(LAYOUT_MARGIN_STD, 10, LAYOUT_MARGIN_STD, 10)
+        top_layout.setSpacing(LAYOUT_SPACING_STD)
 
-        title = QLabel("Multi-Engine Scanner", header_widget)
-        title.setStyleSheet(
-            f"font-size: {FONT_SIZE_TITLE}px; font-weight: bold;")
-        layout.addWidget(title)
+        # Screen title (clean topbar, no subtitle underneath)
+        title = QLabel(ui_strings.SCANNER_TITLE, topbar)
+        title.setProperty("class", "title")
+        top_layout.addWidget(title)
 
-        subtitle = QLabel(
-            "Multi-engine identification across local audfprint landmark databases and native cloud APIs (Shazam, AcoustID, AudioTag).",
-            header_widget,
+        self._status_label = QLabel("Scanner ready", topbar)
+        self._status_label.setVisible(False)
+        top_layout.addStretch(1)
+
+        # Segmented Scan Mode Toggle (Quick / Long / Both)
+        seg_frame = QFrame(topbar)
+        seg_frame.setProperty("class", "segmented")
+        seg_layout = QHBoxLayout(seg_frame)
+        seg_layout.setContentsMargins(2, 2, 2, 2)
+        seg_layout.setSpacing(2)
+
+        self._scan_mode_group = QButtonGroup(self)
+        self._radio_quick_scan = QPushButton(ui_strings.SCANNER_MODE_QUICK, seg_frame)
+        self._radio_long_scan = QPushButton(ui_strings.SCANNER_MODE_LONG, seg_frame)
+        self._radio_both_scan = QPushButton("Both", seg_frame)
+        for btn_idx, btn in enumerate(
+            (self._radio_quick_scan, self._radio_long_scan, self._radio_both_scan)
+        ):
+            btn.setCheckable(True)
+            btn.setProperty("class", "seg-btn")
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            self._scan_mode_group.addButton(btn, btn_idx)
+            seg_layout.addWidget(btn)
+        self._radio_quick_scan.setChecked(True)
+        top_layout.addWidget(seg_frame)
+
+        # Progressive-disclosure toggle for Advanced Options (Engines & Guardrails)
+        self._btn_advanced_toggle = QPushButton(
+            ui_strings.SCANNER_BTN_ADVANCED, topbar
         )
-        subtitle.setStyleSheet(
-            f"font-size: {FONT_SIZE_BODY}px; color: #94a3b8;")
-        layout.addWidget(subtitle)
+        self._btn_advanced_toggle.setProperty("class", "ghost")
+        self._btn_advanced_toggle.setCheckable(True)
+        self._btn_advanced_toggle.setChecked(False)
+        self._btn_advanced_toggle.setCursor(Qt.CursorShape.PointingHandCursor)
+        top_layout.addWidget(self._btn_advanced_toggle)
 
-        parent_layout.addWidget(header_widget)
+        # Export Report menu
+        self._btn_export_menu = QPushButton(ui_strings.SCANNER_BTN_EXPORT, topbar)
+        export_menu = QMenu(self._btn_export_menu)
+        action_csv = export_menu.addAction("Export as CSV (.csv)")
+        action_json = export_menu.addAction("Export as JSON (.json)")
+        action_md = export_menu.addAction("Export as Markdown (.md)")
+        action_csv.triggered.connect(lambda: self.export_report(REPORT_FORMAT_CSV))
+        action_json.triggered.connect(lambda: self.export_report(REPORT_FORMAT_JSON))
+        action_md.triggered.connect(lambda: self.export_report(REPORT_FORMAT_MD))
+        self._btn_export_menu.setMenu(export_menu)
+        top_layout.addWidget(self._btn_export_menu)
+
+        # Execution controls
+        self._btn_cancel_scan = QPushButton(ui_strings.SCANNER_BTN_CANCEL, topbar)
+        self._btn_cancel_scan.setProperty("class", "danger")
+        self._btn_cancel_scan.setEnabled(False)
+        self._btn_cancel_scan.clicked.connect(self.cancel_scan)
+        top_layout.addWidget(self._btn_cancel_scan)
+
+        self._btn_start_scan = QPushButton(ui_strings.SCANNER_BTN_START, topbar)
+        self._btn_start_scan.setObjectName("primary_button")
+        self._btn_start_scan.setProperty("class", "primary")
+        self._btn_start_scan.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_start_scan.clicked.connect(self.start_scan)
+        top_layout.addWidget(self._btn_start_scan)
+
+        parent_layout.addWidget(topbar)
 
     def _init_controls_card(self, parent_layout: QVBoxLayout) -> None:
-        controls_frame = QFrame(self)
-        controls_frame.setObjectName("card")
-        layout = QVBoxLayout(controls_frame)
+        """Build the progressive-disclosure Advanced Options drawer (collapsed by default)."""
+        self._advanced_drawer = QFrame(self)
+        self._advanced_drawer.setProperty("class", "drawer")
+        self._advanced_drawer.setVisible(False)
+        self._btn_advanced_toggle.toggled.connect(self._advanced_drawer.setVisible)
+
+        layout = QVBoxLayout(self._advanced_drawer)
         layout.setContentsMargins(LAYOUT_MARGIN_STD, 10, LAYOUT_MARGIN_STD, 10)
         layout.setSpacing(LAYOUT_SPACING_SMALL)
 
-        top_row = QHBoxLayout()
-        top_row.setSpacing(LAYOUT_SPACING_STD)
-
-        # Mode Selection
-        self._scan_mode_group = QButtonGroup(self)
-        self._radio_quick_scan = QRadioButton(
-            "Quick Scan", controls_frame)
-        self._radio_long_scan = QRadioButton(
-            "Long Scan", controls_frame)
-        self._radio_both_scan = QRadioButton(
-            "Both", controls_frame)
-
-        self._scan_mode_group.addButton(self._radio_quick_scan, 0)
-        self._scan_mode_group.addButton(self._radio_long_scan, 1)
-        self._scan_mode_group.addButton(self._radio_both_scan, 2)
-        self._radio_quick_scan.setChecked(True)
-
-        mode_box = QHBoxLayout()
-        mode_box.setSpacing(LAYOUT_SPACING_SMALL)
-        mode_label = QLabel("Mode:", controls_frame)
-        mode_label.setStyleSheet("font-weight: bold;")
-        mode_box.addWidget(mode_label)
-        mode_box.addWidget(self._radio_quick_scan)
-        mode_box.addWidget(self._radio_long_scan)
-        mode_box.addWidget(self._radio_both_scan)
-        top_row.addLayout(mode_box)
-
-        # Early Stop Checkbox
-        self._cb_early_stop = QCheckBox(
-            "Stop track on first match (cascade early-stop)",
-            controls_frame,
-        )
-        self._cb_early_stop.setChecked(True)
-        top_row.addWidget(self._cb_early_stop)
-
-        # Cloud Engines in Long Scan
-        self._cb_allow_cloud_long_scan = QCheckBox(
-            "Allow Cloud in Long Scan",
-            controls_frame,
-        )
-        self._cb_allow_cloud_long_scan.setChecked(False)
-        self._cb_allow_cloud_long_scan.clicked.connect(self._on_cloud_long_scan_clicked)
-        top_row.addWidget(self._cb_allow_cloud_long_scan)
-
-        top_row.addStretch(1)
-
-        # Scan Execution Buttons
-        self._btn_start_scan = QPushButton("Start Scan", controls_frame)
-        self._btn_start_scan.setObjectName("primary_button")
-        self._btn_start_scan.clicked.connect(self.start_scan)
-        top_row.addWidget(self._btn_start_scan)
-
-        self._btn_cancel_scan = QPushButton("Cancel", controls_frame)
-        self._btn_cancel_scan.setEnabled(False)
-        self._btn_cancel_scan.clicked.connect(self.cancel_scan)
-        top_row.addWidget(self._btn_cancel_scan)
-
-        layout.addLayout(top_row)
-
-        # Engines Row
+        # Row 1: Active Engines
         engines_row = QHBoxLayout()
         engines_row.setSpacing(LAYOUT_SPACING_STD)
-        engines_label = QLabel("Engines:", controls_frame)
-        engines_label.setStyleSheet("font-weight: bold;")
+        engines_label = QLabel(
+            ui_strings.SCANNER_ADVANCED_ENGINES_LABEL, self._advanced_drawer
+        )
+        engines_label.setProperty("class", "section-label")
         engines_row.addWidget(engines_label)
 
-        self._cb_engine_local = QCheckBox("Local .pklz", controls_frame)
+        self._cb_engine_local = QCheckBox(
+            ui_strings.SCANNER_CB_LOCAL, self._advanced_drawer
+        )
         self._cb_engine_local.setChecked(True)
         engines_row.addWidget(self._cb_engine_local)
 
-        self._cb_engine_shazam = QCheckBox("Shazam", controls_frame)
+        self._cb_engine_shazam = QCheckBox(
+            ui_strings.SCANNER_CB_SHAZAM, self._advanced_drawer
+        )
         self._cb_engine_shazam.setChecked(True)
         engines_row.addWidget(self._cb_engine_shazam)
 
-        self._cb_engine_acoustid = QCheckBox("AcoustID", controls_frame)
+        self._cb_engine_acoustid = QCheckBox(
+            ui_strings.SCANNER_CB_ACOUSTID, self._advanced_drawer
+        )
         engines_row.addWidget(self._cb_engine_acoustid)
-        self._badge_acoustid = QLabel(controls_frame)
+        self._badge_acoustid = QLabel(self._advanced_drawer)
         engines_row.addWidget(self._badge_acoustid)
 
-        self._cb_engine_audiotag = QCheckBox("AudioTag", controls_frame)
+        self._cb_engine_audiotag = QCheckBox(
+            ui_strings.SCANNER_CB_AUDIOTAG, self._advanced_drawer
+        )
         engines_row.addWidget(self._cb_engine_audiotag)
-        self._badge_audiotag = QLabel(controls_frame)
+        self._badge_audiotag = QLabel(self._advanced_drawer)
         engines_row.addWidget(self._badge_audiotag)
 
         engines_row.addStretch(1)
         layout.addLayout(engines_row)
 
-        # Status and Progress
-        status_row = QHBoxLayout()
-        self._status_label = QLabel("Scanner ready", controls_frame)
-        self._status_label.setStyleSheet("color: #94a3b8;")
-        status_row.addWidget(self._status_label)
-        layout.addLayout(status_row)
+        # Row 2: Scan Guardrails
+        guard_row = QHBoxLayout()
+        guard_row.setSpacing(LAYOUT_SPACING_STD)
+        guard_label = QLabel(
+            ui_strings.SCANNER_ADVANCED_BEHAVIOR_LABEL, self._advanced_drawer
+        )
+        guard_label.setProperty("class", "section-label")
+        guard_row.addWidget(guard_label)
 
-        self._progress_bar = QProgressBar(controls_frame)
-        self._progress_bar.setVisible(False)
-        self._progress_bar.setFixedHeight(6)
-        self._progress_bar.setTextVisible(False)
-        layout.addWidget(self._progress_bar)
+        self._cb_early_stop = QCheckBox(
+            ui_strings.SCANNER_CB_EARLY_STOP, self._advanced_drawer
+        )
+        self._cb_early_stop.setChecked(True)
+        guard_row.addWidget(self._cb_early_stop)
 
-        parent_layout.addWidget(controls_frame)
+        self._cb_allow_cloud_long_scan = QCheckBox(
+            ui_strings.SCANNER_CB_ALLOW_CLOUD_LONG, self._advanced_drawer
+        )
+        self._cb_allow_cloud_long_scan.setChecked(False)
+        self._cb_allow_cloud_long_scan.clicked.connect(
+            self._on_cloud_long_scan_clicked
+        )
+        guard_row.addWidget(self._cb_allow_cloud_long_scan)
+
+        guard_row.addStretch(1)
+        layout.addLayout(guard_row)
+
+        parent_layout.addWidget(self._advanced_drawer)
+
+    @staticmethod
+    def _set_pill_class(label: QLabel, pill_class: str) -> None:
+        label.setStyleSheet("")
+        label.setProperty("class", pill_class)
+        label.style().unpolish(label)
+        label.style().polish(label)
 
     def refresh_credential_status(self) -> None:
         """Inspect secrets and update engine checkboxes and status badges."""
@@ -455,8 +526,7 @@ class ScannerView(QWidget):
             secrets and secrets.acoustid_api_key and secrets.acoustid_api_key.strip())
         if has_acoustid:
             self._badge_acoustid.setText("Configured")
-            self._badge_acoustid.setStyleSheet(
-                "color: #4ade80; font-size: 11px; font-weight: bold;")
+            self._set_pill_class(self._badge_acoustid, "pill-ok")
             if not self._cb_engine_acoustid.isEnabled():
                 self._cb_engine_acoustid.setEnabled(True)
                 self._cb_engine_acoustid.setChecked(True)
@@ -464,8 +534,7 @@ class ScannerView(QWidget):
                 "AcoustID fingerprint lookup enabled.")
         else:
             self._badge_acoustid.setText("Key Missing")
-            self._badge_acoustid.setStyleSheet(
-                "color: #f59e0b; font-size: 11px;")
+            self._set_pill_class(self._badge_acoustid, "pill-warn")
             self._cb_engine_acoustid.setEnabled(False)
             self._cb_engine_acoustid.setChecked(False)
             self._cb_engine_acoustid.setToolTip(
@@ -483,16 +552,14 @@ class ScannerView(QWidget):
             secrets and secrets.audiotag_api_key and secrets.audiotag_api_key.strip())
         if is_exhausted:
             self._badge_audiotag.setText("Quota Exhausted")
-            self._badge_audiotag.setStyleSheet(
-                "color: #ef4444; font-size: 11px; font-weight: bold;")
+            self._set_pill_class(self._badge_audiotag, "pill-error")
             self._cb_engine_audiotag.setEnabled(False)
             self._cb_engine_audiotag.setChecked(False)
             self._cb_engine_audiotag.setToolTip(
                 "AudioTag API credit balance exhausted.")
         elif has_audiotag:
             self._badge_audiotag.setText("Configured")
-            self._badge_audiotag.setStyleSheet(
-                "color: #4ade80; font-size: 11px; font-weight: bold;")
+            self._set_pill_class(self._badge_audiotag, "pill-ok")
             if not self._cb_engine_audiotag.isEnabled():
                 self._cb_engine_audiotag.setEnabled(True)
                 self._cb_engine_audiotag.setChecked(True)
@@ -500,8 +567,7 @@ class ScannerView(QWidget):
                 "AudioTag cloud recognition enabled.")
         else:
             self._badge_audiotag.setText("Key Missing")
-            self._badge_audiotag.setStyleSheet(
-                "color: #f59e0b; font-size: 11px;")
+            self._set_pill_class(self._badge_audiotag, "pill-warn")
             self._cb_engine_audiotag.setEnabled(False)
             self._cb_engine_audiotag.setChecked(False)
             self._cb_engine_audiotag.setToolTip(
@@ -852,11 +918,11 @@ class ScannerView(QWidget):
             # Status badge
             status_item = QTableWidgetItem(cand.status.value.upper())
             if cand.status == ScanCandidateStatus.SCANNED:
-                status_item.setForeground(Qt.GlobalColor.green)
+                status_item.setForeground(QColor("#16a34a"))
             elif cand.status == ScanCandidateStatus.MISSING:
-                status_item.setForeground(Qt.GlobalColor.red)
+                status_item.setForeground(QColor("#dc2626"))
             else:
-                status_item.setForeground(Qt.GlobalColor.yellow)
+                status_item.setForeground(QColor("#d97706"))
             self._cand_table.setItem(row, 1, status_item)
 
             # File Name & Path
