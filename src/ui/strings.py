@@ -148,7 +148,6 @@ SCANNER_CB_ALLOW_CLOUD_LONG = "Allow cloud engines during Long Scan"
 SCANNER_EMPTY_CANDIDATES_TITLE = "Drop audio files or folders here"
 SCANNER_EMPTY_CANDIDATES_HINT = (
     "Supports MP3, WAV, FLAC, OGG, M4A, Opus, MP4, and WebM. "
-    "Files stay in place — nothing is copied or deleted."
 )
 SCANNER_EMPTY_CANDIDATES = (
     "No candidate audio files queued. Drop audio snippets here or click + Add Files."
