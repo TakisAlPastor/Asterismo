@@ -1,67 +1,156 @@
-# Design System — Asterismo
+---
+name: Asterismo
+description: Neutral, high-craft desktop audio workbench for lostwave identification and acoustic fingerprint curation.
+colors:
+  accent-blue: "#3b82f6"
+  accent-blue-hover: "#2563eb"
+  accent-blue-light: "#2563eb"
+  accent-blue-light-hover: "#1d4ed8"
+  accent-text: "#ffffff"
+  canvas-dark: "#18181b"
+  surface-dark: "#1f1f23"
+  surface-alt-dark: "#27272a"
+  sidebar-dark: "#111113"
+  border-dark: "#2e2e32"
+  border-subtle-dark: "#242428"
+  text-primary-dark: "#f4f4f5"
+  text-secondary-dark: "#a1a1aa"
+  text-muted-dark: "#8e8e98"
+  canvas-light: "#f4f4f5"
+  surface-light: "#ffffff"
+  surface-alt-light: "#eaeaf0"
+  sidebar-light: "#fafafa"
+  border-light: "#e4e4e7"
+  border-subtle-light: "#ececf0"
+  text-primary-light: "#18181b"
+  text-secondary-light: "#52525b"
+  text-muted-light: "#63636e"
+  status-ok-dark: "#22c55e"
+  status-ok-text-dark: "#4ade80"
+  status-warn-dark: "#f59e0b"
+  status-warn-text-dark: "#fbbf24"
+  status-error-dark: "#ef4444"
+  status-error-text-dark: "#f87171"
+  status-ok-light: "#16a34a"
+  status-ok-bg-light: "#dcfce7"
+  status-ok-text-light: "#15803d"
+  status-warn-light: "#d97706"
+  status-warn-bg-light: "#fef3c7"
+  status-warn-text-light: "#b45309"
+  status-error-light: "#dc2626"
+  status-error-bg-light: "#fee2e2"
+  status-error-text-light: "#b91c1c"
+typography:
+  title:
+    fontFamily: "Inter, Segoe UI, Ubuntu, -apple-system, BlinkMacSystemFont, sans-serif"
+    fontSize: "18px"
+    fontWeight: 700
+    lineHeight: 1.25
+  header:
+    fontFamily: "Inter, Segoe UI, Ubuntu, -apple-system, BlinkMacSystemFont, sans-serif"
+    fontSize: "16px"
+    fontWeight: 600
+    lineHeight: 1.3
+  subheader:
+    fontFamily: "Inter, Segoe UI, Ubuntu, -apple-system, BlinkMacSystemFont, sans-serif"
+    fontSize: "14px"
+    fontWeight: 600
+    lineHeight: 1.35
+  body:
+    fontFamily: "Inter, Segoe UI, Ubuntu, -apple-system, BlinkMacSystemFont, sans-serif"
+    fontSize: "13px"
+    fontWeight: 400
+    lineHeight: 1.45
+  label:
+    fontFamily: "Inter, Segoe UI, Ubuntu, -apple-system, BlinkMacSystemFont, sans-serif"
+    fontSize: "11px"
+    fontWeight: 600
+    lineHeight: 1.2
+    letterSpacing: "0.5px"
+  mono:
+    fontFamily: "JetBrains Mono, Cascadia Mono, Consolas, DejaVu Sans Mono, monospace"
+    fontSize: "12px"
+    fontWeight: 400
+    lineHeight: 1.4
+  metric:
+    fontFamily: "JetBrains Mono, Cascadia Mono, Consolas, DejaVu Sans Mono, monospace"
+    fontSize: "18px"
+    fontWeight: 700
+    lineHeight: 1.2
+rounded:
+  pill: "4px"
+  control: "6px"
+  panel: "8px"
+spacing:
+  control: "6px"
+  margin-sm: "8px"
+  section: "12px"
+  margin-std: "16px"
+  margin-lg: "20px"
+components:
+  button-primary:
+    backgroundColor: "{colors.accent-blue}"
+    textColor: "{colors.accent-text}"
+    rounded: "{rounded.control}"
+    padding: "6px 12px"
+  button-primary-hover:
+    backgroundColor: "{colors.accent-blue-hover}"
+    textColor: "{colors.accent-text}"
+  button-secondary:
+    backgroundColor: "{colors.surface-dark}"
+    textColor: "{colors.text-primary-dark}"
+    rounded: "{rounded.control}"
+    padding: "6px 12px"
+  button-danger:
+    backgroundColor: "{colors.status-error-dark}"
+    textColor: "{colors.accent-text}"
+    rounded: "{rounded.control}"
+    padding: "6px 12px"
+  input-field:
+    backgroundColor: "{colors.canvas-dark}"
+    textColor: "{colors.text-primary-dark}"
+    rounded: "{rounded.control}"
+    padding: "6px 10px"
+  status-pill-ok:
+    backgroundColor: "{colors.status-ok-bg-light}"
+    textColor: "{colors.status-ok-text-light}"
+    rounded: "{rounded.pill}"
+    padding: "2px 8px"
+  panel-surface:
+    backgroundColor: "{colors.surface-dark}"
+    textColor: "{colors.text-primary-dark}"
+    rounded: "{rounded.panel}"
+    padding: "16px"
+---
 
-<!-- impeccable:design-schema 1 -->
+# Design System: Asterismo
 
-## Visual World & Craft Bar
-
-- **Mode:** Operate (Desktop Workbench — Python 3.12 + PySide6 / Qt 6)
-- **Direction:** Category Standard (Canon, chosen intentionally; `seed:e955d04f544d6834`)
-- **Craft Bar:** Linear / Raycast (hierarchy, crisp interactive states, keyboard shortcuts), VS Code / JetBrains (dense technical tables, collapsible log console), MusicBrainz Picard / Audacity / foobar2000 (batch audio throughput).
-- **Core Rule:** Familiar desktop ergonomics executed cleanly with first-class Light and Dark parity, zero decorative ornament, zero nested cards, and progressive disclosure for advanced parameters.
-
-## Color Tokens (`src/ui/theme.py`)
-
-### Dark Palette (`DARK_PALETTE`)
-| Token | Hex / Value | Role |
-|---|---|---|
-| `bg_main` | `#18181b` | Primary canvas ground |
-| `bg_surface` | `#1f1f23` | Panels, tables, topbar, elevated containers |
-| `bg_surface_alt` | `#27272a` | Hover fills, disabled controls, progress track |
-| `bg_sidebar` | `#111113` | Navigation rail, log console, status bar |
-| `border` | `#2e2e32` | Standard hairline borders |
-| `border_subtle` | `#242428` | Row dividers and muted outlines |
-| `border_focus` | `#3b82f6` | Focus outlines and active highlights |
-| `text_primary` | `#f4f4f5` | Primary body, headings, values |
-| `text_secondary` | `#a1a1aa` | Secondary labels, table headers, inactive nav |
-| `text_muted` | `#8e8e98` | Disabled labels, placeholders, metadata |
-| `accent` | `#3b82f6` | Primary CTA buttons and checked indicators |
-| `accent_hover` | `#2563eb` | Primary CTA hover |
-| `accent_subtle` | `rgba(59, 130, 246, 0.16)` | Selected nav items and table rows |
-| `status_ok` / `text` | `#22c55e` / `#4ade80` | Matched, configured, binaries ready |
-| `status_missing` / `text` | `#f59e0b` / `#fbbf24` | Pending, scanning, missing key/binary warning |
-| `status_broken` / `text` | `#ef4444` / `#f87171` | Error, quota exhausted, destructive action |
-
-### Light Palette (`LIGHT_PALETTE`)
-| Token | Hex / Value | Role |
-|---|---|---|
-| `bg_main` | `#f4f4f5` | Primary canvas ground |
-| `bg_surface` | `#ffffff` | Panels, tables, topbar, elevated containers |
-| `bg_surface_alt` | `#eaeaf0` | Hover fills, disabled controls, progress track |
-| `bg_sidebar` | `#fafafa` | Navigation rail, log console, status bar |
-| `border` | `#e4e4e7` | Standard hairline borders |
-| `border_subtle` | `#ececf0` | Row dividers and muted outlines |
-| `border_focus` | `#2563eb` | Focus outlines and active highlights |
-| `text_primary` | `#18181b` | Primary body, headings, values |
-| `text_secondary` | `#52525b` | Secondary labels, table headers, inactive nav |
-| `text_muted` | `#63636e` | Disabled labels, placeholders, metadata |
-| `accent` | `#2563eb` | Primary CTA buttons and checked indicators |
-| `accent_hover` | `#1d4ed8` | Primary CTA hover |
-| `accent_subtle` | `rgba(37, 99, 235, 0.10)` | Selected nav items and table rows |
-| `status_ok` / `bg` / `text` | `#16a34a` / `#dcfce7` / `#15803d` | Matched, configured, binaries ready |
-| `status_missing` / `bg` / `text` | `#d97706` / `#fef3c7` / `#b45309` | Pending, scanning, missing key/binary warning |
-| `status_broken` / `bg` / `text` | `#dc2626` / `#fee2e2` / `#b91c1c` | Error, quota exhausted, destructive action |
-
-## Typography & Spacing
-
-- **UI Font Stack:** `"Inter", "Segoe UI", "Ubuntu", -apple-system, BlinkMacSystemFont, sans-serif`
-- **Tabular Monospace Stack:** `"JetBrains Mono", "Cascadia Mono", "Consolas", "DejaVu Sans Mono", monospace` (used for durations, timecode offsets, drift values, track/hash counts, paths, and logs).
-- **Fixed Scale:** `11px` (small/uppercase section headers/pills), `13px` (body/controls), `14px` (subheader), `16px` (header), `18px` (topbar title & metric values).
-- **Layout Rhythm:** `220px` left navigation rail, `56px` consistent top action bar across all views, `16px` standard workspace margin, `12px` section spacing, `6px` control spacing, `8px` panel radius, `6px` button/input radius, `4px` status pill radius.
-
-## Components & Patterns
-
-- **Vector Iconography (`src/ui/icons.py`):** 1.75px-stroke SVG glyphs rendered cleanly via `QSvgRenderer` and re-tinted dynamically when switching Light/Dark themes (no Unicode emoji substitutes).
-- **App Shell (`src/ui/main_window.py`):** 4-destination rail (default landing: Multi-Engine Scanner, shortcuts `Ctrl+1..4`), rail-footer Dependency Doctor health button, non-blocking startup missing-binary banner, and a collapsible `LogConsole` drawer toggled from the status bar or `Ctrl+J`.
-- **Progressive Disclosure Drawers (`class="drawer"`):** Advanced Options in Multi-Engine Scanner (engines & guardrails) and Harvest Options in Media Harvester (cookies & audio splitting) stay collapsed by default and expand cleanly beneath the top action bar.
-- **Semantic Pills (`pill-ok`, `pill-warn`, `pill-error`, `pill-neutral`, `pill-accent`):** Quarantined status indicators always paired with explicit text labels.
-- **Centralized Copy (`src/ui/strings.py`):** User-facing strings centralized for future localization.
+<!-- impeccable:design-map -->
+Name: Asterismo
+Colors: primary: accent-blue #3b82f6; neutral: canvas-dark #18181b; semantic: status-ok-dark #22c55e; primary: accent-blue-light #2563eb; neutral: canvas-light #f4f4f5 (+2 more in the sidecar)
+Fonts: Inter (title, header, subheader, body, label); JetBrains Mono (mono, metric)
+Type sizes: title 18px, header 16px, subheader 14px, body 13px, label 11px, mono 12px, metric 18px
+Spacing: control 6px, margin-sm 8px, section 12px, margin-std 16px, margin-lg 20px
+Radius: pill 4px, control 6px, panel 8px
+North Star: "The Precision Audio Workbench"
+Rules:
+- The Accent Drop Rule. Disabled controls never tint with the primary accent; they fall back to neutral alt surfaces (`#27272a` Dark / `#eaeaf0` Light) and muted text so only actionable controls claim visual priority.
+- The Quarantined Semantics Rule. Green, amber, and red appear exclusively inside status pills, startup banners, and destructive buttons—never as ambient chrome or decorative backgrounds.
+- The Flat Separation Rule. Panels, topbars, drawers, and tables separate via `1px` borders and tonal steps rather than drop shadows or nested cards.
+Don't:
+- Don't nest bordered cards inside other bordered cards or add decorative drop shadows.
+- Don't tint disabled buttons or inputs with the primary blue accent.
+- Don't use Unicode emojis as substitutes for SVG icons from `src/ui/icons.py`.
+- Don't modify `src/core` from UI styling or layout tasks.
+Do:
+- Do route all user-facing text through `src/ui/strings.py` and keep Light and Dark palettes in parity in `src/ui/theme.py`.
+- Do use tabular monospace (`MONO_FONT_STACK`) for audio durations, offsets, drift values, counts, paths, and logs.
+- Do pair every semantic color indicator with an explicit text label.
+- Do tuck secondary scan and harvest parameters into collapsible `class="drawer"` panels.
+Components (8): Buttons (`QPushButton`), Primary Button, Secondary Button, Danger Button, Text Input, Semantic Status Pill, Navigation Rail Item, Workbench Panel
+Map: src/ui/theme.py
+Map: src/ui/icons.py
+Map: src/ui/strings.py
+Map: src/ui/main_window.py
+Map: src/core
+Full: .impeccable/design-full.md (read a section when you need its detail)
