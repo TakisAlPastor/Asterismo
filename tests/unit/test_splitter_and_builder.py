@@ -215,6 +215,35 @@ def test_process_directory_skips_probing_when_disabled(tmp_path: Path) -> None:
     mock_runner.run.assert_not_called()
 
 
+def test_process_directory_recursive_skips_hidden_and_staging_subdirectories(
+    tmp_path: Path,
+) -> None:
+    """Verify recursive process_directory excludes audio inside .-prefixed staging and hidden folders."""
+    mock_runner = MagicMock(spec=SilentProcessRunner)
+    mock_locator = MagicMock(spec=BinaryLocator)
+    service = AudioSplitterService(runner=mock_runner, locator=mock_locator)
+
+    root_track = tmp_path / "good.mp3"
+    nested_dir = tmp_path / "album"
+    nested_dir.mkdir()
+    nested_track = nested_dir / "also_good.wav"
+    staging_dir = tmp_path / ".staging_task_1_channel"
+    staging_dir.mkdir()
+    staged_track = staging_dir / "temp.m4a"
+    hidden_nested = tmp_path / ".hidden" / "deep"
+    hidden_nested.mkdir(parents=True)
+    hidden_track = hidden_nested / "secret.mp3"
+
+    for audio in (root_track, nested_track, staged_track, hidden_track):
+        audio.write_bytes(b"AUDIO")
+
+    summary = service.process_directory(tmp_path, recursive=True, split_enabled=False)
+
+    assert summary.total_audio_files == 2
+    assert summary.resulting_files == tuple(sorted([root_track, nested_track]))
+    mock_runner.run.assert_not_called()
+
+
 def test_probe_durations_parallel(tmp_path: Path) -> None:
     mock_runner = MagicMock(spec=SilentProcessRunner)
     mock_locator = MagicMock(spec=BinaryLocator)

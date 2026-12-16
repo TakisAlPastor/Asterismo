@@ -12,7 +12,6 @@ STATE_DIRNAME: str = ".state"
 STATE_DB_FILENAME: str = "asterismo_state.db"
 SECRETS_FILENAME: str = ".secrets.json"
 SECRETS_TEMP_SUFFIX: str = ".secrets.json.tmp"
-DEFAULT_INPUT_DIRNAME: str = "input"
 DEFAULT_ARCHIVE_DIRNAME: str = "archive"
 DEFAULT_DB_DIRNAME: str = "databases"
 DEFAULT_OUTPUT_DIRNAME: str = "output"
@@ -39,6 +38,7 @@ SQLITE_TEMP_STORE: str = "MEMORY"
 SQLITE_BUSY_TIMEOUT_MS: int = 5000
 SQLITE_CACHE_SIZE_KB: int = -64000  # 64 MB
 SQLITE_FOREIGN_KEYS_ON: int = 1
+SQLITE_IN_CLAUSE_CHUNK_SIZE: int = 500
 MEMORY_DB_TARGET: str = ":memory:"
 APP_SETTINGS_ROW_KEY: str = "global_app_settings"
 MIGRATION_V1_VERSION: int = 1
@@ -49,6 +49,8 @@ MIGRATION_V3_VERSION: int = 3
 MIGRATION_V3_NAME: str = "003_scan_candidates_and_matches"
 MIGRATION_V4_VERSION: int = 4
 MIGRATION_V4_NAME: str = "004_pklz_track_cache"
+MIGRATION_V5_VERSION: int = 5
+MIGRATION_V5_NAME: str = "005_pklz_library_sources"
 
 # Local Matcher & Candidate Scanning Constants
 LOCAL_MATCH_MIN_HASH_THRESHOLD: int = 5

@@ -10,7 +10,6 @@ from src.core.config.constants import (
     DEFAULT_ARCHIVE_DIRNAME,
     DEFAULT_DB_DIRNAME,
     DEFAULT_FP_WORKER_COUNT,
-    DEFAULT_INPUT_DIRNAME,
     DEFAULT_LOGS_DIRNAME,
     DEFAULT_MAX_CONCURRENT_DOWNLOADS,
     DEFAULT_OUTPUT_DIRNAME,
@@ -119,7 +118,6 @@ class DependencyStatus:
 class WorkspacePaths:
     """Explicit filesystem paths used across Asterismo services."""
 
-    input_dir: Path
     db_dir: Path
     output_dir: Path
     logs_dir: Path
@@ -131,7 +129,6 @@ class WorkspacePaths:
         """Derive standard default directory layout relative to base_dir."""
         resolved = base_dir.resolve()
         return cls(
-            input_dir=resolved / DEFAULT_INPUT_DIRNAME,
             archive_dir=resolved / DEFAULT_ARCHIVE_DIRNAME,
             db_dir=resolved / DEFAULT_DB_DIRNAME,
             output_dir=resolved / DEFAULT_OUTPUT_DIRNAME,
@@ -142,7 +139,6 @@ class WorkspacePaths:
     def ensure_directories(self) -> None:
         """Ensure all configured workspace directories exist on disk."""
         for path in (
-            self.input_dir,
             self.archive_dir,
             self.db_dir,
             self.output_dir,
@@ -154,7 +150,6 @@ class WorkspacePaths:
     def to_dict(self) -> dict[str, str]:
         """Serialize paths to string dictionary."""
         return {
-            "input_dir": str(self.input_dir),
             "archive_dir": str(self.archive_dir),
             "db_dir": str(self.db_dir),
             "output_dir": str(self.output_dir),
@@ -167,7 +162,6 @@ class WorkspacePaths:
         """Construct WorkspacePaths from mapping with fallback to base_dir defaults."""
         defaults = cls.default(base_dir)
         return cls(
-            input_dir=Path(data.get("input_dir", defaults.input_dir)),
             archive_dir=Path(data.get("archive_dir", defaults.archive_dir)),
             db_dir=Path(data.get("db_dir", defaults.db_dir)),
             output_dir=Path(data.get("output_dir", defaults.output_dir)),
@@ -493,6 +487,61 @@ class PklzCatalogEntry:
         if self.file_size_bytes < 0:
             raise ConfigurationError(
                 f"file_size_bytes must be >= 0, got {self.file_size_bytes}")
+
+
+class LibrarySourceType(StrEnum):
+    """Source classification for a registered .pklz library entry."""
+
+    FOLDER = "folder"
+    FILE = "file"
+
+
+@dataclass(frozen=True, slots=True)
+class LibrarySourceRecord:
+    """Registered .pklz library source (built-in folder, linked folder, or standalone file)."""
+
+    source_path: Path
+    source_type: LibrarySourceType
+    is_builtin: bool = False
+    created_at: str = ""
+    updated_at: str = ""
+    id: int | None = None
+
+    def __post_init__(self) -> None:
+        """Validate source path, type, and built-in folder invariant."""
+        if not str(self.source_path).strip() or str(self.source_path) == ".":
+            raise ConfigurationError("source_path cannot be empty")
+        if not isinstance(self.source_type, LibrarySourceType):
+            try:
+                object.__setattr__(
+                    self,
+                    "source_type",
+                    LibrarySourceType(str(self.source_type).lower()),
+                )
+            except ValueError as err:
+                raise ConfigurationError(
+                    f"Invalid library source type: {self.source_type}"
+                ) from err
+        if self.is_builtin and self.source_type != LibrarySourceType.FOLDER:
+            raise ConfigurationError(
+                "Built-in library source must have source_type='folder'"
+            )
+
+
+@dataclass(frozen=True, slots=True)
+class LibrarySyncResult:
+    """Summary metrics and availability snapshot of a multi-source .pklz sync."""
+
+    discovered_files: int = 0
+    new_or_updated: int = 0
+    skipped_unchanged: int = 0
+    offline_entries: int = 0
+    failed_files: tuple[Path, ...] = ()
+    added_paths: tuple[Path, ...] = ()
+    availability_map: dict[Path, bool] = field(default_factory=dict)
+    total_tracks: int = 0
+    total_hashes: int = 0
+    total_size_bytes: int = 0
 
 
 class ScanCandidateStatus(StrEnum):

@@ -308,8 +308,8 @@ class HarvesterService:
                     cb.on_status(
                         f"Processing task {task_idx}/{len(tasks_to_process)}: {task.prefix_label}")
 
-                # Staging directory for this task's audio files
-                staging_dir = settings.paths.input_dir / \
+                # Staging directory for this task's audio files (kept under archive_dir for same-volume hardlinks)
+                staging_dir = settings.paths.archive_dir / \
                     f".staging_task_{task.id}_{task.prefix_label}"
                 staging_dir.mkdir(parents=True, exist_ok=True)
 
@@ -335,7 +335,6 @@ class HarvesterService:
                         if cb.on_task_updated:
                             cb.on_task_updated(task.id)
                         completed_count += 1
-                        shutil.rmtree(staging_dir, ignore_errors=True)
                         continue
 
                     # Update metadata with discovered total and refined prefix
@@ -460,9 +459,6 @@ class HarvesterService:
                                     f"{b_res.stats.total_hashes} hashes)."
                                 )
 
-                    # 6. Cleanup Staging Directory
-                    shutil.rmtree(staging_dir, ignore_errors=True)
-
                     # Mark Task Completed
                     self._harvest_repo.update_task_status(
                         task.id, HarvestTaskStatus.COMPLETED)
@@ -492,7 +488,8 @@ class HarvesterService:
                         if cb.on_log:
                             cb.on_log(f"[X] Task {task.id} failed: {exc}")
                         failed_count += 1
-                        shutil.rmtree(staging_dir, ignore_errors=True)
+                finally:
+                    shutil.rmtree(staging_dir, ignore_errors=True)
 
             was_stopped = self._stop_event.is_set()
             if was_stopped and cb.on_log:
