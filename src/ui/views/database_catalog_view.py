@@ -188,18 +188,12 @@ class DatabaseCatalogView(QWidget):
         top_layout.setContentsMargins(LAYOUT_MARGIN_STD, 10, LAYOUT_MARGIN_STD, 10)
         top_layout.setSpacing(LAYOUT_SPACING_STD)
 
-        title_col = QVBoxLayout()
-        title_col.setContentsMargins(0, 0, 0, 0)
-        title_col.setSpacing(1)
-
         title = QLabel(ui_strings.CATALOG_TITLE, topbar)
         title.setProperty("class", "title")
-        title_col.addWidget(title)
+        top_layout.addWidget(title)
 
         self._status_label = QLabel("Catalog ready", topbar)
-        self._status_label.setProperty("class", "muted")
-        title_col.addWidget(self._status_label)
-        top_layout.addLayout(title_col)
+        self._status_label.setVisible(False)
         top_layout.addStretch(1)
 
         self._clean_missing_btn = QPushButton(ui_strings.CATALOG_BTN_CLEAN_MISSING, topbar)

@@ -90,18 +90,12 @@ class HarvesterView(QWidget):
         top_layout.setContentsMargins(LAYOUT_MARGIN_STD, 10, LAYOUT_MARGIN_STD, 10)
         top_layout.setSpacing(LAYOUT_SPACING_STD)
 
-        title_col = QVBoxLayout()
-        title_col.setContentsMargins(0, 0, 0, 0)
-        title_col.setSpacing(1)
-
         title_label = QLabel("Media Harvester", topbar)
         title_label.setProperty("class", "title")
-        title_col.addWidget(title_label)
+        top_layout.addWidget(title_label)
 
         self._status_label = QLabel("Ready", topbar)
-        self._status_label.setProperty("class", "muted")
-        title_col.addWidget(self._status_label)
-        top_layout.addLayout(title_col)
+        self._status_label.setVisible(False)
 
         self._backoff_banner = QLabel("", topbar)
         self._backoff_banner.setProperty("class", "pill-warn")

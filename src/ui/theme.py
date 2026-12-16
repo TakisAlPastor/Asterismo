@@ -443,15 +443,22 @@ def build_stylesheet(theme: ThemeMode) -> str:
     }}
 
     QPushButton[class="ghost"] {{
-        background-color: transparent;
-        border: 1px solid transparent;
-        color: {pal.text_secondary};
-        padding: 5px 10px;
+        background-color: {pal.bg_surface_alt};
+        border: 1px solid {pal.border};
+        color: {pal.text_primary};
+        padding: 4px 10px;
+        font-size: 12px;
+        font-weight: 500;
     }}
 
     QPushButton[class="ghost"]:hover {{
-        background-color: {pal.bg_surface_alt};
+        background-color: {pal.border};
+        border-color: {pal.text_muted};
         color: {pal.text_primary};
+    }}
+
+    QPushButton[class="ghost"]:pressed {{
+        background-color: {pal.border};
     }}
 
     QPushButton[class="ghost"]:checked {{

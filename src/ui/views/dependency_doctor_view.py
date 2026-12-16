@@ -204,15 +204,10 @@ class DependencyDoctorView(QWidget):
         )
         main_layout.setSpacing(LAYOUT_SPACING_STD)
 
-        # Title & Subtitle
+        # Title
         title_label = QLabel(ui_strings.DOCTOR_VIEW_TITLE, self)
         title_label.setProperty("class", "title")
         main_layout.addWidget(title_label)
-
-        desc_label = QLabel(ui_strings.DOCTOR_VIEW_DESCRIPTION, self)
-        desc_label.setWordWrap(True)
-        desc_label.setProperty("class", "muted")
-        main_layout.addWidget(desc_label)
 
         # Action Toolbar
         action_layout = QHBoxLayout()

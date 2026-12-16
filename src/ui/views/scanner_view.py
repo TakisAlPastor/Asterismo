@@ -363,19 +363,13 @@ class ScannerView(QWidget):
         top_layout.setContentsMargins(LAYOUT_MARGIN_STD, 10, LAYOUT_MARGIN_STD, 10)
         top_layout.setSpacing(LAYOUT_SPACING_STD)
 
-        # Title + live status subtitle
-        title_col = QVBoxLayout()
-        title_col.setContentsMargins(0, 0, 0, 0)
-        title_col.setSpacing(1)
-
+        # Screen title (clean topbar, no subtitle underneath)
         title = QLabel(ui_strings.SCANNER_TITLE, topbar)
         title.setProperty("class", "title")
-        title_col.addWidget(title)
+        top_layout.addWidget(title)
 
         self._status_label = QLabel("Scanner ready", topbar)
-        self._status_label.setProperty("class", "muted")
-        title_col.addWidget(self._status_label)
-        top_layout.addLayout(title_col)
+        self._status_label.setVisible(False)
         top_layout.addStretch(1)
 
         # Segmented Scan Mode Toggle (Quick / Long / Both)
