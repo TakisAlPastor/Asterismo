@@ -17,8 +17,8 @@
 
 ## 3. Asynchronous Qt Workers
 
-- [ ] 3.1 [TDD — Seam 6: Candidate Async Workers] Write failing tests in `tests/unit/test_scanner_view.py` for `CandidateIngestWorker` and `CandidateVerifyWorker` covering off-thread execution, cooperative cancellation, and error propagation; replace `CandidateReconcileWorker` in `src/ui/workers/candidate_worker.py` and verify with `pytest tests/unit/test_scanner_view.py -k worker`.
-- [ ] 3.2 [TDD — Seam 6: Catalog Sync & Copy Workers] Write failing tests in `tests/unit/test_catalog_worker.py` covering `CatalogSyncWorker` (`sync_all`, `add_files`, `link_folder`, `probe_availability`), `CatalogCopyWorker`, shared non-blocking mutation gate acquisition/release in `finally`, and cooperative cancellation; replace `CatalogWorker` in `src/ui/workers/catalog_worker.py` while keeping `CatalogTrackLoaderWorker` intact, then verify with `pytest tests/unit/test_catalog_worker.py`.
+- [x] 3.1 [TDD — Seam 6: Candidate Async Workers] Write failing tests in `tests/unit/test_scanner_view.py` for `CandidateIngestWorker` and `CandidateVerifyWorker` covering off-thread execution, cooperative cancellation, and error propagation; replace `CandidateReconcileWorker` in `src/ui/workers/candidate_worker.py` and verify with `pytest tests/unit/test_scanner_view.py -k worker`.
+- [x] 3.2 [TDD — Seam 6: Catalog Sync & Copy Workers] Write failing tests in `tests/unit/test_catalog_worker.py` covering `CatalogSyncWorker` (`sync_all`, `add_files`, `link_folder`, `probe_availability`), `CatalogCopyWorker`, shared non-blocking mutation gate acquisition/release in `finally`, and cooperative cancellation; replace `CatalogWorker` in `src/ui/workers/catalog_worker.py` while keeping `CatalogTrackLoaderWorker` intact, then verify with `pytest tests/unit/test_catalog_worker.py`.
 
 ## 4. Design System Tokens, SVG Icons, and Centralized Strings (`/impeccable`)
 

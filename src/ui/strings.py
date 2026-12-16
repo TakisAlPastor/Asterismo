@@ -144,6 +144,8 @@ SCANNER_EMPTY_DBS = (
 )
 
 SCANNER_RECONCILING_CANDIDATES = "Reconciling candidate files..."
+SCANNER_INGESTING_CANDIDATES = "Adding audio candidates..."
+SCANNER_VERIFYING_CANDIDATES = "Verifying candidate files..."
 SCANNER_RECONCILE_COMPLETE_FMT = "Candidates refreshed ({total} files)."
 SCANNER_RECONCILE_ERROR_FMT = "Error reconciling candidates: {error}"
 
@@ -186,6 +188,13 @@ CATALOG_LOADING_TRACKS = "Loading tracks..."
 CATALOG_TRACKS_COUNT_FMT = "Registered Tracks: {count:,}"
 CATALOG_TRACKS_ERROR_FMT = "Error loading tracks: {error}"
 CATALOG_TRACKS_FILE_NOT_FOUND = "Error: Database file not found on disk."
+CATALOG_SYNCING_ALL = "Synchronizing linked .pklz libraries..."
+CATALOG_ADDING_FILES = "Linking .pklz files..."
+CATALOG_LINKING_FOLDER_FMT = "Linking folder '{folder}'..."
+CATALOG_SYNC_CANCELLED = "Library sync cancelled."
+CATALOG_COPYING_FMT = "Copying '{name}' to Built-in Library..."
+CATALOG_COPY_CANCELLED = "Copy to Built-in Library cancelled."
+CATALOG_MUTATION_BUSY = "Another library operation is already in progress. Please wait."
 
 # ---------------------------------------------------------------------------
 # Settings View
