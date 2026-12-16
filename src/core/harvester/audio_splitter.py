@@ -374,10 +374,15 @@ class AudioSplitterService:
             return AudioSplitDirectorySummary(0, 0, 0, 0, ())
 
         if recursive:
-            discovered = [
-                p for p in folder.rglob("*")
-                if p.is_file() and p.suffix.lower() in SUPPORTED_AUDIO_EXTENSIONS
-            ]
+            discovered = []
+            for root_str, dirnames, filenames in os.walk(folder, followlinks=False):
+                # Prune hidden and Harvester .staging_task_* subdirectories before descending
+                dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+                root_path = Path(root_str)
+                for fname in filenames:
+                    candidate = root_path / fname
+                    if candidate.suffix.lower() in SUPPORTED_AUDIO_EXTENSIONS and candidate.is_file():
+                        discovered.append(candidate)
         else:
             discovered = [
                 p for p in folder.iterdir()

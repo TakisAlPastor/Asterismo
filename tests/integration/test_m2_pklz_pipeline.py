@@ -314,3 +314,59 @@ def test_real_parallel_inprocess_and_zero_reload_multipart_stats(
     assert all("/" not in name and "\\" not in name for name in mp_stats.track_names)
     assert list(mp_work.glob("*.part*")) == []
 
+
+def test_real_linked_pklz_library_sync_offline_and_copy_to_builtin(
+    tmp_path: Path,
+    test_db_manager: DatabaseManager,
+    require_ffmpeg: None,
+) -> None:
+    """Verify end-to-end linked external .pklz folder, offline cache preservation, and atomic copy."""
+    from src.core.fingerprinter.catalog_service import CatalogService
+
+    locator = BinaryLocator()
+    runner = SilentProcessRunner()
+    catalog_repo = CatalogRepository(test_db_manager)
+    builder = FingerprintBuilderService(
+        runner=runner,
+        locator=locator,
+        catalog_repo=None,
+    )
+
+    audio_dir = tmp_path / "audio_src"
+    audio_dir.mkdir()
+    track = _create_synthetic_wav(audio_dir / "lost_clip.wav", duration_sec=2.5)
+
+    external_dir = tmp_path / "external_pklz"
+    builtin_dir = tmp_path / "builtin_dbs"
+    builtin_dir.mkdir()
+
+    built = builder.build_batches(
+        audio_files=[track],
+        output_dir=external_dir,
+        archive_prefix="ext_radio",
+        batch_size=10,
+        worker_count=1,
+    )
+    ext_pklz = built[0].pklz_path
+
+    service = CatalogService(catalog_repo=catalog_repo, builder=builder)
+    service.ensure_builtin_source(builtin_dir)
+
+    link_res = service.link_folder(external_dir)
+    assert link_res.new_or_updated == 1
+    assert link_res.availability_map[ext_pklz.resolve()] is True
+
+    # Copy external .pklz atomically into built-in library
+    copied_entry = service.copy_to_library(ext_pklz, builtin_dir)
+    assert copied_entry.file_path.is_file()
+    assert copied_entry.file_path.parent.resolve() == builtin_dir.resolve()
+    assert ext_pklz.is_file()
+
+    # Simulate external file going offline -> sync_all_sources preserves entry & cached tracks
+    ext_pklz.unlink()
+    sync_res = service.sync_all_sources(builtin_dir)
+    assert sync_res.offline_entries == 1
+    cached = service.get_cached_database_track_names(ext_pklz, allow_offline=True)
+    assert cached is not None
+    assert len(cached) == 1
+

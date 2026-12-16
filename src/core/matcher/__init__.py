@@ -2,10 +2,16 @@
 from __future__ import annotations
 
 from src.core.matcher.candidate_reconciler import (
+    CandidateIngestionResult,
     CandidateReconciler,
     CandidateReconcilerCancelledError,
     CandidateReconcilerError,
     CandidateReconciliationResult,
+    CandidateVerificationResult,
+)
+from src.core.matcher.drop_classifier import (
+    ClassifiedDrop,
+    classify_dropped_paths,
 )
 from src.core.matcher.local_matcher import (
     LocalMatcherCancelledError,
@@ -18,13 +24,17 @@ from src.core.matcher.multi_matcher import (
 )
 
 __all__ = [
+    "CandidateIngestionResult",
     "CandidateReconciler",
     "CandidateReconcilerCancelledError",
     "CandidateReconcilerError",
     "CandidateReconciliationResult",
+    "CandidateVerificationResult",
+    "ClassifiedDrop",
     "LocalMatcherCancelledError",
     "LocalMatcherError",
     "LocalMatcherService",
     "MultiEngineCandidateResult",
     "MultiEngineMatcherService",
+    "classify_dropped_paths",
 ]

@@ -144,3 +144,40 @@ def test_export_report_dispatcher(
     with pytest.raises(ConfigurationError, match="Unsupported report format"):
         ReportExporterService.export_report(
             sample_records, tmp_path, format_type="xml")
+
+
+def test_export_report_with_explicit_target_path_preserves_exact_filename(
+    sample_records: list[tuple[ScanCandidateRecord, ScanMatchRecord]], tmp_path: Path
+) -> None:
+    """Verify export_report(..., target_path=...) writes directly to exact paths including dot-containing names."""
+    csv_target = tmp_path / "nested" / "scan.v1.2.final.csv"
+    json_target = tmp_path / "nested" / "audit.2026.12.16.json"
+    md_target = tmp_path / "nested" / "summary.draft.v3.markdown"
+
+    out_csv = ReportExporterService.export_report(
+        sample_records,
+        output_dir=tmp_path,
+        format_type="csv",
+        target_path=csv_target,
+    )
+    out_json = ReportExporterService.export_report(
+        sample_records,
+        output_dir=tmp_path,
+        format_type="json",
+        target_path=json_target,
+    )
+    out_md = ReportExporterService.export_report(
+        sample_records,
+        output_dir=tmp_path,
+        format_type="md",
+        target_path=md_target,
+    )
+
+    assert out_csv == csv_target.resolve()
+    assert out_json == json_target.resolve()
+    assert out_md == md_target.resolve()
+
+    with out_csv.open("r", encoding="utf-8") as fh:
+        assert len(list(csv.DictReader(fh))) == 2
+    assert len(json.loads(out_json.read_text(encoding="utf-8"))) == 2
+    assert "# Asterismo Identification Scan Audit Report" in out_md.read_text(encoding="utf-8")

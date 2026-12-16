@@ -16,6 +16,8 @@ from src.core.config.constants import (
     MIGRATION_V3_VERSION,
     MIGRATION_V4_NAME,
     MIGRATION_V4_VERSION,
+    MIGRATION_V5_NAME,
+    MIGRATION_V5_VERSION,
 )
 from src.core.database.connection import DatabaseError, DatabaseManager
 
@@ -173,8 +175,35 @@ MIGRATION_V4 = Migration(
     """,
 )
 
+# V5: Multi-source .pklz library registry with single built-in folder invariant
+MIGRATION_V5 = Migration(
+    version=MIGRATION_V5_VERSION,
+    name=MIGRATION_V5_NAME,
+    up_sql="""
+    CREATE TABLE IF NOT EXISTS library_sources (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        source_path TEXT NOT NULL UNIQUE,
+        source_type TEXT NOT NULL CHECK (source_type IN ('folder', 'file')),
+        is_builtin INTEGER NOT NULL DEFAULT 0 CHECK (is_builtin IN (0, 1)),
+        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+        CHECK (is_builtin = 0 OR source_type = 'folder')
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_library_sources_type ON library_sources(source_type);
+
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_library_sources_single_builtin
+        ON library_sources(is_builtin) WHERE is_builtin = 1;
+    """,
+    down_sql="""
+    DROP INDEX IF EXISTS idx_library_sources_single_builtin;
+    DROP INDEX IF EXISTS idx_library_sources_type;
+    DROP TABLE IF EXISTS library_sources;
+    """,
+)
+
 ALL_MIGRATIONS: tuple[Migration, ...] = (
-    MIGRATION_V1, MIGRATION_V2, MIGRATION_V3, MIGRATION_V4)
+    MIGRATION_V1, MIGRATION_V2, MIGRATION_V3, MIGRATION_V4, MIGRATION_V5)
 
 
 def _split_sql_statements(sql: str) -> list[str]:

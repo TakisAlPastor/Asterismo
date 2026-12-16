@@ -316,25 +316,25 @@ def test_main_window_cross_view_signal_wiring(qapp: QApplication, tmp_path: Path
         real_catalog_view = window.catalog_view
         assert real_catalog_view is not None
 
-        # 1. catalog_updated triggers scanner reload
+        # 1. catalog_updated is wired bidirectionally between CatalogView and ScannerView
         catalog_repo.list_entries.reset_mock()
         real_catalog_view.catalog_updated.emit()
         assert catalog_repo.list_entries.called
 
-        # 2. settings_saved updates catalog archive dir and reloads scanner
+        catalog_service.list_catalog.reset_mock()
+        real_scanner_view.catalog_updated.emit()
+        assert catalog_service.list_catalog.called
+
+        # 2. settings_saved ensures built-in source for new db_dir and reloads both views
         catalog_repo.list_entries.reset_mock()
+        catalog_service.ensure_builtin_source.reset_mock()
         new_db_dir = tmp_path / "new_db_dir"
         new_settings = AppSettings(
             paths=replace(WorkspacePaths.default(tmp_path), db_dir=new_db_dir)
         )
-        with patch.object(
-            real_catalog_view,
-            "set_archive_dir",
-            wraps=real_catalog_view.set_archive_dir,
-        ) as mock_set_archive_dir:
-            window.on_settings_saved(new_settings)
+        window.on_settings_saved(new_settings)
 
-        mock_set_archive_dir.assert_called_once_with(new_db_dir)
+        catalog_service.ensure_builtin_source.assert_called_once_with(new_db_dir)
         assert catalog_repo.list_entries.called
 
         # 3. Switching tabs away and back to Scanner (row 0) triggers reload
@@ -349,6 +349,52 @@ def test_main_window_cross_view_signal_wiring(qapp: QApplication, tmp_path: Path
         assert window.log_console.isHidden() is False
         window.toggle_log_console()
         assert window.log_console.isHidden() is True
+    finally:
+        window.close()
+
+
+def test_main_window_injects_catalog_service_into_scanner_view(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    """Verify MainWindow passes catalog_service when constructing ScannerView internally."""
+    from src.core.fingerprinter.catalog_service import CatalogService
+
+    settings_repo = create_autospec(SettingsRepository, instance=True)
+    settings_repo.load.return_value = AppSettings(paths=WorkspacePaths.default(tmp_path))
+    secrets_store = create_autospec(SecretsStore, instance=True)
+    secrets_store.load.return_value = SecretCredentials()
+
+    catalog_service = create_autospec(CatalogService, instance=True)
+    catalog_service.list_catalog.return_value = []
+    catalog_service.list_sources.return_value = []
+    catalog_service.get_catalog_summary.return_value = {
+        "total_databases": 0,
+        "total_tracks": 0,
+        "total_hashes": 0,
+        "total_size_bytes": 0,
+    }
+    candidate_repo = create_autospec(CandidateRepository, instance=True)
+    candidate_repo.list_candidates.return_value = []
+    candidate_repo.get_match_counts_by_candidate.return_value = {}
+    catalog_repo = create_autospec(CatalogRepository, instance=True)
+    catalog_repo.list_entries.return_value = []
+
+    window = MainWindow(
+        base_dir=tmp_path,
+        settings_repo=settings_repo,
+        secrets_store=secrets_store,
+        doctor_service=create_autospec(DependencyDoctorService, instance=True),
+        process_runner=create_autospec(SilentProcessRunner, instance=True),
+        catalog_service=catalog_service,
+        candidate_repo=candidate_repo,
+        catalog_repo=catalog_repo,
+        matcher_service=create_autospec(LocalMatcherService, instance=True),
+        candidate_reconciler=create_autospec(CandidateReconciler, instance=True),
+    )
+    try:
+        assert window.scanner_view is not None
+        assert window.scanner_view._catalog_service is catalog_service
+        assert window.scanner_view._btn_add_dbs.isEnabled() is True
     finally:
         window.close()
 
@@ -409,29 +455,34 @@ def test_finalize_finished_qthread_retains_worker_on_wait_timeout(qapp: QApplica
 def test_main_window_close_shuts_down_multi_worker_catalog_and_scanner_views_boundedly(
     qapp: QApplication, tmp_path: Path
 ) -> None:
-    """Verify MainWindow.closeEvent cancels and shuts down both track-loader and candidate-reconciler workers within budget."""
-    from src.core.config.models import PklzCatalogEntry
+    """Verify MainWindow.closeEvent cancels and shuts down both track-loader and candidate-verify workers within budget."""
+    from src.core.config.models import (
+        PklzCatalogEntry,
+        ScanCandidateRecord,
+        ScanCandidateStatus,
+    )
     from src.core.fingerprinter.catalog_service import CatalogService
+    from src.core.matcher.candidate_reconciler import CandidateVerificationResult
     from src.ui.views.scanner_view import ScannerView
 
-    input_dir = tmp_path / "input"
-    input_dir.mkdir()
     db_file = tmp_path / "slow_db.pklz"
     db_file.write_bytes(b"PKLZ")
 
     settings_repo = create_autospec(SettingsRepository, instance=True)
     settings_repo.load.return_value = AppSettings(
-        paths=replace(WorkspacePaths.default(tmp_path), input_dir=input_dir)
+        paths=WorkspacePaths.default(tmp_path)
     )
     secrets_store = create_autospec(SecretsStore, instance=True)
     secrets_store.load.return_value = SecretCredentials()
 
     track_started = threading.Event()
     track_release = threading.Event()
-    reconcile_started = threading.Event()
-    reconcile_release = threading.Event()
+    verify_started = threading.Event()
+    verify_release = threading.Event()
 
     catalog_service = create_autospec(CatalogService, instance=True)
+    catalog_service.list_sources.return_value = []
+    catalog_service.probe_availability.return_value = {db_file: True}
     catalog_service.list_catalog.return_value = [
         PklzCatalogEntry(
             id=1,
@@ -461,7 +512,16 @@ def test_main_window_close_shuts_down_multi_worker_catalog_and_scanner_views_bou
     catalog_service.get_database_track_names.side_effect = _slow_tracks
 
     candidate_repo = create_autospec(CandidateRepository, instance=True)
-    candidate_repo.list_candidates.return_value = []
+    candidate_repo.list_candidates.return_value = [
+        ScanCandidateRecord(
+            id=1,
+            file_path=tmp_path / "clip.mp3",
+            file_name="clip.mp3",
+            relative_path="clip.mp3",
+            file_size_bytes=100,
+            status=ScanCandidateStatus.PENDING,
+        )
+    ]
     candidate_repo.get_match_counts_by_candidate.return_value = {}
     catalog_repo = create_autospec(CatalogRepository, instance=True)
     catalog_repo.list_entries.return_value = []
@@ -469,12 +529,17 @@ def test_main_window_close_shuts_down_multi_worker_catalog_and_scanner_views_bou
 
     reconciler = create_autospec(CandidateReconciler, instance=True)
 
-    def _slow_reconcile(*_args: object, **_kwargs: object) -> None:
-        reconcile_started.set()
-        reconcile_release.wait(timeout=3.0)
-        return None
+    def _slow_verify(*_args: object, **_kwargs: object) -> CandidateVerificationResult:
+        verify_started.set()
+        verify_release.wait(timeout=3.0)
+        return CandidateVerificationResult(
+            checked_candidates=1,
+            missing_candidates=0,
+            restored_candidates=0,
+            total_candidates=1,
+        )
 
-    reconciler.reconcile_directory.side_effect = _slow_reconcile
+    reconciler.verify_existing_candidates.side_effect = _slow_verify
 
     real_scanner_view = ScannerView(
         candidate_repo=candidate_repo,
@@ -494,8 +559,8 @@ def test_main_window_close_shuts_down_multi_worker_catalog_and_scanner_views_bou
     )
 
     try:
-        # Trigger track loader in catalog view; scanner reconciliation already started on init
-        assert reconcile_started.wait(timeout=2.0)
+        # Trigger track loader in catalog view; scanner verification already started on init
+        assert verify_started.wait(timeout=2.0)
         assert window.catalog_view is not None
         item = window.catalog_view._tree_widget.topLevelItem(0)
         window.catalog_view._tree_widget.setCurrentItem(item)
@@ -506,7 +571,7 @@ def test_main_window_close_shuts_down_multi_worker_catalog_and_scanner_views_bou
         def _release_soon() -> None:
             time.sleep(0.05)
             track_release.set()
-            reconcile_release.set()
+            verify_release.set()
 
         releaser = threading.Thread(target=_release_soon)
         releaser.start()
@@ -522,7 +587,7 @@ def test_main_window_close_shuts_down_multi_worker_catalog_and_scanner_views_bou
         assert window.catalog_view._shutting_down is True
         assert window.catalog_view._track_thread is None
         assert real_scanner_view._shutting_down is True
-        assert real_scanner_view._reconcile_thread is None
+        assert real_scanner_view._cand_thread is None
     finally:
         track_release.set()
-        reconcile_release.set()
+        verify_release.set()

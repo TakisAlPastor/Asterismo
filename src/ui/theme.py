@@ -256,6 +256,60 @@ def build_stylesheet(theme: ThemeMode) -> str:
         border-radius: {CARD_BORDER_RADIUS}px;
     }}
 
+    /* Ingestion Dropzones & Drag-Active Feedback */
+    QFrame[class="dropzone"] {{
+        background-color: {pal.bg_main};
+        border: 1px dashed {pal.border};
+        border-radius: {CARD_BORDER_RADIUS}px;
+    }}
+
+    QFrame[class="dropzone"][dragActive="true"] {{
+        background-color: {pal.accent_subtle};
+        border: 1px dashed {pal.accent};
+    }}
+
+    QTableWidget[dragActive="true"], QTreeWidget[dragActive="true"] {{
+        border: 1px solid {pal.accent};
+    }}
+
+    /* Inline Library Source Strip & Chips */
+    QFrame[class="source-strip"] {{
+        background-color: {pal.bg_surface};
+        border: 1px solid {pal.border};
+        border-radius: {CARD_BORDER_RADIUS}px;
+    }}
+
+    QFrame[class="source-chip"] {{
+        background-color: {pal.bg_surface_alt};
+        border: 1px solid {pal.border};
+        border-radius: {BUTTON_BORDER_RADIUS}px;
+    }}
+
+    QFrame[class="source-chip-builtin"] {{
+        background-color: {pal.accent_subtle};
+        border: 1px solid {pal.border};
+        border-radius: {BUTTON_BORDER_RADIUS}px;
+    }}
+
+    QPushButton[class="chip-btn"] {{
+        background-color: transparent;
+        border: none;
+        border-radius: 4px;
+        padding: 2px 4px;
+        min-height: 16px;
+        color: {pal.text_secondary};
+    }}
+
+    QPushButton[class="chip-btn"]:hover {{
+        background-color: {pal.border};
+        color: {pal.text_primary};
+    }}
+
+    QPushButton[class="chip-btn"]:disabled {{
+        background-color: transparent;
+        color: {pal.text_muted};
+    }}
+
     QFrame[class="section-divider"] {{
         background-color: {pal.border};
         max-height: 1px;

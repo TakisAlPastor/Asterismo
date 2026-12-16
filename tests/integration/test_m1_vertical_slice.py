@@ -38,12 +38,12 @@ class TestMilestone1VerticalSlice:
         settings_view = window.settings_view
 
         # Act: Fill modified values in UI widgets
-        new_input = tmp_path / "custom_input"
         new_db = tmp_path / "custom_db"
         new_archive = tmp_path / "custom_archive"
-        settings_view._input_dir_edit.setText(str(new_input))
+        new_output = tmp_path / "custom_output"
         settings_view._db_dir_edit.setText(str(new_db))
         settings_view._archive_dir_edit.setText(str(new_archive))
+        settings_view._output_dir_edit.setText(str(new_output))
         settings_view._theme_combo.setCurrentText(ThemeMode.LIGHT.value)
         settings_view._scan_combo.setCurrentText(ScanMode.LONG.value)
         settings_view._downloads_spin.setValue(6)
@@ -62,9 +62,9 @@ class TestMilestone1VerticalSlice:
         app2, window2 = bootstrap_application(base_dir=tmp_path)
         sv2 = window2.settings_view
 
-        assert sv2._input_dir_edit.text() == str(new_input)
         assert sv2._db_dir_edit.text() == str(new_db)
         assert sv2._archive_dir_edit.text() == str(new_archive)
+        assert sv2._output_dir_edit.text() == str(new_output)
         assert sv2._theme_combo.currentText() == ThemeMode.LIGHT.value
         assert sv2._scan_combo.currentText() == ScanMode.LONG.value
         assert sv2._downloads_spin.value() == 6
@@ -85,10 +85,10 @@ class TestMilestone1VerticalSlice:
         settings_view = window.settings_view
 
         # 2. Configure custom directories
-        custom_input = tmp_path / "custom_input"
+        custom_db = tmp_path / "custom_db"
         custom_archive = tmp_path / "custom_archive"
         custom_output = tmp_path / "custom_output"
-        settings_view._input_dir_edit.setText(str(custom_input))
+        settings_view._db_dir_edit.setText(str(custom_db))
         settings_view._archive_dir_edit.setText(str(custom_archive))
         settings_view._output_dir_edit.setText(str(custom_output))
 
@@ -97,23 +97,20 @@ class TestMilestone1VerticalSlice:
         window.close()
 
         # Custom directories should now exist because save_data ensures them
-        assert custom_input.is_dir()
+        assert custom_db.is_dir()
         assert custom_archive.is_dir()
         assert custom_output.is_dir()
+        assert not (tmp_path / "input").exists()
 
         # 3. Clean up the default directories that were created during initial bootstrap
-        default_input = tmp_path / "input"
         default_archive = tmp_path / "archive"
         default_output = tmp_path / "output"
 
-        if default_input.exists():
-            default_input.rmdir()
         if default_archive.exists():
             default_archive.rmdir()
         if default_output.exists():
             default_output.rmdir()
 
-        assert not default_input.exists()
         assert not default_archive.exists()
         assert not default_output.exists()
 
@@ -121,12 +118,12 @@ class TestMilestone1VerticalSlice:
         app2, window2 = bootstrap_application(base_dir=tmp_path)
 
         # 5. Assert default directories were NOT recreated
-        assert not default_input.exists(), "Default input dir was recreated unexpectedly"
+        assert not (tmp_path / "input").exists(), "Retired input dir was created unexpectedly"
         assert not default_archive.exists(), "Default archive dir was recreated unexpectedly"
         assert not default_output.exists(), "Default output dir was recreated unexpectedly"
 
         # 6. Assert custom directories are maintained
-        assert custom_input.is_dir()
+        assert custom_db.is_dir()
         assert custom_archive.is_dir()
         assert custom_output.is_dir()
 

@@ -33,6 +33,7 @@ from src.core.config.models import (
 )
 from src.core.database.settings_repository import SettingsRepository
 from src.core.harvester.service import HarvesterService, HarvestRunSummary
+from src.ui import strings as ui_strings
 from src.ui.theme import (
     CARD_BORDER_RADIUS,
     FONT_SIZE_BODY,
@@ -308,7 +309,9 @@ class HarvesterView(QWidget):
         disk_row.addWidget(src_lbl)
 
         self._disk_folder_edit = QLineEdit(disk_panel)
-        self._disk_folder_edit.setText(str(settings.paths.input_dir))
+        self._disk_folder_edit.setPlaceholderText(
+            ui_strings.HARVESTER_DISK_FOLDER_PLACEHOLDER
+        )
         disk_row.addWidget(self._disk_folder_edit, stretch=2)
 
         self._disk_browse_btn = QPushButton("Browse...", disk_panel)

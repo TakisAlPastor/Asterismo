@@ -257,3 +257,19 @@ def test_harvester_view_keeps_worker_alive_until_qthread_wait_completes(
     assert worker_alive_on_wait[0] is True
     assert view._worker is None
     assert view._worker_thread is None
+
+
+def test_harvester_view_disk_folder_starts_empty_with_placeholder(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    """HarvesterView leaves local disk compiler folder empty with centralized placeholder."""
+    from src.ui import strings as ui_strings
+
+    mock_service = MagicMock(spec=HarvesterService)
+    mock_service.list_queue.return_value = []
+    mock_settings_repo = MagicMock(spec=SettingsRepository)
+    mock_settings_repo.load.return_value = AppSettings(paths=WorkspacePaths.default(tmp_path))
+
+    view = HarvesterView(harvester_service=mock_service, settings_repo=mock_settings_repo)
+    assert view._disk_folder_edit.text() == ""
+    assert view._disk_folder_edit.placeholderText() == ui_strings.HARVESTER_DISK_FOLDER_PLACEHOLDER

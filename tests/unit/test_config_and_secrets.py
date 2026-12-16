@@ -50,7 +50,10 @@ from src.core.config.secrets_store import SecretsStore
 
 
 def test_workspace_paths_default_and_roundtrip(tmp_path: Path) -> None:
-    """Verify default directory resolution and lossless dict serialization."""
+    """Verify default directory resolution omits input_dir and roundtrips losslessly."""
+    import src.core.config as config_pkg
+    import src.core.config.constants as config_constants
+
     # Arrange
     base_dir = tmp_path / "app_root"
 
@@ -60,13 +63,38 @@ def test_workspace_paths_default_and_roundtrip(tmp_path: Path) -> None:
     restored = WorkspacePaths.from_dict(data, base_dir=base_dir)
 
     # Assert
-    assert paths.input_dir == base_dir.resolve() / "input"
+    assert not hasattr(paths, "input_dir")
+    assert "input_dir" not in data
+    assert not hasattr(config_constants, "DEFAULT_INPUT_DIRNAME")
+    assert not hasattr(config_pkg, "DEFAULT_INPUT_DIRNAME")
     assert paths.db_dir == base_dir.resolve() / "databases"
     assert paths.output_dir == base_dir.resolve() / "output"
     assert paths.logs_dir == base_dir.resolve() / "logs"
     assert paths.bin_dir == base_dir.resolve() / "bin"
     assert paths.archive_dir == base_dir.resolve() / "archive"
     assert restored == paths
+
+
+def test_workspace_paths_from_dict_ignores_legacy_input_dir(tmp_path: Path) -> None:
+    """Verify legacy serialized payloads containing input_dir deserialize cleanly and omit it."""
+    base_dir = tmp_path / "app_root"
+    legacy_data = {
+        "input_dir": str(tmp_path / "legacy_in"),
+        "archive_dir": str(tmp_path / "custom_arch"),
+        "db_dir": str(tmp_path / "custom_db"),
+        "output_dir": str(tmp_path / "custom_out"),
+        "logs_dir": str(tmp_path / "custom_logs"),
+    }
+
+    restored = WorkspacePaths.from_dict(legacy_data, base_dir=base_dir)
+
+    assert not hasattr(restored, "input_dir")
+    assert "input_dir" not in restored.to_dict()
+    assert restored.archive_dir == tmp_path / "custom_arch"
+    assert restored.db_dir == tmp_path / "custom_db"
+    assert restored.output_dir == tmp_path / "custom_out"
+    assert restored.logs_dir == tmp_path / "custom_logs"
+    assert restored.bin_dir == base_dir.resolve() / "bin"
 
 
 def test_workspace_paths_locks_bin_dir_on_deserialization(tmp_path: Path) -> None:
@@ -85,23 +113,17 @@ def test_workspace_paths_locks_bin_dir_on_deserialization(tmp_path: Path) -> Non
 
 
 def test_workspace_paths_ensure_directories(tmp_path: Path) -> None:
-    """Verify that ensure_directories creates all configured folders on disk."""
+    """Verify that ensure_directories creates active workspace folders without creating input/."""
     base_dir = tmp_path / "custom_root"
-    paths = WorkspacePaths(
-        input_dir=base_dir / "my_in",
-        db_dir=base_dir / "my_db",
-        output_dir=base_dir / "my_out",
-        logs_dir=base_dir / "my_logs",
-        bin_dir=base_dir / "my_bin",
-        archive_dir=base_dir / "my_archive",
-    )
-    for p in (paths.input_dir, paths.db_dir, paths.output_dir, paths.logs_dir, paths.bin_dir, paths.archive_dir):
+    paths = WorkspacePaths.default(base_dir)
+    for p in (paths.db_dir, paths.output_dir, paths.logs_dir, paths.bin_dir, paths.archive_dir):
         assert not p.exists()
 
     paths.ensure_directories()
 
-    for p in (paths.input_dir, paths.db_dir, paths.output_dir, paths.logs_dir, paths.bin_dir, paths.archive_dir):
+    for p in (paths.db_dir, paths.output_dir, paths.logs_dir, paths.bin_dir, paths.archive_dir):
         assert p.is_dir()
+    assert not (base_dir / "input").exists()
 
 
 def test_app_settings_default_and_roundtrip(tmp_path: Path) -> None:

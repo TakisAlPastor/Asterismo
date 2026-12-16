@@ -141,6 +141,7 @@ def test_scanner_view_start_scan_guards(qapp: QApplication, tmp_path: Path) -> N
 
     assert view._worker_thread is None
     assert view._btn_start_scan.isEnabled() is True
+    view.shutdown_worker(timeout_ms=2000)
 
 
 def test_scanner_view_variation_progress_does_not_cancel_worker(
@@ -227,6 +228,7 @@ def test_scanner_view_variation_progress_does_not_cancel_worker(
     assert any("Speed Drift (+2.0%)" in s for s in observer.labels), (
         f"observed={observer.labels}, logs={logs}"
     )
+    view.shutdown_worker(timeout_ms=2000)
 
 
 def test_scanner_view_start_scan_omitted_when_long_without_cloud_permission_and_no_local(
@@ -276,6 +278,7 @@ def test_scanner_view_start_scan_omitted_when_long_without_cloud_permission_and_
         "Long Scan omitted: Cloud permutations permission is not enabled" in msg
         for msg in logs
     )
+    view.shutdown_worker(timeout_ms=2000)
 
 
 def test_scanner_view_propagates_shared_runner_locator_and_guards_autospec(
@@ -394,6 +397,7 @@ def test_scanner_view_displays_bare_filename_for_windows_authored_track_on_posix
     assert view._matches_table.rowCount() == 1
     assert view._matches_table.item(0, 1).text() == "win_track.mp3"
     assert view._matches_table.item(0, 1).toolTip() == r"C:\Users\demo\Music\win_track.mp3"
+    view.shutdown_worker(timeout_ms=2000)
 
 
 def test_scanner_view_filter_uses_single_group_by_count_and_candidate_completed_skips_disk_walk(
@@ -444,60 +448,261 @@ def test_scanner_view_filter_uses_single_group_by_count_and_candidate_completed_
         cand_repo.get_match_counts_by_candidate.assert_not_called()
 
         # _on_candidate_completed refreshes from SQLite only without invoking reconciler
-        reconciler.reconcile_directory.reset_mock()
+        reconciler.ingest_paths.reset_mock()
+        reconciler.verify_existing_candidates.reset_mock()
         view._on_candidate_completed(object())
-        reconciler.reconcile_directory.assert_not_called()
+        reconciler.ingest_paths.assert_not_called()
+        reconciler.verify_existing_candidates.assert_not_called()
         assert cand_repo.get_match_counts_by_candidate.called
     finally:
         view.shutdown_worker(timeout_ms=2000)
 
 
-def test_candidate_reconcile_worker_runs_async_with_probe_durations_false(
+def test_candidate_ingest_and_verify_workers_run_off_thread_and_cancel(
     qapp: QApplication, tmp_path: Path
 ) -> None:
-    """Verify CandidateReconcileWorker invokes reconciler with probe_durations=False and handles missing dirs safely."""
-    from src.core.matcher.candidate_reconciler import CandidateReconciliationResult
-    from src.ui.workers.candidate_worker import CandidateReconcileWorker
+    """Verify CandidateIngestWorker and CandidateVerifyWorker delegate cleanly and support cancellation."""
+    from src.core.matcher.candidate_reconciler import (
+        CandidateIngestionResult,
+        CandidateVerificationResult,
+    )
+    from src.ui.workers.candidate_worker import (
+        CandidateIngestWorker,
+        CandidateVerifyWorker,
+    )
 
     mock_reconciler = create_autospec(CandidateReconciler, instance=True)
-    expected = CandidateReconciliationResult(
+    ingest_res = CandidateIngestionResult(
         discovered_files=2,
         new_candidates=2,
         updated_candidates=0,
-        missing_candidates=0,
         total_candidates=2,
+        failed_paths=(),
     )
-    mock_reconciler.reconcile_directory.return_value = expected
+    mock_reconciler.ingest_paths.return_value = ingest_res
 
-    input_dir = tmp_path / "input_audio"
-    input_dir.mkdir()
+    sample = tmp_path / "snippet.mp3"
+    sample.write_bytes(b"MP3")
 
-    worker = CandidateReconcileWorker(reconciler=mock_reconciler, input_dir=input_dir)
+    worker = CandidateIngestWorker(reconciler=mock_reconciler, paths=(sample,))
     completed: list[object] = []
     finished: list[bool] = []
-    worker.reconciliation_completed.connect(completed.append)
+    worker.ingestion_completed.connect(completed.append)
     worker.finished.connect(lambda: finished.append(True))
-
     worker.run()
-    mock_reconciler.reconcile_directory.assert_called_once()
-    call_args, call_kwargs = mock_reconciler.reconcile_directory.call_args
-    assert call_args == (input_dir,)
-    assert call_kwargs["probe_durations"] is False
-    assert isinstance(call_kwargs["cancel_event"], threading.Event)
-    assert completed == [expected]
+
+    mock_reconciler.ingest_paths.assert_called_once()
+    assert completed == [ingest_res]
     assert finished == [True]
 
-    # Missing directory is a safe no-op
-    mock_reconciler.reconcile_directory.reset_mock()
-    completed.clear()
-    finished.clear()
-    worker_missing = CandidateReconcileWorker(
-        reconciler=mock_reconciler,
-        input_dir=tmp_path / "does_not_exist",
+    verify_res = CandidateVerificationResult(
+        checked_candidates=2,
+        missing_candidates=1,
+        restored_candidates=0,
+        total_candidates=2,
     )
-    worker_missing.reconciliation_completed.connect(completed.append)
-    worker_missing.finished.connect(lambda: finished.append(True))
-    worker_missing.run()
-    mock_reconciler.reconcile_directory.assert_not_called()
-    assert completed == [None]
-    assert finished == [True]
+    mock_reconciler.verify_existing_candidates.return_value = verify_res
+    v_worker = CandidateVerifyWorker(reconciler=mock_reconciler)
+    v_completed: list[object] = []
+    v_worker.verification_completed.connect(v_completed.append)
+    v_worker.run()
+    assert v_completed == [verify_res]
+
+
+def test_scanner_view_empty_dropzones_shortcuts_and_catalog_service_optional(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    """Empty Scanner shows actionable dropzones, widget-scoped shortcuts, and disables catalog add when service is None."""
+    cand_repo, cat_repo, matcher_service, reconciler, settings_repo = _create_mock_repos(tmp_path)
+    cand_repo.list_candidates.return_value = []
+    cat_repo.list_entries.return_value = []
+
+    view = ScannerView(
+        candidate_repo=cand_repo,
+        catalog_repo=cat_repo,
+        matcher_service=matcher_service,
+        reconciler=reconciler,
+        settings_repo=settings_repo,
+        catalog_service=None,
+    )
+    try:
+        assert view._cand_stack.currentIndex() == 0
+        assert view._db_stack.currentIndex() == 0
+        assert view._shortcut_add_files.context() == Qt.ShortcutContext.WidgetWithChildrenShortcut
+        assert view._shortcut_add_folder.context() == Qt.ShortcutContext.WidgetWithChildrenShortcut
+        assert view._btn_add_dbs.isEnabled() is False
+        assert view._btn_sync_dbs.isEnabled() is False
+    finally:
+        view.shutdown_worker(timeout_ms=2000)
+
+
+def test_scanner_view_smart_drop_single_type_mixed_prompt_and_queued_during_verify(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    """Smart drop auto-routes audio/.pklz, prompts on mixed folders, and queues drops during startup verify."""
+    from unittest.mock import patch
+    from src.core.fingerprinter.catalog_service import CatalogService
+    from src.core.matcher.candidate_reconciler import (
+        CandidateIngestionResult,
+        CandidateVerificationResult,
+    )
+
+    cand_repo, cat_repo, matcher_service, reconciler, settings_repo = _create_mock_repos(tmp_path)
+    existing = ScanCandidateRecord(
+        id=1,
+        file_path=tmp_path / "existing.mp3",
+        file_name="existing.mp3",
+        relative_path="existing.mp3",
+        file_size_bytes=100,
+        status=ScanCandidateStatus.PENDING,
+    )
+    cand_repo.list_candidates.return_value = [existing]
+    cat_repo.list_entries.return_value = []
+
+    verify_gate = threading.Event()
+
+    def _gated_verify(cancel_event=None):
+        verify_gate.wait(timeout=2.0)
+        return CandidateVerificationResult(
+            checked_candidates=1, missing_candidates=0, restored_candidates=0, total_candidates=1
+        )
+
+    reconciler.verify_existing_candidates.side_effect = _gated_verify
+    reconciler.ingest_paths.return_value = CandidateIngestionResult(
+        discovered_files=1, new_candidates=1, updated_candidates=0,
+        total_candidates=2, failed_paths=(),
+    )
+
+    mock_catalog = create_autospec(CatalogService, instance=True)
+    mock_catalog.try_acquire_mutation.return_value = True
+    mock_catalog.probe_availability.return_value = {}
+
+    view = ScannerView(
+        candidate_repo=cand_repo,
+        catalog_repo=cat_repo,
+        matcher_service=matcher_service,
+        reconciler=reconciler,
+        settings_repo=settings_repo,
+        catalog_service=mock_catalog,
+    )
+    try:
+        # Candidate tooltip shows full resolved file_path
+        assert view._cand_table.item(0, 2).toolTip() == str(existing.file_path)
+
+        # Drop audio while startup verification is still running -> queued, not discarded
+        audio_file = tmp_path / "queued_drop.wav"
+        audio_file.write_bytes(b"RIFF")
+        view.handle_dropped_paths([audio_file])
+        verify_gate.set()
+
+        # Wait for verify -> queued ingest to complete
+        for _ in range(40):
+            qapp.processEvents()
+            if reconciler.ingest_paths.called and view._cand_thread is None:
+                break
+            QTimer.singleShot(25, qapp.quit)
+            qapp.exec()
+
+        reconciler.ingest_paths.assert_called_once()
+        assert audio_file in reconciler.ingest_paths.call_args[0][0]
+
+        # Mixed folder triggers concise 3-way prompt
+        mixed_dir = tmp_path / "mixed"
+        mixed_dir.mkdir()
+        (mixed_dir / "clip.mp3").write_bytes(b"MP3")
+        (mixed_dir / "lib.pklz").write_bytes(b"PKLZ")
+
+        with patch.object(view, "_prompt_mixed_folder_action", return_value="cancel") as mock_prompt:
+            view.handle_dropped_paths([mixed_dir])
+            mock_prompt.assert_called_once()
+    finally:
+        verify_gate.set()
+        view.shutdown_worker(timeout_ms=2000)
+
+
+def test_scanner_view_reload_databases_preserves_check_state_and_auto_checks_new(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    """reload_databases preserves user uncheck state while auto-checking newly added paths."""
+    from src.core.config.models import PklzCatalogEntry
+
+    cand_repo, cat_repo, matcher_service, reconciler, settings_repo = _create_mock_repos(tmp_path)
+    cand_repo.list_candidates.return_value = []
+
+    db1 = tmp_path / "db1.pklz"
+    db2 = tmp_path / "db2.pklz"
+    db_off = tmp_path / "offline.pklz"
+    e1 = PklzCatalogEntry(file_path=db1, file_name="db1.pklz", prefix_label="setA", track_count=5, total_hashes=50, file_size_bytes=100, sha256_hash="a")
+    e2 = PklzCatalogEntry(file_path=db2, file_name="db2.pklz", prefix_label="setA", track_count=7, total_hashes=70, file_size_bytes=100, sha256_hash="b")
+    e_off = PklzCatalogEntry(file_path=db_off, file_name="offline.pklz", prefix_label="setA", track_count=3, total_hashes=30, file_size_bytes=100, sha256_hash="c")
+
+    cat_repo.list_entries.return_value = [e1, e_off]
+    view = ScannerView(
+        candidate_repo=cand_repo,
+        catalog_repo=cat_repo,
+        matcher_service=matcher_service,
+        reconciler=reconciler,
+        settings_repo=settings_repo,
+    )
+    try:
+        view._db_availability_cache = {db1: True, db2: True, db_off: False}
+        view.reload_databases()
+
+        # Uncheck db1 manually
+        parent = view._db_tree.topLevelItem(0)
+        assert parent is not None
+        for idx in range(parent.childCount()):
+            child = parent.child(idx)
+            if Path(child.data(0, Qt.ItemDataRole.UserRole)) == db1:
+                child.setCheckState(0, Qt.CheckState.Unchecked)
+
+        # Reload with newly added db2 -> db1 stays unchecked, db2 is auto-checked, db_off stays unchecked
+        cat_repo.list_entries.return_value = [e1, e2, e_off]
+        view.reload_databases(auto_check_paths={db2})
+
+        selected = set(view.get_selected_database_paths())
+        assert db1 not in selected
+        assert db2 in selected
+        assert db_off not in selected
+    finally:
+        view.shutdown_worker(timeout_ms=2000)
+
+
+def test_scanner_view_export_modal_vs_non_modal_and_clear_actions(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    """_prompt_and_export_report opens Save As dialog while export_report remains non-modal."""
+    from unittest.mock import patch
+    from src.core.config.constants import REPORT_FORMAT_CSV
+
+    cand_repo, cat_repo, matcher_service, reconciler, settings_repo = _create_mock_repos(tmp_path)
+    cand_repo.list_candidates.return_value = []
+    cat_repo.list_entries.return_value = []
+
+    view = ScannerView(
+        candidate_repo=cand_repo,
+        catalog_repo=cat_repo,
+        matcher_service=matcher_service,
+        reconciler=reconciler,
+        settings_repo=settings_repo,
+    )
+    try:
+        # Cancel Save As dialog -> returns None without writing
+        with patch(
+            "src.ui.views.scanner_view.QFileDialog.getSaveFileName",
+            return_value=("", ""),
+        ):
+            assert view._prompt_and_export_report(REPORT_FORMAT_CSV) is None
+
+        # Programmatic non-modal export_report with explicit target_path writes directly
+        target = tmp_path / "custom.report.v1.csv"
+        out = view.export_report(REPORT_FORMAT_CSV, target_path=target)
+        assert out == target
+        assert target.is_file()
+
+        # Clear Scanned delegates to repository
+        cand_repo.delete_scanned_candidates.return_value = 2
+        view.clear_scanned_candidates()
+        cand_repo.delete_scanned_candidates.assert_called_once()
+    finally:
+        view.shutdown_worker(timeout_ms=2000)

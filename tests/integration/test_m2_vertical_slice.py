@@ -156,8 +156,9 @@ def test_m2_harvester_view_end_to_end_queue_run(
         retained_files = list(retained_dir.glob("*.wav"))
         assert len(retained_files) == 2
 
-        # Verify input_dir remains unpolluted for scanner input
-        assert not (settings.paths.input_dir / "Fake_Channel").exists()
+        # Verify retired input/ directory is never created and staging dirs were cleaned up
+        assert not (tmp_path / "input").exists()
+        assert not list(settings.paths.archive_dir.glob(".staging_task_*"))
     finally:
         window.close()
 

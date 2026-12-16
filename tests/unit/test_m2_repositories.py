@@ -11,6 +11,9 @@ from src.core.config.constants import (
     MIGRATION_V1_VERSION,
     MIGRATION_V2_VERSION,
     MIGRATION_V3_VERSION,
+    MIGRATION_V4_VERSION,
+    MIGRATION_V5_NAME,
+    MIGRATION_V5_VERSION,
 )
 from src.core.config.models import (
     AppSettings,
@@ -21,6 +24,9 @@ from src.core.config.models import (
     HarvestSourceType,
     HarvestTask,
     HarvestTaskStatus,
+    LibrarySourceRecord,
+    LibrarySourceType,
+    LibrarySyncResult,
     PklzCatalogEntry,
     WorkspacePaths,
 )
@@ -38,6 +44,8 @@ from src.core.database.migrations import (
     MIGRATION_V1,
     MIGRATION_V2,
     MIGRATION_V3,
+    MIGRATION_V4,
+    MIGRATION_V5,
     MigrationManager,
 )
 from src.core.database.settings_repository import SettingsRepository
@@ -499,3 +507,169 @@ def test_harvest_repository_upsert_items_batch_atomic_and_rollback(
 
     final_keys = {it.item_key for it in repo.list_items_for_task(task.id)}
     assert "yt:should_rollback" not in final_keys
+
+
+def test_migration_v5_upgrade_from_v4_constraints_and_rollback(
+    in_memory_db: DatabaseManager, tmp_path: Path
+) -> None:
+    """Verify V4->V5 upgrade enforces library_sources invariants and V5->V4 rollback preserves catalog data."""
+    assert MIGRATION_V5.version == MIGRATION_V5_VERSION == 5
+    assert MIGRATION_V5.name == MIGRATION_V5_NAME == "005_pklz_library_sources"
+    assert MIGRATION_V5 in ALL_MIGRATIONS
+
+    # Start at V4 with existing pklz_catalog and pklz_track_cache data
+    v4_manager = MigrationManager(
+        in_memory_db,
+        migrations=(MIGRATION_V1, MIGRATION_V2, MIGRATION_V3, MIGRATION_V4),
+    )
+    assert v4_manager.apply_all() == 4
+    assert v4_manager.current_version() == MIGRATION_V4_VERSION
+
+    repo = CatalogRepository(in_memory_db)
+    pklz_file = tmp_path / "existing.pklz"
+    entry = repo.upsert_entry(
+        file_path=pklz_file,
+        prefix_label="legacy",
+        track_count=2,
+        total_hashes=100,
+        file_size_bytes=2048,
+        sha256_hash="sha_v4",
+    )
+    assert entry.id is not None
+    repo.upsert_track_cache(entry.id, ["Track 1", "Track 2"])
+
+    # Upgrade to V5
+    v5_manager = MigrationManager(in_memory_db, migrations=ALL_MIGRATIONS)
+    assert v5_manager.apply_all() == 1
+    assert v5_manager.current_version() == MIGRATION_V5_VERSION
+
+    # Existing V4 catalog and track cache data remain intact
+    assert repo.get_by_path(pklz_file) is not None
+    assert repo.get_track_cache(pklz_file) == (2048, ["Track 1", "Track 2"])
+
+    # Schema CHECK constraints: invalid source_type rejected
+    with pytest.raises(DatabaseError):
+        in_memory_db.execute(
+            "INSERT INTO library_sources (source_path, source_type, is_builtin) VALUES (?, ?, ?);",
+            (str(tmp_path / "bad_type"), "archive", 0),
+        )
+
+    # Schema CHECK constraint: builtin source must be a folder, never a file
+    with pytest.raises(DatabaseError):
+        in_memory_db.execute(
+            "INSERT INTO library_sources (source_path, source_type, is_builtin) VALUES (?, ?, ?);",
+            (str(tmp_path / "builtin_file.pklz"), "file", 1),
+        )
+
+    # Partial unique index: at most one row may have is_builtin = 1
+    in_memory_db.execute(
+        "INSERT INTO library_sources (source_path, source_type, is_builtin) VALUES (?, ?, ?);",
+        (str(tmp_path / "builtin_a"), "folder", 1),
+    )
+    with pytest.raises(DatabaseError):
+        in_memory_db.execute(
+            "INSERT INTO library_sources (source_path, source_type, is_builtin) VALUES (?, ?, ?);",
+            (str(tmp_path / "builtin_b"), "folder", 1),
+        )
+
+    # Multiple non-builtin folders and files are allowed
+    in_memory_db.execute(
+        "INSERT INTO library_sources (source_path, source_type, is_builtin) VALUES (?, ?, ?);",
+        (str(tmp_path / "ext_1"), "folder", 0),
+    )
+    in_memory_db.execute(
+        "INSERT INTO library_sources (source_path, source_type, is_builtin) VALUES (?, ?, ?);",
+        (str(tmp_path / "standalone.pklz"), "file", 0),
+    )
+
+    # Rollback to V4 drops library_sources and preserves pklz_catalog + pklz_track_cache
+    assert v5_manager.rollback_to(MIGRATION_V4_VERSION) == 1
+    assert v5_manager.current_version() == MIGRATION_V4_VERSION
+
+    table_row = in_memory_db.query_one(
+        "SELECT count(*) AS cnt FROM sqlite_master WHERE type='table' AND name='library_sources';"
+    )
+    assert table_row is not None and table_row["cnt"] == 0
+    assert repo.get_by_path(pklz_file) is not None
+    assert repo.get_track_cache(pklz_file) == (2048, ["Track 1", "Track 2"])
+
+
+def test_catalog_repository_source_crud_and_builtin_promotion(
+    in_memory_db: DatabaseManager, tmp_path: Path
+) -> None:
+    """Verify CatalogRepository source CRUD and promoting an external folder to built-in without UNIQUE conflict."""
+    MigrationManager(in_memory_db, migrations=ALL_MIGRATIONS).apply_all()
+    repo = CatalogRepository(in_memory_db)
+
+    builtin_dir = tmp_path / "builtin_db"
+    external_dir = tmp_path / "external_db"
+    standalone_file = tmp_path / "single.pklz"
+
+    # Upsert external folder and standalone file
+    ext_src = repo.upsert_source(external_dir, LibrarySourceType.FOLDER, is_builtin=False)
+    file_src = repo.upsert_source(standalone_file, LibrarySourceType.FILE, is_builtin=False)
+    assert isinstance(ext_src, LibrarySourceRecord)
+    assert ext_src.source_path == external_dir.resolve()
+    assert ext_src.source_type == LibrarySourceType.FOLDER
+    assert ext_src.is_builtin is False
+    assert file_src.source_type == LibrarySourceType.FILE
+
+    # Set initial built-in source
+    builtin_src = repo.set_builtin_source(builtin_dir)
+    assert builtin_src.source_path == builtin_dir.resolve()
+    assert builtin_src.source_type == LibrarySourceType.FOLDER
+    assert builtin_src.is_builtin is True
+
+    # list_sources returns built-in first and supports type filtering
+    all_sources = repo.list_sources()
+    assert len(all_sources) == 3
+    assert all_sources[0].is_builtin is True
+    assert all_sources[0].source_path == builtin_dir.resolve()
+    assert len(repo.list_sources(source_type=LibrarySourceType.FOLDER)) == 2
+    assert len(repo.list_sources(source_type=LibrarySourceType.FILE)) == 1
+
+    # Promote an already-linked external folder to built-in without UNIQUE conflict
+    promoted = repo.set_builtin_source(external_dir)
+    assert promoted.source_path == external_dir.resolve()
+    assert promoted.is_builtin is True
+
+    demoted = repo.get_source_by_path(builtin_dir)
+    assert demoted is not None
+    assert demoted.is_builtin is False
+
+    # Delete source by path
+    assert repo.delete_source_by_path(standalone_file) is True
+    assert repo.get_source_by_path(standalone_file) is None
+    assert repo.delete_source_by_path(standalone_file) is False
+
+    # Verify LibrarySyncResult domain model constructs with sensible defaults
+    sync_result = LibrarySyncResult()
+    assert sync_result.discovered_files == 0
+    assert sync_result.failed_files == ()
+    assert sync_result.availability_map == {}
+
+
+def test_catalog_repository_delete_by_paths_chunks_over_500_items(
+    in_memory_db: DatabaseManager, tmp_path: Path
+) -> None:
+    """Verify delete_by_paths deletes >1000 paths cleanly in 500-item chunks without hitting SQLite variable limits."""
+    MigrationManager(in_memory_db, migrations=ALL_MIGRATIONS).apply_all()
+    repo = CatalogRepository(in_memory_db)
+
+    paths = [tmp_path / f"db_{idx:04d}.pklz" for idx in range(1050)]
+    with in_memory_db.transaction() as conn:
+        conn.executemany(
+            """
+            INSERT INTO pklz_catalog (
+                file_path, file_name, prefix_label, batch_index,
+                track_count, total_hashes, file_size_bytes, sha256_hash
+            ) VALUES (?, ?, ?, 1, 1, 10, 100, 'sha');
+            """,
+            [(str(p.resolve()), p.name, "bulk") for p in paths],
+        )
+
+    assert len(repo.list_entries()) == 1050
+
+    deleted = repo.delete_by_paths(paths)
+    assert deleted == 1050
+    assert repo.list_entries() == []

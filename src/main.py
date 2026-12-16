@@ -122,6 +122,7 @@ def _bootstrap_with_resources(
             catalog_repo=catalog_repo,
             builder=builder_service,
         )
+        catalog_service.ensure_builtin_source(app_settings.paths.db_dir)
         candidate_repo = CandidateRepository(db=db_manager)
         candidate_reconciler = CandidateReconciler(
             candidate_repo=candidate_repo,

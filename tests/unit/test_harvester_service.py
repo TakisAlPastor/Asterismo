@@ -229,7 +229,10 @@ def test_run_queue_ytdlp_vertical_slice_and_item_dedup(
         ],
     }
 
+    captured_staging_dirs: list[Path] = []
+
     def _fake_download(url: str, output_dir: Path, **kwargs: object) -> Path:
+        captured_staging_dirs.append(output_dir)
         dl = output_dir / "track_1.mp3"
         dl.write_bytes(b"MP3DATA")
         return dl
@@ -275,8 +278,11 @@ def test_run_queue_ytdlp_vertical_slice_and_item_dedup(
     assert refreshed.status == HarvestTaskStatus.COMPLETED
     assert refreshed.id in task_updates
     assert any("Created sample_broadcast_01.pklz" in m for m in logs)
+    assert len(captured_staging_dirs) == 1
+    assert captured_staging_dirs[0].parent == settings.paths.archive_dir
+    assert captured_staging_dirs[0].name.startswith(".staging_task_")
     assert not any(p.name.startswith(".staging_task_")
-                   for p in settings.paths.input_dir.iterdir())
+                   for p in settings.paths.archive_dir.iterdir())
 
     # Second enqueue of another URL containing the SAME track_1 item key should skip re-download
     mock_ytdlp.download_track.reset_mock()
@@ -785,3 +791,55 @@ def test_run_queue_closes_crawler_in_finally_and_batches_discovery_upserts(
     assert batch_spy.call_count == 1
     assert single_spy.call_count == 0
     mock_crawler.close.assert_called_once()
+
+
+def test_run_queue_stages_in_archive_dir_and_cleans_up_on_stop(
+    memory_db: DatabaseManager, tmp_path: Path
+) -> None:
+    """Verify Harvester stages tasks under archive_dir and removes .staging_task_* in finally on stop()."""
+    mock_ytdlp = MagicMock(spec=YtDlpAdapter)
+    mock_splitter = MagicMock(spec=AudioSplitterService)
+    mock_builder = MagicMock(spec=FingerprintBuilderService)
+
+    service, _, _, settings = _make_harvester_service(
+        memory_db,
+        tmp_path,
+        splitter=mock_splitter,
+        builder=mock_builder,
+        ytdlp_adapter=mock_ytdlp,
+    )
+
+    service.add_links(["https://www.youtube.com/watch?v=stopMidTask"])
+    mock_ytdlp.extract_info.return_value = {
+        "title": "Stop Mid Task",
+        "entries": [
+            {
+                "id": "stop_1",
+                "title": "Stop Track",
+                "webpage_url": "https://www.youtube.com/watch?v=stop_1",
+            }
+        ],
+    }
+
+    captured_dirs: list[Path] = []
+
+    def _download_then_stop(url: str, output_dir: Path, **kwargs: object) -> Path:
+        captured_dirs.append(output_dir)
+        staged = output_dir / "stop_1.mp3"
+        staged.write_bytes(b"PARTIAL_AUDIO")
+        service.stop()
+        return staged
+
+    mock_ytdlp.download_track.side_effect = _download_then_stop
+
+    summary = service.run_queue()
+
+    assert summary.was_stopped is True
+    assert len(captured_dirs) == 1
+    assert captured_dirs[0].parent == settings.paths.archive_dir
+    assert captured_dirs[0].name.startswith(".staging_task_")
+    assert not captured_dirs[0].exists()
+    assert not any(
+        p.name.startswith(".staging_task_")
+        for p in settings.paths.archive_dir.iterdir()
+    )

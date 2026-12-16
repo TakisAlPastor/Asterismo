@@ -11,6 +11,7 @@ import threading
 import pytest
 
 from src.core.config.constants import (
+    APP_SETTINGS_ROW_KEY,
     MEMORY_DB_TARGET,
     SQLITE_JOURNAL_MODE,
 )
@@ -130,7 +131,6 @@ def test_settings_repository_save_and_load_roundtrip(
     repo = SettingsRepository(in_memory_db, base_dir=tmp_path)
 
     custom_paths = WorkspacePaths(
-        input_dir=tmp_path / "custom_in",
         db_dir=tmp_path / "custom_db",
         output_dir=tmp_path / "custom_out",
         logs_dir=tmp_path / "custom_logs",
@@ -162,7 +162,8 @@ def test_settings_repository_save_and_load_roundtrip(
     assert loaded.max_concurrent_downloads == 8
     assert loaded.fp_worker_count == 6
     assert loaded.keep_downloaded_audio is True
-    assert loaded.paths.input_dir == tmp_path / "custom_in"
+    assert loaded.paths.db_dir == tmp_path / "custom_db"
+    assert "input_dir" not in loaded.paths.to_dict()
 
     # Act 2: Update existing settings (tests UPSERT / ON CONFLICT)
     custom_settings.theme = ThemeMode.SYSTEM
@@ -171,6 +172,43 @@ def test_settings_repository_save_and_load_roundtrip(
 
     # Assert 2
     assert updated.theme == ThemeMode.SYSTEM
+
+
+def test_settings_repository_loads_legacy_input_dir_and_omits_on_save(
+    in_memory_db: DatabaseManager, tmp_path: Path
+) -> None:
+    """Verify legacy app_settings JSON with input_dir loads cleanly and drops input_dir on save."""
+    MigrationManager(in_memory_db).apply_all()
+    repo = SettingsRepository(in_memory_db, base_dir=tmp_path)
+
+    legacy_payload = {
+        "paths": {
+            "input_dir": str(tmp_path / "legacy_input"),
+            "db_dir": str(tmp_path / "db"),
+            "archive_dir": str(tmp_path / "archive"),
+            "output_dir": str(tmp_path / "output"),
+            "logs_dir": str(tmp_path / "logs"),
+        },
+        "theme": "dark",
+    }
+    repo.set_value(APP_SETTINGS_ROW_KEY, json.dumps(legacy_payload))
+
+    loaded = repo.load()
+    assert not hasattr(loaded.paths, "input_dir")
+    assert loaded.paths.db_dir == tmp_path / "db"
+    assert loaded.paths.archive_dir == tmp_path / "archive"
+    assert loaded.paths.output_dir == tmp_path / "output"
+    assert loaded.paths.logs_dir == tmp_path / "logs"
+
+    loaded.paths.ensure_directories()
+    assert not (tmp_path / "legacy_input").exists()
+    assert not (tmp_path / "input").exists()
+
+    repo.save(loaded)
+    persisted_raw = repo.get_value(APP_SETTINGS_ROW_KEY)
+    assert persisted_raw is not None
+    persisted = json.loads(persisted_raw)
+    assert "input_dir" not in persisted["paths"]
 
 
 def test_settings_repository_sql_injection_prevented(
@@ -720,7 +758,9 @@ class TestAtomicMigrations:
             catalog_id = int(cat_row["id"])
 
             # Upgrade to V4
-            v4_manager = MigrationManager(db, migrations=ALL_MIGRATIONS)
+            v4_manager = MigrationManager(
+                db, migrations=(MIGRATION_V1, MIGRATION_V2, MIGRATION_V3, MIGRATION_V4)
+            )
             assert v4_manager.apply_all() == 1
             assert v4_manager.current_version() == 4
 

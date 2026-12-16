@@ -173,19 +173,30 @@ class ReportExporterService:
     def export_report(
         cls,
         records: Sequence[tuple[ScanCandidateRecord, ScanMatchRecord]],
-        output_dir: Path,
+        output_dir: Path | None = None,
         format_type: str = REPORT_FORMAT_JSON,
         filename_stem: str | None = None,
+        target_path: Path | None = None,
     ) -> Path:
-        """Dispatch report export to the appropriate formatter."""
+        """Dispatch report export to the appropriate formatter, writing directly to target_path when provided."""
         fmt = format_type.strip().lower()
         if fmt not in SUPPORTED_REPORT_FORMATS:
             raise ConfigurationError(
                 f"Unsupported report format: '{format_type}'. Supported: {SUPPORTED_REPORT_FORMATS}"
             )
 
-        stem = filename_stem or f"{REPORT_FILENAME_PREFIX}_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
-        out_file = output_dir.resolve() / f"{stem}.{fmt}"
+        if target_path is not None:
+            out_file = target_path
+        elif output_dir is not None:
+            stem = (
+                filename_stem
+                or f"{REPORT_FILENAME_PREFIX}_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+            )
+            out_file = output_dir.resolve() / f"{stem}.{fmt}"
+        else:
+            raise ConfigurationError(
+                "Either output_dir or target_path must be provided for report export."
+            )
 
         if fmt == REPORT_FORMAT_CSV:
             return cls.export_csv(records, out_file)
