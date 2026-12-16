@@ -230,6 +230,104 @@ class CatalogRepository:
         cursor = self._db.execute(sql, (resolved_path,))
         return cursor.rowcount > 0
 
+    def commit_library_copy(
+        self,
+        *,
+        file_path: Path,
+        prefix_label: str,
+        batch_index: int,
+        track_count: int,
+        total_hashes: int,
+        file_size_bytes: int,
+        sha256_hash: str,
+        track_names: Sequence[str] = (),
+        replace_standalone_source_path: Path | None = None,
+    ) -> PklzCatalogEntry:
+        """Atomically index a built-in library copy and optionally remove its replaced standalone file link."""
+        resolved_dest = file_path.resolve()
+        dest_str = str(resolved_dest)
+        dest_name = resolved_dest.name
+
+        upsert_entry_sql = """
+        INSERT INTO pklz_catalog (
+            file_path,
+            file_name,
+            prefix_label,
+            batch_index,
+            track_count,
+            total_hashes,
+            file_size_bytes,
+            sha256_hash,
+            created_at,
+            updated_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'))
+        ON CONFLICT(file_path) DO UPDATE SET
+            file_name = excluded.file_name,
+            prefix_label = excluded.prefix_label,
+            batch_index = excluded.batch_index,
+            track_count = excluded.track_count,
+            total_hashes = excluded.total_hashes,
+            file_size_bytes = excluded.file_size_bytes,
+            sha256_hash = excluded.sha256_hash,
+            updated_at = excluded.updated_at;
+        """
+        upsert_cache_sql = """
+        INSERT INTO pklz_track_cache (catalog_id, track_names_json, updated_at)
+        VALUES (?, ?, datetime('now'))
+        ON CONFLICT(catalog_id) DO UPDATE SET
+            track_names_json = excluded.track_names_json,
+            updated_at = excluded.updated_at;
+        """
+
+        with self._db.transaction() as conn:
+            conn.execute(
+                upsert_entry_sql,
+                (
+                    dest_str,
+                    dest_name,
+                    prefix_label,
+                    batch_index,
+                    track_count,
+                    total_hashes,
+                    file_size_bytes,
+                    sha256_hash,
+                ),
+            )
+            row = conn.execute(
+                "SELECT id FROM pklz_catalog WHERE file_path = ?;",
+                (dest_str,),
+            ).fetchone()
+            if row is None:
+                raise DatabaseError(
+                    f"Failed to fetch copied catalog entry for '{dest_str}'"
+                )
+            catalog_id = int(row["id"])
+
+            if track_names:
+                payload = json.dumps(
+                    [str(n) for n in track_names], ensure_ascii=False
+                )
+                conn.execute(upsert_cache_sql, (catalog_id, payload))
+
+            if replace_standalone_source_path is not None:
+                old_str = str(replace_standalone_source_path.resolve())
+                conn.execute(
+                    "DELETE FROM library_sources WHERE source_path = ? AND source_type = 'file';",
+                    (old_str,),
+                )
+                conn.execute(
+                    "DELETE FROM pklz_catalog WHERE file_path = ?;",
+                    (old_str,),
+                )
+
+        entry = self.get_by_path(resolved_dest)
+        if entry is None:
+            raise DatabaseError(
+                f"Failed to fetch committed library copy for '{dest_str}'"
+            )
+        return entry
+
     def upsert_track_cache(
         self,
         catalog_id: int,

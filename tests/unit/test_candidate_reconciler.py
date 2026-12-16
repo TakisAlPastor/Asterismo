@@ -1,6 +1,7 @@
-"""Unit tests for CandidateReconciler."""
+"""Unit tests for CandidateReconciler explicit ingestion and verification."""
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import threading
 from unittest.mock import MagicMock, patch
@@ -12,9 +13,10 @@ from src.core.database.candidate_repository import CandidateRepository
 from src.core.database.connection import DatabaseManager
 from src.core.database.migrations import ALL_MIGRATIONS, MigrationManager
 from src.core.matcher.candidate_reconciler import (
+    CandidateIngestionResult,
     CandidateReconciler,
     CandidateReconcilerCancelledError,
-    CandidateReconcilerError,
+    CandidateVerificationResult,
 )
 
 
@@ -27,204 +29,147 @@ def memory_db() -> DatabaseManager:
     return db
 
 
-def test_reconcile_discovers_audio_and_ignores_others(
+def test_legacy_reconcile_directory_is_removed(memory_db: DatabaseManager) -> None:
+    """Verify legacy directory-bound reconcile_directory API has been retired."""
+    reconciler = CandidateReconciler(candidate_repo=CandidateRepository(memory_db))
+    assert not hasattr(reconciler, "reconcile_directory")
+
+
+def test_ingest_paths_mixed_files_and_folders_deduplicates_and_prunes_hidden(
     memory_db: DatabaseManager, tmp_path: Path
 ) -> None:
-    """Verify recursive audio discovery and skipping non-audio files."""
+    """Verify ingest_paths handles arbitrary files, nested folders, .mp4/.webm parity, deduplication, and hidden dirs."""
     repo = CandidateRepository(memory_db)
-    mock_splitter = MagicMock()
-    mock_splitter.probe_durations_parallel.side_effect = (
-        lambda files, **kwargs: {f: 142.5 for f in files}
-    )
+    reconciler = CandidateReconciler(candidate_repo=repo)
 
-    reconciler = CandidateReconciler(
-        candidate_repo=repo, splitter=mock_splitter)
+    standalone = tmp_path / "loose_clip.mp3"
+    standalone.write_bytes(b"MP3_DATA")
 
-    # Setup directories and files
-    input_dir = tmp_path / "audio"
-    sub_dir = input_dir / "cassettes"
-    sub_dir.mkdir(parents=True)
+    folder = tmp_path / "tapes"
+    nested = folder / "side_b"
+    hidden_staging = folder / ".staging_task_1_channel"
+    hidden_cache = nested / ".cache"
+    nested.mkdir(parents=True)
+    hidden_staging.mkdir(parents=True)
+    hidden_cache.mkdir(parents=True)
 
-    f1 = input_dir / "song1.mp3"
-    f2 = sub_dir / "tape_sideA.flac"
-    f_ignore = input_dir / "notes.txt"
+    f_wav = folder / "clip.wav"
+    f_mp4 = folder / "video_audio.MP4"
+    f_webm = nested / "stream.webm"
+    f_txt = folder / "readme.txt"
+    f_staged = hidden_staging / "temp.m4a"
+    f_hidden = hidden_cache / "ignored.mp3"
 
-    f1.write_bytes(b"MP3_DATA")
-    f2.write_bytes(b"FLAC_DATA")
-    f_ignore.write_text("Ignore this")
+    for f in (f_wav, f_mp4, f_webm, f_txt, f_staged, f_hidden):
+        f.write_bytes(b"DATA")
 
-    res = reconciler.reconcile_directory(input_dir)
+    # Pass standalone file twice and folder once (also pass f_wav directly to test deduplication)
+    result = reconciler.ingest_paths([standalone, standalone, folder, f_wav])
 
-    assert res.discovered_files == 2
-    assert res.new_candidates == 2
-    assert res.missing_candidates == 0
+    assert isinstance(result, CandidateIngestionResult)
+    assert result.discovered_files == 4
+    assert result.new_candidates == 4
+    assert result.total_candidates == 4
+    assert result.failed_paths == ()
 
-    candidates = repo.list_candidates()
-    assert len(candidates) == 2
+    by_name = {c.file_name: c for c in repo.list_candidates()}
+    assert set(by_name.keys()) == {
+        "loose_clip.mp3",
+        "clip.wav",
+        "video_audio.MP4",
+        "stream.webm",
+    }
+    assert by_name["loose_clip.mp3"].relative_path == "loose_clip.mp3"
+    assert by_name["stream.webm"].relative_path == "tapes/side_b/stream.webm"
 
-    # Check relative path
-    c_sub = repo.get_candidate_by_path(f2)
-    assert c_sub is not None
-    assert c_sub.relative_path == "cassettes/tape_sideA.flac"
-    assert c_sub.duration_seconds == 142.5
-    assert c_sub.status == ScanCandidateStatus.PENDING
+
+def test_ingest_paths_reports_nonexistent_and_unreadable_without_aborting_valid(
+    memory_db: DatabaseManager, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify nonexistent paths and os.walk onerror unreadable directories are reported without aborting."""
+    repo = CandidateRepository(memory_db)
+    reconciler = CandidateReconciler(candidate_repo=repo)
+
+    valid_dir = tmp_path / "valid"
+    valid_dir.mkdir()
+    valid_file = valid_dir / "good.mp3"
+    valid_file.write_bytes(b"AUDIO")
+    missing_path = tmp_path / "ghost_path.mp3"
+    unreadable_sub = valid_dir / "locked"
+
+    real_walk = os.walk
+
+    def walk_with_permission_error(top, *, followlinks=False, onerror=None):
+        assert followlinks is False
+        if onerror is not None:
+            err = PermissionError(13, "Permission denied", str(unreadable_sub))
+            onerror(err)
+        yield from real_walk(top, followlinks=followlinks, onerror=onerror)
+
+    monkeypatch.setattr(os, "walk", walk_with_permission_error)
+
+    result = reconciler.ingest_paths([missing_path, valid_dir])
+
+    assert result.discovered_files == 1
+    assert result.new_candidates == 1
+    assert missing_path in result.failed_paths
+    assert unreadable_sub in result.failed_paths
+    assert repo.get_candidate_by_path(valid_file) is not None
 
 
-def test_reconcile_preserves_scanned_status(
+def test_ingest_paths_handles_external_symlink_and_filesystem_root_relative_path(
+    memory_db: DatabaseManager, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify logical relative_path works for symlinks pointing outside dropped folders and root drops."""
+    repo = CandidateRepository(memory_db)
+    reconciler = CandidateReconciler(candidate_repo=repo)
+
+    external_dir = tmp_path / "external"
+    external_dir.mkdir()
+    target_audio = external_dir / "outside.flac"
+    target_audio.write_bytes(b"FLAC")
+
+    dropped_dir = tmp_path / "drop_root"
+    sub = dropped_dir / "links"
+    sub.mkdir(parents=True)
+    symlink_file = sub / "linked.flac"
+    symlink_file.symlink_to(target_audio)
+
+    result = reconciler.ingest_paths([dropped_dir])
+    assert result.discovered_files == 1
+    cand = repo.get_candidate_by_path(target_audio)
+    assert cand is not None
+    assert cand.relative_path == "drop_root/links/linked.flac"
+
+    # Simulate a filesystem-root drop where Path.name == "" (e.g. "/" or "C:\\")
+    root_audio = tmp_path / "root_song.wav"
+    root_audio.write_bytes(b"WAV")
+    fake_root = Path("/")
+
+    def fake_walk(top, *, followlinks=False, onerror=None):
+        yield (str(fake_root), [], ["root_song.wav"])
+
+    real_resolve = Path.resolve
+
+    def fake_resolve(self: Path, strict: bool = False) -> Path:
+        if self == fake_root / "root_song.wav":
+            return real_resolve(root_audio, strict=strict)
+        return real_resolve(self, strict=strict)
+
+    monkeypatch.setattr(os, "walk", fake_walk)
+    monkeypatch.setattr(Path, "resolve", fake_resolve)
+
+    root_result = reconciler.ingest_paths([fake_root])
+    assert root_result.discovered_files == 1
+    root_cand = repo.get_candidate_by_path(root_audio)
+    assert root_cand is not None
+    assert root_cand.relative_path == "root_song.wav"
+
+
+def test_ingest_paths_probes_durations_in_parallel_and_batches_atomically(
     memory_db: DatabaseManager, tmp_path: Path
 ) -> None:
-    """Verify that re-running reconciliation preserves quick_scanned_at and long_scanned_at."""
-    repo = CandidateRepository(memory_db)
-    reconciler = CandidateReconciler(candidate_repo=repo)
-
-    input_dir = tmp_path / "audio"
-    input_dir.mkdir()
-    f1 = input_dir / "track.wav"
-    f1.write_bytes(b"WAV_DATA")
-
-    reconciler.reconcile_directory(input_dir)
-    c1 = repo.get_candidate_by_path(f1)
-    assert c1 is not None
-
-    # Mark scanned
-    repo.record_quick_scan(c1.id)
-    repo.record_long_scan(c1.id)
-
-    # Second reconciliation
-    res2 = reconciler.reconcile_directory(input_dir)
-    assert res2.discovered_files == 1
-    assert res2.new_candidates == 0
-
-    c1_after = repo.get_candidate_by_path(f1)
-    assert c1_after is not None
-    assert c1_after.status == ScanCandidateStatus.SCANNED
-    assert c1_after.quick_scanned_at is not None
-    assert c1_after.long_scanned_at is not None
-
-
-def test_reconcile_marks_missing_and_restores(
-    memory_db: DatabaseManager, tmp_path: Path
-) -> None:
-    """Verify deleted files are marked as missing, and restored if recreated."""
-    repo = CandidateRepository(memory_db)
-    reconciler = CandidateReconciler(candidate_repo=repo)
-
-    input_dir = tmp_path / "audio"
-    input_dir.mkdir()
-    f1 = input_dir / "temp.mp3"
-    f1.write_bytes(b"DATA")
-
-    reconciler.reconcile_directory(input_dir)
-    assert len(repo.list_candidates(status=ScanCandidateStatus.PENDING)) == 1
-
-    # Delete file from disk
-    f1.unlink()
-
-    res = reconciler.reconcile_directory(input_dir)
-    assert res.discovered_files == 0
-    assert res.missing_candidates == 1
-
-    c = repo.get_candidate_by_path(f1)
-    assert c is not None
-    assert c.status == ScanCandidateStatus.MISSING
-
-    # Restore file
-    f1.write_bytes(b"RESTORED_DATA")
-    res_restore = reconciler.reconcile_directory(input_dir)
-    assert res_restore.discovered_files == 1
-
-    c_restored = repo.get_candidate_by_path(f1)
-    assert c_restored is not None
-    assert c_restored.status == ScanCandidateStatus.PENDING
-
-
-def test_reconcile_cancellation(memory_db: DatabaseManager, tmp_path: Path) -> None:
-    """Verify cancellation halts reconciliation."""
-    repo = CandidateRepository(memory_db)
-    reconciler = CandidateReconciler(candidate_repo=repo)
-
-    input_dir = tmp_path / "audio"
-    input_dir.mkdir()
-    (input_dir / "1.mp3").write_bytes(b"D")
-
-    cancel_event = threading.Event()
-    cancel_event.set()
-
-    with pytest.raises(CandidateReconcilerCancelledError):
-        reconciler.reconcile_directory(input_dir, cancel_event=cancel_event)
-
-
-def test_reconcile_invalid_dir(memory_db: DatabaseManager, tmp_path: Path) -> None:
-    """Verify non-existent directory raises CandidateReconcilerError."""
-    repo = CandidateRepository(memory_db)
-    reconciler = CandidateReconciler(candidate_repo=repo)
-
-    with pytest.raises(CandidateReconcilerError, match="not found"):
-        reconciler.reconcile_directory(tmp_path / "does_not_exist")
-
-
-def test_reconcile_with_prune_missing(memory_db: DatabaseManager, tmp_path: Path) -> None:
-    """Verify prune_missing=True physically deletes missing candidates from storage."""
-    repo = CandidateRepository(memory_db)
-    reconciler = CandidateReconciler(candidate_repo=repo)
-
-    input_dir = tmp_path / "audio"
-    input_dir.mkdir()
-    f1 = input_dir / "stay.mp3"
-    f2 = input_dir / "delete_me.mp3"
-    f1.write_bytes(b"STAY")
-    f2.write_bytes(b"REMOVE")
-
-    # Initial discovery
-    res1 = reconciler.reconcile_directory(input_dir, prune_missing=False)
-    assert res1.discovered_files == 2
-    assert res1.new_candidates == 2
-
-    # Remove f2 from disk
-    f2.unlink()
-
-    # Reconcile with prune_missing=True
-    res2 = reconciler.reconcile_directory(input_dir, prune_missing=True)
-    assert res2.discovered_files == 1
-    assert res2.pruned_candidates == 1
-    assert repo.get_candidate_by_path(f2) is None
-    assert repo.get_candidate_by_path(f1) is not None
-
-
-def test_reconcile_discovers_mp4_webm_and_ignores_hidden_staging_dirs(
-    memory_db: DatabaseManager, tmp_path: Path
-) -> None:
-    """Verify .mp4/.webm discovery parity and exclusion of hidden .staging_task_* subdirectories."""
-    repo = CandidateRepository(memory_db)
-    reconciler = CandidateReconciler(candidate_repo=repo)
-
-    input_dir = tmp_path / "audio"
-    staging_dir = input_dir / ".staging_task_1_channel"
-    hidden_sub = input_dir / "nested" / ".hidden_cache"
-    staging_dir.mkdir(parents=True)
-    hidden_sub.mkdir(parents=True)
-
-    f_mp3 = input_dir / "clip.mp3"
-    f_wav = input_dir / "clip.wav"
-    f_mp4 = input_dir / "video_audio.mp4"
-    f_webm = input_dir / "stream.webm"
-    f_staged = staging_dir / "temp.m4a"
-    f_hidden = hidden_sub / "ignored.mp3"
-
-    for f in (f_mp3, f_wav, f_mp4, f_webm, f_staged, f_hidden):
-        f.write_bytes(b"AUDIO")
-
-    res = reconciler.reconcile_directory(input_dir)
-
-    assert res.discovered_files == 4
-    discovered_names = {c.file_name for c in repo.list_candidates()}
-    assert discovered_names == {"clip.mp3", "clip.wav", "video_audio.mp4", "stream.webm"}
-
-
-def test_reconcile_preloads_candidates_in_single_query_and_probes_in_parallel(
-    memory_db: DatabaseManager, tmp_path: Path
-) -> None:
-    """Verify CandidateReconciler preloads in one query, uses probe_durations_parallel, and batches writes."""
+    """Verify single-query preload, parallel duration probing, and single atomic batch upsert."""
     repo = CandidateRepository(memory_db)
     mock_splitter = MagicMock()
     mock_splitter.probe_durations_parallel.side_effect = (
@@ -232,10 +177,10 @@ def test_reconcile_preloads_candidates_in_single_query_and_probes_in_parallel(
     )
     reconciler = CandidateReconciler(candidate_repo=repo, splitter=mock_splitter)
 
-    input_dir = tmp_path / "audio"
-    input_dir.mkdir()
+    folder = tmp_path / "batch"
+    folder.mkdir()
     for name in ("a.mp3", "b.mp3", "c.mp3"):
-        (input_dir / name).write_bytes(b"AUDIO_BYTES")
+        (folder / name).write_bytes(b"AUDIO_BYTES")
 
     with (
         patch.object(repo, "list_candidates", wraps=repo.list_candidates) as list_spy,
@@ -248,7 +193,7 @@ def test_reconcile_preloads_candidates_in_single_query_and_probes_in_parallel(
             wraps=repo.apply_reconciliation_batch,
         ) as batch_spy,
     ):
-        res1 = reconciler.reconcile_directory(input_dir, probe_durations=True)
+        res1 = reconciler.ingest_paths([folder], probe_durations=True)
 
     assert res1.discovered_files == 3
     assert res1.new_candidates == 3
@@ -258,11 +203,95 @@ def test_reconcile_preloads_candidates_in_single_query_and_probes_in_parallel(
     assert batch_spy.call_count == 1
     mock_splitter.probe_durations_parallel.assert_called_once()
     assert len(mock_splitter.probe_durations_parallel.call_args[0][0]) == 3
-    mock_splitter.probe_duration.assert_not_called()
 
-    # Second run with durations already cached should not re-probe
+    # Re-ingesting with durations already cached should not re-probe
     mock_splitter.probe_durations_parallel.reset_mock()
-    res2 = reconciler.reconcile_directory(input_dir, probe_durations=True)
+    res2 = reconciler.ingest_paths([folder], probe_durations=True)
     assert res2.new_candidates == 0
     assert res2.updated_candidates == 0
     mock_splitter.probe_durations_parallel.assert_not_called()
+
+
+def test_ingest_paths_reingesting_missing_scanned_candidate_preserves_scanned(
+    memory_db: DatabaseManager, tmp_path: Path
+) -> None:
+    """Verify re-ingesting a MISSING previously scanned candidate restores SCANNED."""
+    repo = CandidateRepository(memory_db)
+    reconciler = CandidateReconciler(candidate_repo=repo)
+
+    audio = tmp_path / "returned.mp3"
+    audio.write_bytes(b"DATA")
+    reconciler.ingest_paths([audio])
+
+    cand = repo.get_candidate_by_path(audio)
+    assert cand is not None
+    repo.record_quick_scan(cand.id)
+    repo.mark_missing([cand.id])
+
+    reconciler.ingest_paths([audio])
+    restored = repo.get_candidate_by_path(audio)
+    assert restored is not None
+    assert restored.status == ScanCandidateStatus.SCANNED
+
+
+def test_verify_existing_candidates_marks_missing_and_restores_status(
+    memory_db: DatabaseManager, tmp_path: Path
+) -> None:
+    """Verify verify_existing_candidates marks vanished files MISSING and restores SCANNED vs PENDING."""
+    repo = CandidateRepository(memory_db)
+    reconciler = CandidateReconciler(candidate_repo=repo)
+
+    scanned_file = tmp_path / "scanned.mp3"
+    pending_file = tmp_path / "pending.mp3"
+    scanned_file.write_bytes(b"S")
+    pending_file.write_bytes(b"P")
+
+    reconciler.ingest_paths([scanned_file, pending_file])
+    c_scanned = repo.get_candidate_by_path(scanned_file)
+    c_pending = repo.get_candidate_by_path(pending_file)
+    assert c_scanned is not None and c_pending is not None
+    repo.record_quick_scan(c_scanned.id)
+
+    # Remove both files from disk
+    scanned_file.unlink()
+    pending_file.unlink()
+
+    res_missing = reconciler.verify_existing_candidates()
+    assert isinstance(res_missing, CandidateVerificationResult)
+    assert res_missing.checked_candidates == 2
+    assert res_missing.missing_candidates == 2
+    assert res_missing.restored_candidates == 0
+    assert repo.get_candidate_by_id(c_scanned.id).status == ScanCandidateStatus.MISSING
+    assert repo.get_candidate_by_id(c_pending.id).status == ScanCandidateStatus.MISSING
+
+    # Restore both files to disk
+    scanned_file.write_bytes(b"S")
+    pending_file.write_bytes(b"P")
+
+    res_restored = reconciler.verify_existing_candidates()
+    assert res_restored.checked_candidates == 2
+    assert res_restored.missing_candidates == 0
+    assert res_restored.restored_candidates == 2
+    assert repo.get_candidate_by_id(c_scanned.id).status == ScanCandidateStatus.SCANNED
+    assert repo.get_candidate_by_id(c_pending.id).status == ScanCandidateStatus.PENDING
+
+
+def test_ingest_and_verify_respect_cancellation(
+    memory_db: DatabaseManager, tmp_path: Path
+) -> None:
+    """Verify cancel_event raises CandidateReconcilerCancelledError for both operations."""
+    repo = CandidateRepository(memory_db)
+    reconciler = CandidateReconciler(candidate_repo=repo)
+
+    audio = tmp_path / "cancel.mp3"
+    audio.write_bytes(b"DATA")
+
+    cancel_event = threading.Event()
+    cancel_event.set()
+
+    with pytest.raises(CandidateReconcilerCancelledError):
+        reconciler.ingest_paths([audio], cancel_event=cancel_event)
+
+    repo.upsert_candidate(audio, "cancel.mp3", "cancel.mp3", 4)
+    with pytest.raises(CandidateReconcilerCancelledError):
+        reconciler.verify_existing_candidates(cancel_event=cancel_event)

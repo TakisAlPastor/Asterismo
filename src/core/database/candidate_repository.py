@@ -6,6 +6,7 @@ from pathlib import Path
 import sqlite3
 from typing import Sequence
 
+from src.core.config.constants import SQLITE_IN_CLAUSE_CHUNK_SIZE
 from src.core.config.models import (
     ScanCandidateRecord,
     ScanCandidateStatus,
@@ -75,6 +76,10 @@ class CandidateRepository:
             file_size_bytes = excluded.file_size_bytes,
             duration_seconds = COALESCE(excluded.duration_seconds, scan_candidates.duration_seconds),
             status = CASE
+                WHEN scan_candidates.status = 'missing' AND (
+                    scan_candidates.quick_scanned_at IS NOT NULL
+                    OR scan_candidates.long_scanned_at IS NOT NULL
+                ) THEN 'scanned'
                 WHEN scan_candidates.status = 'missing' THEN excluded.status
                 ELSE scan_candidates.status
             END,
@@ -171,14 +176,19 @@ class CandidateRepository:
         """Mark a collection of candidate IDs as missing when files are no longer on disk."""
         if not candidate_ids:
             return 0
-        placeholders = ", ".join("?" for _ in candidate_ids)
-        sql = f"""
-        UPDATE scan_candidates
-        SET status = 'missing', updated_at = datetime('now')
-        WHERE id IN ({placeholders});
-        """
-        cursor = self._db.execute(sql, tuple(candidate_ids))
-        return cursor.rowcount
+        updated = 0
+        with self._db.transaction() as conn:
+            for start in range(0, len(candidate_ids), SQLITE_IN_CLAUSE_CHUNK_SIZE):
+                chunk = candidate_ids[start : start + SQLITE_IN_CLAUSE_CHUNK_SIZE]
+                placeholders = ", ".join("?" for _ in chunk)
+                sql = f"""
+                UPDATE scan_candidates
+                SET status = 'missing', updated_at = datetime('now')
+                WHERE id IN ({placeholders});
+                """
+                cursor = conn.execute(sql, tuple(chunk))
+                updated += cursor.rowcount
+        return updated
 
     def delete_candidate(self, candidate_id: int) -> bool:
         """Delete a candidate record by ID (cascades to scan_matches)."""
@@ -190,10 +200,15 @@ class CandidateRepository:
         """Delete multiple candidate records by ID (cascades to scan_matches)."""
         if not ids:
             return 0
-        placeholders = ", ".join("?" for _ in ids)
-        sql = f"DELETE FROM scan_candidates WHERE id IN ({placeholders});"
-        cursor = self._db.execute(sql, tuple(ids))
-        return cursor.rowcount
+        deleted = 0
+        with self._db.transaction() as conn:
+            for start in range(0, len(ids), SQLITE_IN_CLAUSE_CHUNK_SIZE):
+                chunk = ids[start : start + SQLITE_IN_CLAUSE_CHUNK_SIZE]
+                placeholders = ", ".join("?" for _ in chunk)
+                sql = f"DELETE FROM scan_candidates WHERE id IN ({placeholders});"
+                cursor = conn.execute(sql, tuple(chunk))
+                deleted += cursor.rowcount
+        return deleted
 
     def delete_missing_candidates(self) -> int:
         """Delete all candidate records currently marked as missing (cascades to scan_matches)."""
@@ -201,10 +216,23 @@ class CandidateRepository:
         cursor = self._db.execute(sql)
         return cursor.rowcount
 
+    def delete_scanned_candidates(self) -> int:
+        """Delete all candidate records currently marked as scanned (cascades to scan_matches)."""
+        sql = "DELETE FROM scan_candidates WHERE status = 'scanned';"
+        cursor = self._db.execute(sql)
+        return cursor.rowcount
+
+    def delete_all_candidates(self) -> int:
+        """Delete all candidate records from the queue (cascades to scan_matches)."""
+        sql = "DELETE FROM scan_candidates;"
+        cursor = self._db.execute(sql)
+        return cursor.rowcount
+
     def apply_reconciliation_batch(
         self,
         upserts: Sequence[CandidateUpsertSpec] = (),
         restore_ids: Sequence[int] = (),
+        restore_scanned_ids: Sequence[int] = (),
         mark_missing_ids: Sequence[int] = (),
         delete_ids: Sequence[int] = (),
     ) -> CandidateReconciliationBatchResult:
@@ -227,6 +255,10 @@ class CandidateRepository:
             file_size_bytes = excluded.file_size_bytes,
             duration_seconds = COALESCE(excluded.duration_seconds, scan_candidates.duration_seconds),
             status = CASE
+                WHEN scan_candidates.status = 'missing' AND (
+                    scan_candidates.quick_scanned_at IS NOT NULL
+                    OR scan_candidates.long_scanned_at IS NOT NULL
+                ) THEN 'scanned'
                 WHEN scan_candidates.status = 'missing' THEN excluded.status
                 ELSE scan_candidates.status
             END,
@@ -235,6 +267,11 @@ class CandidateRepository:
         restore_sql = """
         UPDATE scan_candidates
         SET status = 'pending', updated_at = datetime('now')
+        WHERE id = ?;
+        """
+        restore_scanned_sql = """
+        UPDATE scan_candidates
+        SET status = 'scanned', updated_at = datetime('now')
         WHERE id = ?;
         """
         missing_marked = 0
@@ -260,23 +297,32 @@ class CandidateRepository:
             if restore_ids:
                 conn.executemany(restore_sql, [(cid,) for cid in restore_ids])
 
+            if restore_scanned_ids:
+                conn.executemany(
+                    restore_scanned_sql, [(cid,) for cid in restore_scanned_ids]
+                )
+
             if mark_missing_ids:
-                placeholders = ", ".join("?" for _ in mark_missing_ids)
-                mark_sql = f"""
-                UPDATE scan_candidates
-                SET status = 'missing', updated_at = datetime('now')
-                WHERE id IN ({placeholders});
-                """
-                cursor = conn.execute(mark_sql, tuple(mark_missing_ids))
-                missing_marked = cursor.rowcount
+                for start in range(0, len(mark_missing_ids), SQLITE_IN_CLAUSE_CHUNK_SIZE):
+                    chunk = mark_missing_ids[start : start + SQLITE_IN_CLAUSE_CHUNK_SIZE]
+                    placeholders = ", ".join("?" for _ in chunk)
+                    mark_sql = f"""
+                    UPDATE scan_candidates
+                    SET status = 'missing', updated_at = datetime('now')
+                    WHERE id IN ({placeholders});
+                    """
+                    cursor = conn.execute(mark_sql, tuple(chunk))
+                    missing_marked += cursor.rowcount
 
             if delete_ids:
-                placeholders = ", ".join("?" for _ in delete_ids)
-                delete_sql = (
-                    f"DELETE FROM scan_candidates WHERE id IN ({placeholders});"
-                )
-                cursor = conn.execute(delete_sql, tuple(delete_ids))
-                pruned = cursor.rowcount
+                for start in range(0, len(delete_ids), SQLITE_IN_CLAUSE_CHUNK_SIZE):
+                    chunk = delete_ids[start : start + SQLITE_IN_CLAUSE_CHUNK_SIZE]
+                    placeholders = ", ".join("?" for _ in chunk)
+                    delete_sql = (
+                        f"DELETE FROM scan_candidates WHERE id IN ({placeholders});"
+                    )
+                    cursor = conn.execute(delete_sql, tuple(chunk))
+                    pruned += cursor.rowcount
 
             count_row = conn.execute(
                 "SELECT COUNT(*) AS cnt FROM scan_candidates;"

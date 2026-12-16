@@ -7,10 +7,15 @@ from unittest.mock import MagicMock
 import pytest
 
 from src.core.config.constants import MEMORY_DB_TARGET
+from src.core.config.models import LibrarySourceType, LibrarySyncResult
 from src.core.database.catalog_repository import CatalogRepository
 from src.core.database.connection import DatabaseManager
 from src.core.database.migrations import ALL_MIGRATIONS, MigrationManager
-from src.core.fingerprinter.builder import FingerprintBuilderService, PklzInspectionStats
+from src.core.fingerprinter.builder import (
+    FingerprintBuilderError,
+    FingerprintBuilderService,
+    PklzInspectionStats,
+)
 from src.core.fingerprinter.catalog_service import (
     CatalogService,
     CatalogServiceCancelledError,
@@ -389,3 +394,348 @@ def test_reconcile_and_register_in_catalog_populate_track_cache(
         db2.stat().st_size,
         ["Built 1.flac", "Built 2.flac"],
     )
+
+
+def _make_stats(
+    file_path: Path,
+    *,
+    track_count: int = 3,
+    total_hashes: int = 120,
+    sha256_hash: str = "sha_stub",
+    track_names: tuple[str, ...] = ("Track A.mp3", "Track B.mp3"),
+) -> PklzInspectionStats:
+    return PklzInspectionStats(
+        file_path=file_path.resolve(),
+        track_count=track_count,
+        total_hashes=total_hashes,
+        stored_hashes=total_hashes,
+        dropped_hashes=0,
+        dropped_percent=0.0,
+        sample_rate=11025,
+        hashbits=20,
+        bucketsize=100,
+        maxtime=16384,
+        file_size_bytes=file_path.stat().st_size,
+        sha256_hash=sha256_hash,
+        track_names=track_names,
+    )
+
+
+def test_ensure_builtin_source_and_refuse_builtin_unlink(
+    memory_db: DatabaseManager, tmp_path: Path
+) -> None:
+    """Verify ensure_builtin_source registers built-in folder idempotently and unlink_source rejects it."""
+    repo = CatalogRepository(memory_db)
+    service = CatalogService(catalog_repo=repo)
+    builtin_dir = tmp_path / "databases"
+    builtin_dir.mkdir()
+
+    src1 = service.ensure_builtin_source(builtin_dir)
+    src2 = service.ensure_builtin_source(builtin_dir)
+
+    assert src1.source_path == builtin_dir.resolve()
+    assert src1.source_type == LibrarySourceType.FOLDER
+    assert src1.is_builtin is True
+    assert src2.id == src1.id
+
+    with pytest.raises(CatalogServiceError, match="built-in"):
+        service.unlink_source(builtin_dir)
+
+
+def test_add_pklz_files_zero_copy_and_enclosing_folder_prefix_parity(
+    memory_db: DatabaseManager, tmp_path: Path
+) -> None:
+    """Verify add_pklz_files links in place without copying and uses enclosing linked folder for prefix_label."""
+    repo = CatalogRepository(memory_db)
+    mock_builder = MagicMock(spec=FingerprintBuilderService)
+    mock_builder.inspect_pklz.side_effect = lambda p, **kw: _make_stats(p)
+    service = CatalogService(catalog_repo=repo, builder=mock_builder)
+
+    builtin_dir = tmp_path / "builtin"
+    builtin_dir.mkdir()
+    service.ensure_builtin_source(builtin_dir)
+
+    ext_root = tmp_path / "external_packs"
+    nested = ext_root / "80s_synth"
+    nested.mkdir(parents=True)
+    nested_pklz = nested / "mix-1.pklz"
+    nested_pklz.write_bytes(b"NESTED_PKLZ")
+
+    standalone_dir = tmp_path / "loose"
+    standalone_dir.mkdir()
+    standalone_pklz = standalone_dir / "solo-2.pklz"
+    standalone_pklz.write_bytes(b"SOLO_PKLZ")
+    not_pklz = standalone_dir / "notes.txt"
+    not_pklz.write_text("nope", encoding="utf-8")
+
+    # Link ext_root as a folder source first
+    repo.upsert_source(ext_root, LibrarySourceType.FOLDER, is_builtin=False)
+
+    res = service.add_pklz_files([nested_pklz, standalone_pklz, not_pklz])
+
+    assert isinstance(res, LibrarySyncResult)
+    assert res.new_or_updated == 2
+    assert not_pklz in res.failed_files
+    # Zero bytes copied into built-in dir
+    assert list(builtin_dir.iterdir()) == []
+
+    # Prefix for file inside linked folder matches enclosing folder relative prefix
+    nested_entry = repo.get_by_path(nested_pklz)
+    assert nested_entry is not None
+    assert nested_entry.prefix_label == "80s_synth/mix"
+    assert nested_entry.batch_index == 1
+    # Should NOT create redundant standalone FILE source for file covered by folder source
+    assert repo.get_source_by_path(nested_pklz) is None
+
+    # Standalone file registers as FILE source
+    standalone_source = repo.get_source_by_path(standalone_pklz)
+    assert standalone_source is not None
+    assert standalone_source.source_type == LibrarySourceType.FILE
+    assert repo.get_track_cache(standalone_pklz) is not None
+
+
+def test_link_folder_prunes_hidden_dirs_and_unlink_preserves_disk_and_shared_entries(
+    memory_db: DatabaseManager, tmp_path: Path
+) -> None:
+    """Verify link_folder prunes .-dirs and unlink_source preserves disk files and entries covered by other sources."""
+    repo = CatalogRepository(memory_db)
+    mock_builder = MagicMock(spec=FingerprintBuilderService)
+    mock_builder.inspect_pklz.side_effect = lambda p, **kw: _make_stats(p)
+    service = CatalogService(catalog_repo=repo, builder=mock_builder)
+
+    folder = tmp_path / "linked_drive"
+    sub = folder / "sub"
+    hidden = folder / ".hidden_cache"
+    sub.mkdir(parents=True)
+    hidden.mkdir(parents=True)
+
+    f_main = folder / "alpha-1.pklz"
+    f_sub = sub / "beta-1.pklz"
+    f_hidden = hidden / "secret.pklz"
+    for f in (f_main, f_sub, f_hidden):
+        f.write_bytes(b"PKLZ_DATA")
+
+    # Also register sub/beta-1.pklz as an independent standalone file source
+    repo.upsert_source(f_sub, LibrarySourceType.FILE, is_builtin=False)
+
+    res = service.link_folder(folder)
+    assert res.discovered_files == 2
+    assert res.new_or_updated == 2
+    assert repo.get_by_path(f_main) is not None
+    assert repo.get_by_path(f_sub) is not None
+    assert repo.get_by_path(f_hidden) is None
+
+    # Unlinking folder removes f_main from catalog, keeps f_sub (covered by standalone FILE source),
+    # and never deletes physical files from disk.
+    removed = service.unlink_source(folder, remove_entries=True)
+    assert removed == 1
+    assert repo.get_by_path(f_main) is None
+    assert repo.get_by_path(f_sub) is not None
+    assert f_main.is_file()
+    assert f_sub.is_file()
+
+
+def test_sync_all_sources_preserves_offline_isolates_corrupt_and_reports_availability(
+    memory_db: DatabaseManager, tmp_path: Path
+) -> None:
+    """Verify sync_all_sources never auto-prunes offline entries, isolates corrupt archives, and returns availability."""
+    repo = CatalogRepository(memory_db)
+
+    builtin_dir = tmp_path / "builtin"
+    builtin_dir.mkdir()
+    good_db = builtin_dir / "good-1.pklz"
+    corrupt_db = builtin_dir / "corrupt-1.pklz"
+    good_db.write_bytes(b"GOOD_BYTES")
+    corrupt_db.write_bytes(b"CORRUPT_BYTES")
+
+    offline_dir = tmp_path / "disconnected_usb"
+    offline_dir.mkdir()
+    offline_db = offline_dir / "usb_pack-1.pklz"
+    offline_db.write_bytes(b"USB_BYTES")
+
+    def fake_inspect(path: Path, **kw) -> PklzInspectionStats:
+        if path.name == "corrupt-1.pklz":
+            raise FingerprintBuilderError("corrupt gzip header")
+        return _make_stats(path, track_names=("Offline Song.mp3",))
+
+    mock_builder = MagicMock(spec=FingerprintBuilderService)
+    mock_builder.inspect_pklz.side_effect = fake_inspect
+    service = CatalogService(catalog_repo=repo, builder=mock_builder)
+
+    service.ensure_builtin_source(builtin_dir)
+    service.link_folder(offline_dir)
+
+    # Disconnect the USB drive (delete file and folder)
+    offline_db.unlink()
+    offline_dir.rmdir()
+
+    res = service.sync_all_sources(builtin_dir)
+    assert corrupt_db.resolve() in res.failed_files
+    assert repo.get_by_path(good_db) is not None
+    # Offline entry is preserved in SQLite (not pruned!)
+    assert repo.get_by_path(offline_db) is not None
+    assert res.offline_entries == 1
+    assert res.availability_map[good_db.resolve()] is True
+    assert res.availability_map[offline_db.resolve()] is False
+
+    # Offline cached track names remain readable when allow_offline=True
+    assert service.get_cached_database_track_names(offline_db, allow_offline=False) is None
+    assert service.get_cached_database_track_names(offline_db, allow_offline=True) == [
+        "Offline Song.mp3"
+    ]
+
+
+def test_remove_entry_deletes_catalog_and_standalone_file_source_only(
+    memory_db: DatabaseManager, tmp_path: Path
+) -> None:
+    """Verify remove_entry removes metadata and standalone file source without touching disk."""
+    repo = CatalogRepository(memory_db)
+    mock_builder = MagicMock(spec=FingerprintBuilderService)
+    mock_builder.inspect_pklz.side_effect = lambda p, **kw: _make_stats(p)
+    service = CatalogService(catalog_repo=repo, builder=mock_builder)
+
+    f = tmp_path / "standalone-1.pklz"
+    f.write_bytes(b"PKLZ")
+    service.add_pklz_files([f])
+    assert repo.get_by_path(f) is not None
+    assert repo.get_source_by_path(f) is not None
+
+    removed = service.remove_entry(f)
+    assert removed is True
+    assert repo.get_by_path(f) is None
+    assert repo.get_source_by_path(f) is None
+    assert f.is_file()
+
+
+def test_mutation_gate_is_non_blocking_and_reacquirable(memory_db: DatabaseManager) -> None:
+    """Verify try_acquire_mutation rejects overlapping callers without blocking and releases cleanly."""
+    service = CatalogService(catalog_repo=CatalogRepository(memory_db))
+
+    assert service.try_acquire_mutation() is True
+    assert service.try_acquire_mutation() is False
+    service.release_mutation()
+    assert service.try_acquire_mutation() is True
+    service.release_mutation()
+
+
+def test_copy_to_library_handles_collision_atomically_and_replaces_standalone_source(
+    memory_db: DatabaseManager, tmp_path: Path
+) -> None:
+    """Verify copy_to_library handles name collisions via .tmp+os.replace, replaces standalone file link, and preserves disk source."""
+    repo = CatalogRepository(memory_db)
+    mock_builder = MagicMock(spec=FingerprintBuilderService)
+    mock_builder.inspect_pklz.side_effect = lambda p, **kw: _make_stats(
+        p, track_names=("Copied Track.mp3",)
+    )
+    service = CatalogService(catalog_repo=repo, builder=mock_builder)
+
+    builtin_dir = tmp_path / "builtin"
+    builtin_dir.mkdir()
+    service.ensure_builtin_source(builtin_dir)
+    # Pre-existing collision in built-in library
+    existing_in_builtin = builtin_dir / "pack-1.pklz"
+    existing_in_builtin.write_bytes(b"EXISTING_BUILTIN_DATA")
+
+    ext_dir = tmp_path / "external"
+    ext_dir.mkdir()
+    ext_file = ext_dir / "pack-1.pklz"
+    ext_file.write_bytes(b"EXTERNAL_ARCHIVE_PAYLOAD")
+
+    service.add_pklz_files([ext_file])
+    assert repo.get_source_by_path(ext_file) is not None
+    assert repo.get_by_path(ext_file) is not None
+
+    copied_entry = service.copy_to_library(ext_file, builtin_dir)
+
+    expected_dest = (builtin_dir / "pack-1_2.pklz").resolve()
+    assert copied_entry.file_path == expected_dest
+    assert expected_dest.read_bytes() == b"EXTERNAL_ARCHIVE_PAYLOAD"
+    assert existing_in_builtin.read_bytes() == b"EXISTING_BUILTIN_DATA"
+    # No leftover .tmp files
+    assert not list(builtin_dir.glob("*.tmp"))
+    # Track cache populated for the new built-in copy
+    assert repo.get_track_cache(expected_dest) == (
+        len(b"EXTERNAL_ARCHIVE_PAYLOAD"),
+        ["Copied Track.mp3"],
+    )
+    # Standalone external file source AND old pklz_catalog row deleted atomically
+    assert repo.get_source_by_path(ext_file) is None
+    assert repo.get_by_path(ext_file) is None
+    # Original external file on disk remains untouched
+    assert ext_file.is_file()
+    assert ext_file.read_bytes() == b"EXTERNAL_ARCHIVE_PAYLOAD"
+
+
+def test_copy_to_library_preserves_folder_linked_entry_and_rejects_already_builtin(
+    memory_db: DatabaseManager, tmp_path: Path
+) -> None:
+    """Verify folder-linked entries coexist after copy and files already inside builtin_db_dir are rejected."""
+    repo = CatalogRepository(memory_db)
+    mock_builder = MagicMock(spec=FingerprintBuilderService)
+    mock_builder.inspect_pklz.side_effect = lambda p, **kw: _make_stats(p)
+    service = CatalogService(catalog_repo=repo, builder=mock_builder)
+
+    builtin_dir = tmp_path / "builtin"
+    builtin_dir.mkdir()
+    service.ensure_builtin_source(builtin_dir)
+
+    # Reject file already inside builtin_db_dir
+    already_inside = builtin_dir / "local-1.pklz"
+    already_inside.write_bytes(b"LOCAL")
+    with pytest.raises(CatalogServiceError, match="already inside"):
+        service.copy_to_library(already_inside, builtin_dir)
+
+    # Folder-linked external entry coexists after copy
+    ext_folder = tmp_path / "ext_folder"
+    ext_folder.mkdir()
+    folder_file = ext_folder / "album-1.pklz"
+    folder_file.write_bytes(b"ALBUM_DATA")
+    service.link_folder(ext_folder)
+
+    copied = service.copy_to_library(folder_file, builtin_dir)
+    assert copied.file_path == (builtin_dir / "album-1.pklz").resolve()
+    assert repo.get_by_path(folder_file) is not None
+    assert repo.get_by_path(copied.file_path) is not None
+    assert folder_file.is_file()
+
+
+def test_copy_to_library_cleans_up_tmp_on_cancellation_and_io_error(
+    memory_db: DatabaseManager, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify cancelled or failing copy removes partial .tmp files and leaves catalog unmodified."""
+    import os
+
+    repo = CatalogRepository(memory_db)
+    mock_builder = MagicMock(spec=FingerprintBuilderService)
+    mock_builder.inspect_pklz.side_effect = lambda p, **kw: _make_stats(p)
+    service = CatalogService(catalog_repo=repo, builder=mock_builder)
+
+    builtin_dir = tmp_path / "builtin"
+    builtin_dir.mkdir()
+    service.ensure_builtin_source(builtin_dir)
+
+    ext_file = tmp_path / "big-1.pklz"
+    ext_file.write_bytes(b"X" * 1024)
+    service.add_pklz_files([ext_file])
+
+    # Cancellation before/during copy
+    cancel_event = threading.Event()
+    cancel_event.set()
+    with pytest.raises(CatalogServiceCancelledError):
+        service.copy_to_library(ext_file, builtin_dir, cancel_event=cancel_event)
+
+    assert list(builtin_dir.iterdir()) == []
+    assert repo.get_by_path(ext_file) is not None
+    assert repo.get_source_by_path(ext_file) is not None
+
+    # Simulated I/O error during os.replace
+    def fail_replace(src, dst):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(os, "replace", fail_replace)
+    with pytest.raises(CatalogServiceError, match="disk full"):
+        service.copy_to_library(ext_file, builtin_dir)
+
+    assert not list(builtin_dir.glob("*.tmp"))
+    assert repo.get_by_path(ext_file) is not None
+    assert repo.get_source_by_path(ext_file) is not None
