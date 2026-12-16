@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from dataclasses import replace
 from pathlib import Path
-from PySide6.QtCore import Qt, Signal, Slot
+from PySide6.QtCore import Qt, QUrl, Signal, Slot
+from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -193,20 +194,17 @@ class SettingsView(QWidget):
         paths_grid.setHorizontalSpacing(10)
         paths_grid.setVerticalSpacing(8)
 
-        self._input_dir_edit = self._create_path_row(
-            "Input Audio", 0, paths_grid, paths_panel
-        )
         self._db_dir_edit = self._create_path_row(
-            "Fingerprint Catalog (.pklz)", 1, paths_grid, paths_panel
-        )
-        self._output_dir_edit = self._create_path_row(
-            "Exported Reports", 2, paths_grid, paths_panel
-        )
-        self._logs_dir_edit = self._create_path_row(
-            "Application Logs", 3, paths_grid, paths_panel
+            ui_strings.SETTINGS_PATH_BUILTIN_DB, 0, paths_grid, paths_panel
         )
         self._archive_dir_edit = self._create_path_row(
-            "Harvested Audio Archive", 4, paths_grid, paths_panel
+            ui_strings.SETTINGS_PATH_ARCHIVE, 1, paths_grid, paths_panel
+        )
+        self._output_dir_edit = self._create_path_row(
+            ui_strings.SETTINGS_PATH_OUTPUT, 2, paths_grid, paths_panel
+        )
+        self._logs_dir_edit = self._create_path_row(
+            ui_strings.SETTINGS_PATH_LOGS, 3, paths_grid, paths_panel
         )
 
         paths_layout.addLayout(paths_grid)
@@ -337,9 +335,14 @@ class SettingsView(QWidget):
         edit = QLineEdit(parent)
         grid.addWidget(edit, row, 1)
 
-        browse_btn = QPushButton("Browse...", parent)
+        browse_btn = QPushButton(ui_strings.SETTINGS_BTN_BROWSE, parent)
         browse_btn.clicked.connect(lambda: self._browse_folder(edit))
         grid.addWidget(browse_btn, row, 2)
+
+        open_btn = QPushButton(ui_strings.SETTINGS_BTN_OPEN, parent)
+        open_btn.setProperty("class", "ghost")
+        open_btn.clicked.connect(lambda: self._open_folder(edit))
+        grid.addWidget(open_btn, row, 3)
         return edit
 
     def _create_secret_row(self, label_text: str, row: int, grid: QGridLayout, parent: QWidget) -> QLineEdit:
@@ -358,6 +361,17 @@ class SettingsView(QWidget):
             self, "Select Directory", target_edit.text())
         if chosen:
             target_edit.setText(chosen)
+
+    def _open_folder(self, target_edit: QLineEdit) -> None:
+        raw_path = target_edit.text().strip()
+        if not raw_path:
+            return
+        folder = Path(raw_path)
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
 
     def _toggle_echo(self, edit: QLineEdit, button: QPushButton) -> None:
         if edit.echoMode() == QLineEdit.EchoMode.Password:
@@ -396,11 +410,9 @@ class SettingsView(QWidget):
         settings = self._settings_repo.load()
         secrets = self._secrets_store.load()
 
-        self._input_dir_edit.setText(str(settings.paths.input_dir))
         self._db_dir_edit.setText(str(settings.paths.db_dir))
         self._output_dir_edit.setText(str(settings.paths.output_dir))
         self._logs_dir_edit.setText(str(settings.paths.logs_dir))
-
         self._archive_dir_edit.setText(str(settings.paths.archive_dir))
 
         self._theme_combo.setCurrentText(settings.theme.value)
@@ -422,7 +434,6 @@ class SettingsView(QWidget):
         """Collect form values, validate, and persist to SQLite and .secrets.json."""
         current = self._settings_repo.load()
         paths = WorkspacePaths(
-            input_dir=Path(self._input_dir_edit.text().strip()),
             db_dir=Path(self._db_dir_edit.text().strip()),
             output_dir=Path(self._output_dir_edit.text().strip()),
             logs_dir=Path(self._logs_dir_edit.text().strip()),
@@ -470,11 +481,9 @@ class SettingsView(QWidget):
     def reset_defaults(self) -> None:
         """Reset inputs to standard base_dir defaults."""
         defaults = AppSettings.default(self._base_dir)
-        self._input_dir_edit.setText(str(defaults.paths.input_dir))
         self._db_dir_edit.setText(str(defaults.paths.db_dir))
         self._output_dir_edit.setText(str(defaults.paths.output_dir))
         self._logs_dir_edit.setText(str(defaults.paths.logs_dir))
-
         self._archive_dir_edit.setText(str(defaults.paths.archive_dir))
 
         self._theme_combo.setCurrentText(defaults.theme.value)

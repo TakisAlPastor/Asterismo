@@ -113,10 +113,23 @@ SCANNER_BTN_START = "Start Scan"
 SCANNER_BTN_CANCEL = "Cancel"
 SCANNER_BTN_SELECT_ALL = "Select All"
 SCANNER_BTN_SELECT_UNSCANNED = "Select Unscanned"
+SCANNER_BTN_ADD_FILES = "+ Add Files"
+SCANNER_BTN_ADD_FILES_DIALOG = "+ Add Files..."
+SCANNER_BTN_ADD_FOLDER = "+ Add Folder"
+SCANNER_BTN_ADD_FOLDER_DIALOG = "+ Add Folder..."
+SCANNER_BTN_CLEAR_MENU = "Clear"
+SCANNER_ACTION_REMOVE_SELECTED = "Remove Selected"
+SCANNER_ACTION_CLEAR_SCANNED = "Clear Scanned"
+SCANNER_ACTION_CLEAR_MISSING = "Clear Missing"
+SCANNER_ACTION_CLEAR_ALL = "Clear All"
 SCANNER_BTN_REFRESH_FILES = "Refresh Files"
 SCANNER_BTN_PURGE_MISSING = "Purge Missing"
-SCANNER_BTN_DB_ALL = "Select All"
-SCANNER_BTN_DB_NONE = "Deselect All"
+SCANNER_BTN_DB_ADD = "+ Add"
+SCANNER_ACTION_ADD_PKLZ = "Add .pklz Files..."
+SCANNER_ACTION_LINK_FOLDER = "Link Folder..."
+SCANNER_BTN_DB_ALL = "All"
+SCANNER_BTN_DB_NONE = "None"
+SCANNER_BTN_DB_SYNC = "Sync"
 SCANNER_BTN_DB_REFRESH = "Refresh"
 
 SCANNER_SECTION_CANDIDATES = "Candidate Queue"
@@ -132,17 +145,51 @@ SCANNER_CB_AUDIOTAG = "AudioTag"
 SCANNER_CB_EARLY_STOP = "Early stop on high-confidence match"
 SCANNER_CB_ALLOW_CLOUD_LONG = "Allow cloud engines during Long Scan"
 
+SCANNER_EMPTY_CANDIDATES_TITLE = "Drop audio files or folders here"
+SCANNER_EMPTY_CANDIDATES_HINT = (
+    "Supports MP3, WAV, FLAC, OGG, M4A, Opus, MP4, and WebM. "
+    "Files stay in place — nothing is copied or deleted."
+)
 SCANNER_EMPTY_CANDIDATES = (
-    "No candidate audio files found in your input folder. "
-    "Drop unknown snippets into the input directory and click Refresh Files."
+    "No candidate audio files queued. Drop audio snippets here or click + Add Files."
 )
 SCANNER_EMPTY_MATCHES = (
     "Select a scanned candidate to inspect engine hits, timecode offsets, and confidence."
 )
+SCANNER_EMPTY_DBS_TITLE = "No .pklz databases linked"
+SCANNER_EMPTY_DBS_HINT = (
+    "Drop .pklz files or link a folder to arm local acoustic fingerprint matching."
+)
 SCANNER_EMPTY_DBS = (
-    "No .pklz databases available. Build one in Media Harvester or check Database Catalog."
+    "No .pklz databases available. Add .pklz files, link a folder, or build one in Media Harvester."
 )
 
+SCANNER_DIALOG_ADD_FILES_TITLE = "Add Audio Candidates"
+SCANNER_DIALOG_ADD_FOLDER_TITLE = "Add Audio Folder"
+SCANNER_DIALOG_ADD_PKLZ_TITLE = "Add .pklz Databases"
+SCANNER_DIALOG_LINK_FOLDER_TITLE = "Link .pklz Library Folder"
+SCANNER_DIALOG_EXPORT_TITLE = "Export Scan Report"
+SCANNER_DIALOG_MIXED_DROP_TITLE = "Mixed Folder Dropped"
+SCANNER_DIALOG_MIXED_DROP_BODY = (
+    "The dropped folder contains both audio files and .pklz databases. "
+    "How would you like to import it?"
+)
+SCANNER_MIXED_DROP_ADD_AUDIO = "Add Audio"
+SCANNER_MIXED_DROP_LINK_PKLZ = "Link .pklz"
+SCANNER_MIXED_DROP_BOTH = "Both"
+SCANNER_MIXED_DROP_CANCEL = "Cancel"
+
+SCANNER_DROP_UNSUPPORTED_FMT = "Ignored {count} unsupported item(s) dropped onto Scanner."
+SCANNER_DB_OFFLINE_PREFIX = "[Offline]"
+SCANNER_CONFIRM_CLEAR_ALL_TITLE = "Clear Candidate Queue"
+SCANNER_CONFIRM_CLEAR_ALL_BODY = (
+    "Remove all candidates and their scan match history from the queue? "
+    "Audio files on disk will not be deleted."
+)
+SCANNER_CANDIDATES_ADDED_FMT = "Added {added} candidate(s) ({total} total in queue)."
+SCANNER_CANDIDATES_VERIFIED_FMT = (
+    "Verified {total} candidate(s) ({missing} missing on disk)."
+)
 SCANNER_RECONCILING_CANDIDATES = "Reconciling candidate files..."
 SCANNER_INGESTING_CANDIDATES = "Adding audio candidates..."
 SCANNER_VERIFYING_CANDIDATES = "Verifying candidate files..."
@@ -165,6 +212,7 @@ HARVESTER_BTN_CLEAR = "Clear Queue"
 HARVESTER_SECTION_QUEUE = "Harvest Queue"
 HARVESTER_URL_PLACEHOLDER = "Paste YouTube, SoundCloud, or web directory URL..."
 HARVESTER_PREFIX_PLACEHOLDER = "Database prefix (e.g. euro_80s_radio)"
+HARVESTER_DISK_FOLDER_PLACEHOLDER = "Choose an audio folder to split and compile..."
 HARVESTER_EMPTY_QUEUE = (
     "Queue is empty. Paste a channel, playlist, or archive URL above, or import a .txt list."
 )
@@ -175,38 +223,63 @@ HARVESTER_EMPTY_QUEUE = (
 CATALOG_TITLE = "Database Catalog"
 CATALOG_BTN_BROWSE = "Browse..."
 CATALOG_BTN_RECONCILE = "Reconcile Disk"
+CATALOG_BTN_SYNC_ALL = "Sync All"
+CATALOG_BTN_ADD_PKLZ = "+ Add .pklz..."
+CATALOG_BTN_LINK_FOLDER = "+ Link Folder..."
 CATALOG_BTN_CLEAN_MISSING = "Clean Missing"
+CATALOG_SOURCES_LABEL = "Library Sources"
+CATALOG_SOURCE_BUILTIN = "Built-in Library"
+CATALOG_SOURCE_OPEN_TOOLTIP = "Open folder in file manager"
+CATALOG_SOURCE_UNLINK_TOOLTIP = "Unlink folder from catalog (files on disk stay untouched)"
 CATALOG_METRIC_DBS = "Databases"
 CATALOG_METRIC_TRACKS = "Total Tracks"
-CATALOG_METRIC_MISSING = "Missing on Disk"
+CATALOG_METRIC_MISSING = "Offline / Missing"
 CATALOG_METRIC_SIZE = "Total Size"
 CATALOG_SECTION_DATABASES = "Compiled .pklz Archives"
 CATALOG_SECTION_TRACKS = "Track Inspector"
 CATALOG_SEARCH_PLACEHOLDER = "Filter tracks in selected database..."
+CATALOG_EMPTY_DBS_TITLE = "No .pklz databases in your library"
+CATALOG_EMPTY_DBS_HINT = (
+    "Drop .pklz files or folders here, add existing files in place, or compile one in Media Harvester."
+)
 CATALOG_EMPTY_TRACKS = "Select a .pklz database on the left to inspect its registered tracks."
 CATALOG_LOADING_TRACKS = "Loading tracks..."
 CATALOG_TRACKS_COUNT_FMT = "Registered Tracks: {count:,}"
+CATALOG_TRACKS_OFFLINE_BADGE = "Cached (Offline)"
 CATALOG_TRACKS_ERROR_FMT = "Error loading tracks: {error}"
 CATALOG_TRACKS_FILE_NOT_FOUND = "Error: Database file not found on disk."
+CATALOG_CTX_REMOVE = "Remove from Catalog"
+CATALOG_CTX_COPY_BUILTIN = "Copy to Built-in Library"
+CATALOG_CTX_REVEAL = "Reveal in File Manager"
 CATALOG_SYNCING_ALL = "Synchronizing linked .pklz libraries..."
 CATALOG_ADDING_FILES = "Linking .pklz files..."
 CATALOG_LINKING_FOLDER_FMT = "Linking folder '{folder}'..."
+CATALOG_SYNC_COMPLETE_FMT = (
+    "Library synced: {indexed} indexed, {skipped} unchanged, {offline} offline."
+)
 CATALOG_SYNC_CANCELLED = "Library sync cancelled."
 CATALOG_COPYING_FMT = "Copying '{name}' to Built-in Library..."
+CATALOG_COPY_COMPLETE_FMT = "Copied '{name}' into Built-in Library."
 CATALOG_COPY_CANCELLED = "Copy to Built-in Library cancelled."
 CATALOG_MUTATION_BUSY = "Another library operation is already in progress. Please wait."
+CATALOG_DROP_UNSUPPORTED_FMT = "Ignored {count} non-.pklz item(s) dropped onto Database Catalog."
 
 # ---------------------------------------------------------------------------
 # Settings View
 # ---------------------------------------------------------------------------
 SETTINGS_TITLE = "Settings"
 SETTINGS_SECTION_GENERAL = "Appearance & Scan Defaults"
-SETTINGS_SECTION_PATHS = "Workspace Directories"
+SETTINGS_SECTION_PATHS = "Storage & Output Locations"
 SETTINGS_SECTION_SECRETS = "Cloud Recognition & Notifications"
 SETTINGS_SECTION_DIAGNOSTICS = "External Binaries"
+SETTINGS_PATH_BUILTIN_DB = "Built-in Library (.pklz):"
+SETTINGS_PATH_ARCHIVE = "Harvested Audio Archive:"
+SETTINGS_PATH_OUTPUT = "Default Export Folder:"
+SETTINGS_PATH_LOGS = "Application Logs:"
 SETTINGS_BTN_SAVE = "Save Settings"
 SETTINGS_BTN_RESET = "Reset to Defaults"
 SETTINGS_BTN_BROWSE = "Browse..."
+SETTINGS_BTN_OPEN = "Open"
 SETTINGS_BTN_SHOW = "Show"
 SETTINGS_BTN_HIDE = "Hide"
 SETTINGS_BTN_TEST_WEBHOOK = "Test Webhook"

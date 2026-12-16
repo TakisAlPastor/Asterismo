@@ -233,6 +233,7 @@ class MainWindow(QMainWindow):
                 secrets_store=self._secrets_store,
                 process_runner=self._process_runner,
                 binary_locator=self._binary_locator,
+                catalog_service=self._catalog_service,
                 parent=self._view_stack,
             )
             self._scanner_placeholder = None
@@ -475,6 +476,9 @@ class MainWindow(QMainWindow):
                 self._catalog_view.catalog_updated.connect(
                     self._scanner_view.reload_databases
                 )
+                self._scanner_view.catalog_updated.connect(
+                    self._catalog_view.refresh_catalog
+                )
             if self._harvester_view is not None:
                 self._harvester_view.catalog_updated.connect(
                     self._catalog_view.refresh_catalog
@@ -541,10 +545,13 @@ class MainWindow(QMainWindow):
             and self._doctor_service.binary_locator is not self._binary_locator
         ):
             self._doctor_service.binary_locator.bin_dir = settings.paths.bin_dir
+        if self._catalog_service is not None:
+            self._catalog_service.ensure_builtin_source(settings.paths.db_dir)
         if self._catalog_view is not None:
-            self._catalog_view.set_archive_dir(settings.paths.db_dir)
+            self._catalog_view.apply_theme(settings.theme)
             self._catalog_view.refresh_catalog()
         if self._scanner_view is not None:
+            self._scanner_view.apply_theme(settings.theme)
             self._scanner_view.reload_databases()
         self.refresh_missing_binary_banner()
         self._status_bar.showMessage(ui_strings.SHELL_STATUS_SETTINGS_SAVED, 3000)

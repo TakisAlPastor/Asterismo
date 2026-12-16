@@ -1,14 +1,25 @@
-"""Multi-Engine Scanner View for candidate selection, target database filtering, and local acoustic identification."""
+"""Multi-Engine Scanner View for explicit candidate queue, linked .pklz selection, and acoustic scanning."""
 from __future__ import annotations
 
+from collections.abc import Sequence
+from datetime import datetime
 import logging
 from pathlib import Path
 import time
 from PySide6.QtCore import QEvent, QObject, QPoint, Qt, QThread, Signal, Slot
-from PySide6.QtGui import QColor, QKeyEvent
+from PySide6.QtGui import (
+    QColor,
+    QDragEnterEvent,
+    QDragLeaveEvent,
+    QDropEvent,
+    QKeyEvent,
+    QKeySequence,
+    QShortcut,
+)
 from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
+    QFileDialog,
     QFrame,
     QHBoxLayout,
     QHeaderView,
@@ -18,8 +29,8 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QProgressBar,
     QPushButton,
-    QRadioButton,
     QSplitter,
+    QStackedWidget,
     QTableWidget,
     QTableWidgetItem,
     QTreeWidget,
@@ -29,6 +40,7 @@ from PySide6.QtWidgets import (
 )
 
 from src.core.config.constants import (
+    AUDIO_EXTENSIONS_SUPPORTED,
     ENGINE_NAME_ACOUSTID,
     ENGINE_NAME_AUDIOTAG,
     ENGINE_NAME_AUDFPRINT,
@@ -38,51 +50,59 @@ from src.core.config.constants import (
     REPORT_FORMAT_CSV,
     REPORT_FORMAT_JSON,
     REPORT_FORMAT_MD,
+    WORKER_SHUTDOWN_TIMEOUT_MS,
 )
 from src.core.config.models import (
+    LibrarySyncResult,
     MatchOptions,
     PklzCatalogEntry,
     ScanCandidateRecord,
     ScanCandidateStatus,
     ScanMatchRecord,
     ScanMode,
+    ThemeMode,
 )
 from src.core.config.secrets_store import SecretsStore
 from src.core.database.candidate_repository import CandidateRepository
 from src.core.database.catalog_repository import CatalogRepository
 from src.core.database.settings_repository import SettingsRepository
+from src.core.fingerprinter.catalog_service import CatalogService
 from src.core.matcher.adapters.acoustid_adapter import AcoustIDAdapter
 from src.core.matcher.adapters.audiotag_adapter import AudioTagAdapter
 from src.core.matcher.adapters.base import RecognitionEngine
 from src.core.matcher.adapters.shazam_adapter import ShazamAdapter
-from src.core.matcher.candidate_reconciler import CandidateReconciler
+from src.core.matcher.candidate_reconciler import (
+    CandidateIngestionResult,
+    CandidateReconciler,
+    CandidateVerificationResult,
+)
+from src.core.matcher.drop_classifier import classify_dropped_paths
 from src.core.matcher.local_matcher import LocalMatcherService
 from src.core.matcher.multi_matcher import MultiEngineMatcherService
 from src.core.notifications import DiscordWebhookService, ReportExporterService
 from src.core.process.binary_locator import BinaryLocator
 from src.core.process.env_utils import extract_crossplatform_filename
 from src.core.process.runner import SilentProcessRunner
-from src.core.config.constants import WORKER_SHUTDOWN_TIMEOUT_MS
+from src.ui import icons
+from src.ui import strings as ui_strings
 from src.ui.theme import (
-    CARD_BORDER_RADIUS,
-    FONT_SIZE_BODY,
-    FONT_SIZE_HEADER,
-    FONT_SIZE_SMALL,
-    FONT_SIZE_SUBHEADER,
-    FONT_SIZE_TITLE,
     LAYOUT_MARGIN_SMALL,
     LAYOUT_MARGIN_STD,
     LAYOUT_SPACING_SMALL,
     LAYOUT_SPACING_STD,
+    get_palette,
 )
-from src.ui import strings as ui_strings
-from src.ui.workers.candidate_worker import CandidateReconcileWorker
+from src.ui.workers.candidate_worker import (
+    CandidateIngestWorker,
+    CandidateVerifyWorker,
+)
+from src.ui.workers.catalog_worker import CatalogSyncMode, CatalogSyncWorker
 from src.ui.workers.lifecycle import (
     finalize_finished_qthread,
     is_thread_running,
     shutdown_qthread,
 )
-from src.ui.workers.matcher_worker import LocalMatcherWorker, MatcherWorker
+from src.ui.workers.matcher_worker import MatcherWorker
 
 logger = logging.getLogger(__name__)
 
@@ -95,10 +115,28 @@ def _format_duration(seconds: float | None) -> str:
     return f"{m:02d}:{s:02d}"
 
 
+def _set_drag_active(widget: QWidget, active: bool) -> None:
+    """Update dynamic QSS dragActive property and re-polish cleanly."""
+    if widget.property("dragActive") == active:
+        return
+    widget.setProperty("dragActive", active)
+    style = widget.style()
+    if style is not None:
+        style.unpolish(widget)
+        style.polish(widget)
+
+
+def _audio_file_filter() -> str:
+    """Build native file dialog filter string from AUDIO_EXTENSIONS_SUPPORTED."""
+    patterns = " ".join(f"*{ext}" for ext in sorted(AUDIO_EXTENSIONS_SUPPORTED))
+    return f"Audio & Media Files ({patterns});;All Files (*)"
+
+
 class ScannerView(QWidget):
-    """View managing candidate audio selection, target database filtering, and multi-engine identification scans (US-3.2, US-4.2)."""
+    """View managing explicit candidate queue, linked target databases, and multi-engine scanning."""
 
     log_requested = Signal(str)
+    catalog_updated = Signal()
 
     def __init__(
         self,
@@ -110,11 +148,13 @@ class ScannerView(QWidget):
         secrets_store: SecretsStore | None = None,
         process_runner: SilentProcessRunner | None = None,
         binary_locator: BinaryLocator | None = None,
+        catalog_service: CatalogService | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self._candidate_repo = candidate_repo
         self._catalog_repo = catalog_repo
+        self._catalog_service = catalog_service
         self._matcher_service = matcher_service
         self._reconciler = reconciler
         self._settings_repo = settings_repo
@@ -122,27 +162,51 @@ class ScannerView(QWidget):
         self._process_runner = process_runner
         self._binary_locator = binary_locator
         self._multi_matcher: MultiEngineMatcherService | None = (
-            matcher_service if isinstance(
-                matcher_service, MultiEngineMatcherService) else None
+            matcher_service
+            if isinstance(matcher_service, MultiEngineMatcherService)
+            else None
         )
+
+        settings = self._settings_repo.load() if self._settings_repo else None
+        self._theme: ThemeMode = settings.theme if settings else ThemeMode.DARK
 
         self._candidates: list[ScanCandidateRecord] = []
         self._match_counts: dict[int, int] = {}
         self._catalog_entries: list[PklzCatalogEntry] = []
+        self._db_availability_cache: dict[Path, bool] = {}
+        self._user_db_check_states: dict[Path, bool] = {}
+
+        # Worker slot 1: Scan matcher
         self._worker_thread: QThread | None = None
         self._worker: MatcherWorker | None = None
-        self._reconcile_thread: QThread | None = None
-        self._reconcile_worker: CandidateReconcileWorker | None = None
+
+        # Worker slot 2: Candidate verify / ingest
+        self._cand_thread: QThread | None = None
+        self._cand_worker: CandidateVerifyWorker | CandidateIngestWorker | None = None
+        self._pending_ingest_paths: list[Path] = []
+
+        # Worker slot 3: Catalog sync / add / link / availability probe
+        self._catalog_thread: QThread | None = None
+        self._catalog_worker: CatalogSyncWorker | None = None
+        self._pending_catalog_ops: list[
+            tuple[CatalogSyncMode, tuple[Path, ...], Path | None]
+        ] = []
+
         self._shutting_down: bool = False
 
+        self.setAcceptDrops(True)
         self._init_ui()
-        settings = self._settings_repo.load() if self._settings_repo else None
+        self._init_shortcuts()
+        self.apply_theme(self._theme)
+
         if settings:
             self.set_scan_mode(settings.scan_mode)
             self._cb_allow_cloud_long_scan.setChecked(settings.allow_cloud_long_scan)
-        self.reload_databases()
+
+        self.reload_databases(probe_availability=True)
         self.refresh_candidates_from_db()
-        self.start_candidate_reconciliation()
+        if self._candidates:
+            self.start_candidate_verification()
         self.refresh_credential_status()
 
     def showEvent(self, event: QEvent) -> None:
@@ -150,8 +214,22 @@ class ScannerView(QWidget):
         super().showEvent(event)
         self.refresh_credential_status()
 
+    # --------------------------------------------------------------------------
+    # UI Construction & Shortcuts
+    # --------------------------------------------------------------------------
+
+    def _init_shortcuts(self) -> None:
+        """Register Scanner-scoped Ctrl+O and Ctrl+Shift+O ingestion shortcuts."""
+        self._shortcut_add_files = QShortcut(QKeySequence("Ctrl+O"), self)
+        self._shortcut_add_files.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        self._shortcut_add_files.activated.connect(self.on_add_audio_files)
+
+        self._shortcut_add_folder = QShortcut(QKeySequence("Ctrl+Shift+O"), self)
+        self._shortcut_add_folder.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        self._shortcut_add_folder.activated.connect(self.on_add_audio_folder)
+
     def _init_ui(self) -> None:
-        """Construct clean desktop workbench layout for Multi-Engine Scanner."""
+        """Construct clean Operate-mode desktop workbench layout for Multi-Engine Scanner."""
         root_layout = QVBoxLayout(self)
         root_layout.setContentsMargins(0, 0, 0, 0)
         root_layout.setSpacing(0)
@@ -191,31 +269,45 @@ class ScannerView(QWidget):
         cand_header_row.addWidget(cand_title)
         cand_header_row.addStretch(1)
 
-        self._btn_select_all_cand = QPushButton(ui_strings.SCANNER_BTN_SELECT_ALL, left_widget)
-        self._btn_select_all_cand.setProperty("class", "ghost")
-        self._btn_select_all_cand.clicked.connect(self._select_all_candidates)
-        cand_header_row.addWidget(self._btn_select_all_cand)
+        self._btn_add_files = QPushButton(ui_strings.SCANNER_BTN_ADD_FILES, left_widget)
+        self._btn_add_files.setProperty("class", "ghost")
+        self._btn_add_files.setToolTip("Add audio files (Ctrl+O)")
+        self._btn_add_files.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_add_files.clicked.connect(self.on_add_audio_files)
+        cand_header_row.addWidget(self._btn_add_files)
 
-        self._btn_select_unscanned = QPushButton(
-            ui_strings.SCANNER_BTN_SELECT_UNSCANNED, left_widget
-        )
-        self._btn_select_unscanned.setProperty("class", "ghost")
-        self._btn_select_unscanned.clicked.connect(self._select_unscanned_candidates)
-        cand_header_row.addWidget(self._btn_select_unscanned)
+        self._btn_add_folder = QPushButton(ui_strings.SCANNER_BTN_ADD_FOLDER, left_widget)
+        self._btn_add_folder.setProperty("class", "ghost")
+        self._btn_add_folder.setToolTip("Add audio folder (Ctrl+Shift+O)")
+        self._btn_add_folder.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_add_folder.clicked.connect(self.on_add_audio_folder)
+        cand_header_row.addWidget(self._btn_add_folder)
 
-        self._btn_refresh_cand = QPushButton(
-            ui_strings.SCANNER_BTN_REFRESH_FILES, left_widget
-        )
-        self._btn_refresh_cand.setProperty("class", "ghost")
-        self._btn_refresh_cand.clicked.connect(self.start_candidate_reconciliation)
-        cand_header_row.addWidget(self._btn_refresh_cand)
+        self._btn_select_menu = QPushButton("Select", left_widget)
+        self._btn_select_menu.setProperty("class", "ghost")
+        select_menu = QMenu(self._btn_select_menu)
+        act_sel_all = select_menu.addAction(ui_strings.SCANNER_BTN_SELECT_ALL)
+        act_sel_unscanned = select_menu.addAction(ui_strings.SCANNER_BTN_SELECT_UNSCANNED)
+        act_sel_all.triggered.connect(self._select_all_candidates)
+        act_sel_unscanned.triggered.connect(self._select_unscanned_candidates)
+        self._btn_select_menu.setMenu(select_menu)
+        cand_header_row.addWidget(self._btn_select_menu)
 
-        self._btn_purge_missing = QPushButton(
-            ui_strings.SCANNER_BTN_PURGE_MISSING, left_widget
-        )
-        self._btn_purge_missing.setProperty("class", "ghost")
-        self._btn_purge_missing.clicked.connect(self.purge_missing_candidates)
-        cand_header_row.addWidget(self._btn_purge_missing)
+        self._btn_clear_menu = QPushButton(ui_strings.SCANNER_BTN_CLEAR_MENU, left_widget)
+        self._btn_clear_menu.setProperty("class", "ghost")
+        clear_menu = QMenu(self._btn_clear_menu)
+        act_rm_sel = clear_menu.addAction(ui_strings.SCANNER_ACTION_REMOVE_SELECTED)
+        act_clr_scanned = clear_menu.addAction(ui_strings.SCANNER_ACTION_CLEAR_SCANNED)
+        act_clr_missing = clear_menu.addAction(ui_strings.SCANNER_ACTION_CLEAR_MISSING)
+        clear_menu.addSeparator()
+        act_clr_all = clear_menu.addAction(ui_strings.SCANNER_ACTION_CLEAR_ALL)
+        act_rm_sel.triggered.connect(self._delete_selected_candidates)
+        act_clr_scanned.triggered.connect(self.clear_scanned_candidates)
+        act_clr_missing.triggered.connect(self.purge_missing_candidates)
+        act_clr_all.triggered.connect(self.clear_all_candidates)
+        self._btn_clear_menu.setMenu(clear_menu)
+        cand_header_row.addWidget(self._btn_clear_menu)
+
         left_layout.addLayout(cand_header_row)
 
         self._cand_filter_combo = QLineEdit(left_widget)
@@ -223,6 +315,10 @@ class ScannerView(QWidget):
         self._cand_filter_combo.setClearButtonEnabled(True)
         self._cand_filter_combo.textChanged.connect(self._apply_candidate_filter)
         left_layout.addWidget(self._cand_filter_combo)
+
+        self._cand_stack = QStackedWidget(left_widget)
+        self._cand_dropzone = self._build_candidate_empty_dropzone(left_widget)
+        self._cand_stack.addWidget(self._cand_dropzone)
 
         self._cand_table = QTableWidget(0, 7, left_widget)
         self._cand_table.setHorizontalHeaderLabels(
@@ -232,18 +328,10 @@ class ScannerView(QWidget):
         self._cand_table.verticalHeader().setDefaultSectionSize(32)
         self._cand_table.setShowGrid(False)
         self._cand_table.setAlternatingRowColors(True)
-        self._cand_table.setSelectionBehavior(
-            QTableWidget.SelectionBehavior.SelectRows
-        )
-        self._cand_table.setEditTriggers(
-            QTableWidget.EditTrigger.NoEditTriggers
-        )
-        self._cand_table.setContextMenuPolicy(
-            Qt.ContextMenuPolicy.CustomContextMenu
-        )
-        self._cand_table.customContextMenuRequested.connect(
-            self._show_cand_context_menu
-        )
+        self._cand_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self._cand_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self._cand_table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self._cand_table.customContextMenuRequested.connect(self._show_cand_context_menu)
         self._cand_table.installEventFilter(self)
         header = self._cand_table.horizontalHeader()
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
@@ -254,8 +342,9 @@ class ScannerView(QWidget):
         header.setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
         header.setSectionResizeMode(6, QHeaderView.ResizeMode.ResizeToContents)
         self._cand_table.itemSelectionChanged.connect(self._on_candidate_selected)
-        left_layout.addWidget(self._cand_table, 1)
+        self._cand_stack.addWidget(self._cand_table)
 
+        left_layout.addWidget(self._cand_stack, 1)
         main_splitter.addWidget(left_widget)
 
         # Right Pane: Vertical Split (Match Evidence Inspector + Target .pklz Databases)
@@ -268,9 +357,7 @@ class ScannerView(QWidget):
         matches_layout.setContentsMargins(LAYOUT_MARGIN_SMALL, 0, 0, LAYOUT_MARGIN_SMALL)
         matches_layout.setSpacing(LAYOUT_SPACING_SMALL)
 
-        self._matches_title = QLabel(
-            ui_strings.SCANNER_SECTION_MATCHES, matches_widget
-        )
+        self._matches_title = QLabel(ui_strings.SCANNER_SECTION_MATCHES, matches_widget)
         self._matches_title.setProperty("class", "section-label")
         matches_layout.addWidget(self._matches_title)
 
@@ -282,12 +369,8 @@ class ScannerView(QWidget):
         self._matches_table.verticalHeader().setDefaultSectionSize(30)
         self._matches_table.setShowGrid(False)
         self._matches_table.setAlternatingRowColors(True)
-        self._matches_table.setSelectionBehavior(
-            QTableWidget.SelectionBehavior.SelectRows
-        )
-        self._matches_table.setEditTriggers(
-            QTableWidget.EditTrigger.NoEditTriggers
-        )
+        self._matches_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self._matches_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         m_header = self._matches_table.horizontalHeader()
         m_header.setMinimumSectionSize(52)
         m_header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
@@ -314,23 +397,39 @@ class ScannerView(QWidget):
         db_header_row.addWidget(right_title)
         db_header_row.addStretch(1)
 
+        has_catalog = self._catalog_service is not None
+
+        self._btn_add_dbs = QPushButton(ui_strings.SCANNER_BTN_DB_ADD, db_widget)
+        self._btn_add_dbs.setProperty("class", "ghost")
+        self._btn_add_dbs.setEnabled(has_catalog)
+        db_add_menu = QMenu(self._btn_add_dbs)
+        act_add_pklz = db_add_menu.addAction(ui_strings.SCANNER_ACTION_ADD_PKLZ)
+        act_link_folder = db_add_menu.addAction(ui_strings.SCANNER_ACTION_LINK_FOLDER)
+        act_add_pklz.triggered.connect(self.on_add_pklz_files)
+        act_link_folder.triggered.connect(self.on_link_pklz_folder)
+        self._btn_add_dbs.setMenu(db_add_menu)
+        db_header_row.addWidget(self._btn_add_dbs)
+
         self._btn_select_all_dbs = QPushButton(ui_strings.SCANNER_BTN_DB_ALL, db_widget)
         self._btn_select_all_dbs.setProperty("class", "ghost")
         self._btn_select_all_dbs.clicked.connect(self._select_all_databases)
         db_header_row.addWidget(self._btn_select_all_dbs)
 
-        self._btn_deselect_all_dbs = QPushButton(
-            ui_strings.SCANNER_BTN_DB_NONE, db_widget
-        )
+        self._btn_deselect_all_dbs = QPushButton(ui_strings.SCANNER_BTN_DB_NONE, db_widget)
         self._btn_deselect_all_dbs.setProperty("class", "ghost")
         self._btn_deselect_all_dbs.clicked.connect(self._deselect_all_databases)
         db_header_row.addWidget(self._btn_deselect_all_dbs)
 
-        self._btn_refresh_dbs = QPushButton(ui_strings.SCANNER_BTN_DB_REFRESH, db_widget)
-        self._btn_refresh_dbs.setProperty("class", "ghost")
-        self._btn_refresh_dbs.clicked.connect(self.reload_databases)
-        db_header_row.addWidget(self._btn_refresh_dbs)
+        self._btn_sync_dbs = QPushButton(ui_strings.SCANNER_BTN_DB_SYNC, db_widget)
+        self._btn_sync_dbs.setProperty("class", "ghost")
+        self._btn_sync_dbs.setEnabled(has_catalog)
+        self._btn_sync_dbs.clicked.connect(self.start_catalog_sync)
+        db_header_row.addWidget(self._btn_sync_dbs)
         db_layout.addLayout(db_header_row)
+
+        self._db_stack = QStackedWidget(db_widget)
+        self._db_dropzone = self._build_database_empty_dropzone(db_widget, has_catalog)
+        self._db_stack.addWidget(self._db_dropzone)
 
         self._db_tree = QTreeWidget(db_widget)
         self._db_tree.setHeaderLabels(["Database / Collection", "Tracks"])
@@ -339,7 +438,8 @@ class ScannerView(QWidget):
             1, QHeaderView.ResizeMode.ResizeToContents
         )
         self._db_tree.itemChanged.connect(self._on_db_tree_item_changed)
-        db_layout.addWidget(self._db_tree, 1)
+        self._db_stack.addWidget(self._db_tree)
+        db_layout.addWidget(self._db_stack, 1)
 
         self._selected_dbs_summary_label = QLabel(
             "Selected: 0 databases (0 tracks)", db_widget
@@ -355,6 +455,89 @@ class ScannerView(QWidget):
         workspace_layout.addWidget(main_splitter, 1)
         root_layout.addWidget(workspace, 1)
 
+    def _build_candidate_empty_dropzone(self, parent: QWidget) -> QFrame:
+        zone = QFrame(parent)
+        zone.setProperty("class", "dropzone")
+        zone.setProperty("dragActive", False)
+        layout = QVBoxLayout(zone)
+        layout.setContentsMargins(24, 32, 24, 32)
+        layout.setSpacing(10)
+        layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        self._cand_empty_icon = QLabel(zone)
+        self._cand_empty_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(self._cand_empty_icon)
+
+        title = QLabel(ui_strings.SCANNER_EMPTY_CANDIDATES_TITLE, zone)
+        title.setProperty("class", "subheader")
+        title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(title)
+
+        hint = QLabel(ui_strings.SCANNER_EMPTY_CANDIDATES_HINT, zone)
+        hint.setProperty("class", "muted")
+        hint.setWordWrap(True)
+        hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        hint.setMaximumWidth(400)
+        layout.addWidget(hint)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(LAYOUT_SPACING_SMALL)
+        btn_row.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        add_files_btn = QPushButton(ui_strings.SCANNER_BTN_ADD_FILES_DIALOG, zone)
+        add_files_btn.setProperty("class", "primary")
+        add_files_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        add_files_btn.clicked.connect(self.on_add_audio_files)
+        btn_row.addWidget(add_files_btn)
+
+        add_folder_btn = QPushButton(ui_strings.SCANNER_BTN_ADD_FOLDER_DIALOG, zone)
+        add_folder_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        add_folder_btn.clicked.connect(self.on_add_audio_folder)
+        btn_row.addWidget(add_folder_btn)
+
+        layout.addLayout(btn_row)
+        return zone
+
+    def _build_database_empty_dropzone(self, parent: QWidget, has_catalog: bool) -> QFrame:
+        zone = QFrame(parent)
+        zone.setProperty("class", "dropzone")
+        zone.setProperty("dragActive", False)
+        layout = QVBoxLayout(zone)
+        layout.setContentsMargins(16, 18, 16, 18)
+        layout.setSpacing(8)
+        layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        title = QLabel(ui_strings.SCANNER_EMPTY_DBS_TITLE, zone)
+        title.setProperty("class", "subheader")
+        title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(title)
+
+        hint = QLabel(ui_strings.SCANNER_EMPTY_DBS_HINT, zone)
+        hint.setProperty("class", "muted")
+        hint.setWordWrap(True)
+        hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        hint.setMaximumWidth(320)
+        layout.addWidget(hint)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(LAYOUT_SPACING_SMALL)
+        btn_row.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        add_pklz_btn = QPushButton(ui_strings.CATALOG_BTN_ADD_PKLZ, zone)
+        add_pklz_btn.setEnabled(has_catalog)
+        add_pklz_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        add_pklz_btn.clicked.connect(self.on_add_pklz_files)
+        btn_row.addWidget(add_pklz_btn)
+
+        link_folder_btn = QPushButton(ui_strings.CATALOG_BTN_LINK_FOLDER, zone)
+        link_folder_btn.setEnabled(has_catalog)
+        link_folder_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        link_folder_btn.clicked.connect(self.on_link_pklz_folder)
+        btn_row.addWidget(link_folder_btn)
+
+        layout.addLayout(btn_row)
+        return zone
+
     def _init_header(self, parent_layout: QVBoxLayout) -> None:
         """Build the 56px top action bar with segmented scan mode and primary CTA."""
         topbar = QFrame(self)
@@ -363,7 +546,6 @@ class ScannerView(QWidget):
         top_layout.setContentsMargins(LAYOUT_MARGIN_STD, 10, LAYOUT_MARGIN_STD, 10)
         top_layout.setSpacing(LAYOUT_SPACING_STD)
 
-        # Screen title (clean topbar, no subtitle underneath)
         title = QLabel(ui_strings.SCANNER_TITLE, topbar)
         title.setProperty("class", "title")
         top_layout.addWidget(title)
@@ -395,24 +577,28 @@ class ScannerView(QWidget):
         top_layout.addWidget(seg_frame)
 
         # Progressive-disclosure toggle for Advanced Options (Engines & Guardrails)
-        self._btn_advanced_toggle = QPushButton(
-            ui_strings.SCANNER_BTN_ADVANCED, topbar
-        )
+        self._btn_advanced_toggle = QPushButton(ui_strings.SCANNER_BTN_ADVANCED, topbar)
         self._btn_advanced_toggle.setProperty("class", "ghost")
         self._btn_advanced_toggle.setCheckable(True)
         self._btn_advanced_toggle.setChecked(False)
         self._btn_advanced_toggle.setCursor(Qt.CursorShape.PointingHandCursor)
         top_layout.addWidget(self._btn_advanced_toggle)
 
-        # Export Report menu
+        # Export Report menu (opens native Save As dialog)
         self._btn_export_menu = QPushButton(ui_strings.SCANNER_BTN_EXPORT, topbar)
         export_menu = QMenu(self._btn_export_menu)
         action_csv = export_menu.addAction("Export as CSV (.csv)")
         action_json = export_menu.addAction("Export as JSON (.json)")
         action_md = export_menu.addAction("Export as Markdown (.md)")
-        action_csv.triggered.connect(lambda: self.export_report(REPORT_FORMAT_CSV))
-        action_json.triggered.connect(lambda: self.export_report(REPORT_FORMAT_JSON))
-        action_md.triggered.connect(lambda: self.export_report(REPORT_FORMAT_MD))
+        action_csv.triggered.connect(
+            lambda: self._prompt_and_export_report(REPORT_FORMAT_CSV)
+        )
+        action_json.triggered.connect(
+            lambda: self._prompt_and_export_report(REPORT_FORMAT_JSON)
+        )
+        action_md.triggered.connect(
+            lambda: self._prompt_and_export_report(REPORT_FORMAT_MD)
+        )
         self._btn_export_menu.setMenu(export_menu)
         top_layout.addWidget(self._btn_export_menu)
 
@@ -500,15 +686,27 @@ class ScannerView(QWidget):
             ui_strings.SCANNER_CB_ALLOW_CLOUD_LONG, self._advanced_drawer
         )
         self._cb_allow_cloud_long_scan.setChecked(False)
-        self._cb_allow_cloud_long_scan.clicked.connect(
-            self._on_cloud_long_scan_clicked
-        )
+        self._cb_allow_cloud_long_scan.clicked.connect(self._on_cloud_long_scan_clicked)
         guard_row.addWidget(self._cb_allow_cloud_long_scan)
 
         guard_row.addStretch(1)
         layout.addLayout(guard_row)
 
         parent_layout.addWidget(self._advanced_drawer)
+
+    def apply_theme(self, theme: ThemeMode) -> None:
+        """Refresh icon tints and palette-driven colors on theme change."""
+        self._theme = theme
+        pal = get_palette(theme)
+        self._btn_add_files.setIcon(icons.get_icon("file_plus", pal.text_primary, 13))
+        self._btn_add_folder.setIcon(icons.get_icon("folder_plus", pal.text_primary, 13))
+        self._cand_empty_icon.setPixmap(icons.get_svg_pixmap("upload", pal.text_muted, 28))
+        self._apply_candidate_filter(self._cand_filter_combo.text())
+        self._render_database_tree()
+
+    # --------------------------------------------------------------------------
+    # Credentials & Engine Configuration
+    # --------------------------------------------------------------------------
 
     @staticmethod
     def _set_pill_class(label: QLabel, pill_class: str) -> None:
@@ -521,26 +719,25 @@ class ScannerView(QWidget):
         """Inspect secrets and update engine checkboxes and status badges."""
         secrets = self._secrets_store.load() if self._secrets_store else None
 
-        # AcoustID
         has_acoustid = bool(
-            secrets and secrets.acoustid_api_key and secrets.acoustid_api_key.strip())
+            secrets and secrets.acoustid_api_key and secrets.acoustid_api_key.strip()
+        )
         if has_acoustid:
             self._badge_acoustid.setText("Configured")
             self._set_pill_class(self._badge_acoustid, "pill-ok")
             if not self._cb_engine_acoustid.isEnabled():
                 self._cb_engine_acoustid.setEnabled(True)
                 self._cb_engine_acoustid.setChecked(True)
-            self._cb_engine_acoustid.setToolTip(
-                "AcoustID fingerprint lookup enabled.")
+            self._cb_engine_acoustid.setToolTip("AcoustID fingerprint lookup enabled.")
         else:
             self._badge_acoustid.setText("Key Missing")
             self._set_pill_class(self._badge_acoustid, "pill-warn")
             self._cb_engine_acoustid.setEnabled(False)
             self._cb_engine_acoustid.setChecked(False)
             self._cb_engine_acoustid.setToolTip(
-                "AcoustID API key not configured in Settings.")
+                "AcoustID API key not configured in Settings."
+            )
 
-        # AudioTag
         is_exhausted = False
         if self._multi_matcher:
             for adapter in self._multi_matcher.cloud_adapters:
@@ -549,29 +746,29 @@ class ScannerView(QWidget):
                     break
 
         has_audiotag = bool(
-            secrets and secrets.audiotag_api_key and secrets.audiotag_api_key.strip())
+            secrets and secrets.audiotag_api_key and secrets.audiotag_api_key.strip()
+        )
         if is_exhausted:
             self._badge_audiotag.setText("Quota Exhausted")
             self._set_pill_class(self._badge_audiotag, "pill-error")
             self._cb_engine_audiotag.setEnabled(False)
             self._cb_engine_audiotag.setChecked(False)
-            self._cb_engine_audiotag.setToolTip(
-                "AudioTag API credit balance exhausted.")
+            self._cb_engine_audiotag.setToolTip("AudioTag API credit balance exhausted.")
         elif has_audiotag:
             self._badge_audiotag.setText("Configured")
             self._set_pill_class(self._badge_audiotag, "pill-ok")
             if not self._cb_engine_audiotag.isEnabled():
                 self._cb_engine_audiotag.setEnabled(True)
                 self._cb_engine_audiotag.setChecked(True)
-            self._cb_engine_audiotag.setToolTip(
-                "AudioTag cloud recognition enabled.")
+            self._cb_engine_audiotag.setToolTip("AudioTag cloud recognition enabled.")
         else:
             self._badge_audiotag.setText("Key Missing")
             self._set_pill_class(self._badge_audiotag, "pill-warn")
             self._cb_engine_audiotag.setEnabled(False)
             self._cb_engine_audiotag.setChecked(False)
             self._cb_engine_audiotag.setToolTip(
-                "AudioTag API key not configured in Settings.")
+                "AudioTag API key not configured in Settings."
+            )
 
     def get_enabled_engines(self) -> tuple[str, ...]:
         """Return sequence of engine identifiers currently enabled in the UI."""
@@ -595,7 +792,7 @@ class ScannerView(QWidget):
         return ScanMode.QUICK
 
     def set_scan_mode(self, mode: ScanMode) -> None:
-        """Set the active scan mode radio button."""
+        """Set the active scan mode toggle button."""
         if mode == ScanMode.LONG:
             self._radio_long_scan.setChecked(True)
         elif mode == ScanMode.BOTH:
@@ -605,14 +802,11 @@ class ScannerView(QWidget):
 
     @Slot()
     def _on_cloud_long_scan_clicked(self) -> None:
-        """Handle user toggling of cloud engines in Long Scan mode with confirmation warning."""
         if self._cb_allow_cloud_long_scan.isChecked():
-            confirmed = self._confirm_cloud_long_scan()
-            if not confirmed:
+            if not self._confirm_cloud_long_scan():
                 self._cb_allow_cloud_long_scan.setChecked(False)
 
     def _confirm_cloud_long_scan(self) -> bool:
-        """Display a confirmation warning dialog about cloud rate limits and quota costs."""
         reply = QMessageBox.warning(
             self,
             "Enable Cloud Engines for Long Scan?",
@@ -625,7 +819,9 @@ class ScannerView(QWidget):
         )
         return reply == QMessageBox.StandardButton.Yes
 
-    def _get_active_matcher_service(self) -> MultiEngineMatcherService | LocalMatcherService:
+    def _get_active_matcher_service(
+        self,
+    ) -> MultiEngineMatcherService | LocalMatcherService:
         """Resolve or build MultiEngineMatcherService with the latest configured adapters."""
         if isinstance(self._matcher_service, MultiEngineMatcherService):
             return self._matcher_service
@@ -681,90 +877,305 @@ class ScannerView(QWidget):
         )
         return self._multi_matcher
 
-    # ------------------- Data Loading & Population -------------------
+    # --------------------------------------------------------------------------
+    # Smart Drag & Drop
+    # --------------------------------------------------------------------------
+
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+            self._set_all_drag_active(True)
+            return
+        event.ignore()
+
+    def dragLeaveEvent(self, event: QDragLeaveEvent) -> None:
+        self._set_all_drag_active(False)
+        super().dragLeaveEvent(event)
+
+    def dropEvent(self, event: QDropEvent) -> None:
+        self._set_all_drag_active(False)
+        urls = event.mimeData().urls()
+        local_paths = [Path(u.toLocalFile()) for u in urls if u.isLocalFile()]
+        if not local_paths:
+            event.ignore()
+            return
+        event.acceptProposedAction()
+        self.handle_dropped_paths(local_paths)
+
+    def _set_all_drag_active(self, active: bool) -> None:
+        _set_drag_active(self._cand_dropzone, active)
+        _set_drag_active(self._cand_table, active)
+        _set_drag_active(self._db_dropzone, active)
+        _set_drag_active(self._db_tree, active)
+
+    def handle_dropped_paths(self, paths: Sequence[Path]) -> None:
+        """Route dropped files and folders cleanly via pure core drop classifier."""
+        classified = classify_dropped_paths(paths)
+        if classified.ignored_paths:
+            self.log_requested.emit(
+                ui_strings.SCANNER_DROP_UNSUPPORTED_FMT.format(
+                    count=len(classified.ignored_paths)
+                )
+            )
+
+        audio_targets: list[Path] = [
+            *classified.audio_files,
+            *classified.audio_folders,
+        ]
+        pklz_files: list[Path] = list(classified.pklz_files)
+        pklz_folders: list[Path] = list(classified.pklz_folders)
+
+        if classified.mixed_folders:
+            choice = self._prompt_mixed_folder_action(classified.mixed_folders)
+            if choice == "audio":
+                audio_targets.extend(classified.mixed_folders)
+            elif choice == "pklz":
+                pklz_folders.extend(classified.mixed_folders)
+            elif choice == "both":
+                audio_targets.extend(classified.mixed_folders)
+                pklz_folders.extend(classified.mixed_folders)
+
+        if audio_targets:
+            self.ingest_candidate_paths(audio_targets)
+
+        if self._catalog_service is not None:
+            if pklz_files:
+                self._enqueue_or_start_catalog_sync(
+                    CatalogSyncMode.ADD_FILES, paths=tuple(pklz_files)
+                )
+            for folder in pklz_folders:
+                self._enqueue_or_start_catalog_sync(
+                    CatalogSyncMode.LINK_FOLDER, folder=folder
+                )
+
+    def _prompt_mixed_folder_action(self, folders: Sequence[Path]) -> str:
+        """Prompt user concisely when dropped folder(s) contain both audio and .pklz files."""
+        box = QMessageBox(self)
+        box.setWindowTitle(ui_strings.SCANNER_DIALOG_MIXED_DROP_TITLE)
+        box.setText(ui_strings.SCANNER_DIALOG_MIXED_DROP_BODY)
+        btn_audio = box.addButton(
+            ui_strings.SCANNER_MIXED_DROP_ADD_AUDIO, QMessageBox.ButtonRole.AcceptRole
+        )
+        btn_pklz = box.addButton(
+            ui_strings.SCANNER_MIXED_DROP_LINK_PKLZ, QMessageBox.ButtonRole.ActionRole
+        )
+        btn_both = box.addButton(
+            ui_strings.SCANNER_MIXED_DROP_BOTH, QMessageBox.ButtonRole.ActionRole
+        )
+        box.addButton(
+            ui_strings.SCANNER_MIXED_DROP_CANCEL, QMessageBox.ButtonRole.RejectRole
+        )
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked == btn_audio:
+            return "audio"
+        if clicked == btn_pklz:
+            return "pklz"
+        if clicked == btn_both:
+            return "both"
+        return "cancel"
+
+    # --------------------------------------------------------------------------
+    # Candidate Ingestion, Verification & Cleanup
+    # --------------------------------------------------------------------------
 
     @Slot()
-    def reload_databases(self) -> None:
-        """Query SQLite pklz_catalog and populate the lightweight database selection tree."""
-        self._catalog_entries = self._catalog_repo.list_entries()
-        self._db_tree.blockSignals(True)
-        self._db_tree.clear()
+    def on_add_audio_files(self) -> None:
+        """Open native multi-file picker to add audio snippets to the Candidate Queue."""
+        files, _ = QFileDialog.getOpenFileNames(
+            self,
+            ui_strings.SCANNER_DIALOG_ADD_FILES_TITLE,
+            "",
+            _audio_file_filter(),
+        )
+        if files:
+            self.ingest_candidate_paths([Path(f) for f in files])
 
-        groups: dict[str, list[PklzCatalogEntry]] = {}
-        for entry in self._catalog_entries:
-            groups.setdefault(entry.prefix_label, []).append(entry)
+    @Slot()
+    def on_add_audio_folder(self) -> None:
+        """Open native folder picker to ingest supported audio files recursively."""
+        folder = QFileDialog.getExistingDirectory(
+            self, ui_strings.SCANNER_DIALOG_ADD_FOLDER_TITLE, ""
+        )
+        if folder:
+            self.ingest_candidate_paths([Path(folder)])
 
-        for prefix, entries in sorted(groups.items()):
-            valid_tracks = sum(
-                e.track_count for e in entries if e.file_path.is_file())
-            parent_item = QTreeWidgetItem([prefix, f"{valid_tracks:,} tracks"])
-            parent_item.setFlags(parent_item.flags(
-            ) | Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsAutoTristate)
-            parent_item.setCheckState(0, Qt.CheckState.Checked)
+    def ingest_candidate_paths(self, paths: Sequence[Path]) -> None:
+        """Ingest explicit audio files/folders off-thread, queueing if verification is active."""
+        normalized = [Path(p) for p in paths]
+        if not normalized or self._shutting_down:
+            return
+        if is_thread_running(self._cand_thread):
+            self._pending_ingest_paths.extend(normalized)
+            return
+        self._start_candidate_ingest_worker(normalized)
 
-            has_valid_child = False
-            for e in entries:
-                file_exists = e.file_path.is_file()
-                display_name = e.file_name if file_exists else f"[Missing] {e.file_name}"
-                child = QTreeWidgetItem([display_name, f"{e.track_count:,}"])
-                child.setFlags(child.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-                if file_exists:
-                    child.setCheckState(0, Qt.CheckState.Checked)
-                    has_valid_child = True
-                else:
-                    child.setCheckState(0, Qt.CheckState.Unchecked)
-                    child.setForeground(0, Qt.GlobalColor.red)
-                    child.setToolTip(
-                        0, f"File missing from disk: {e.file_path}")
-                child.setData(0, Qt.ItemDataRole.UserRole, str(e.file_path))
-                parent_item.addChild(child)
+    def start_candidate_verification(self) -> None:
+        """Verify existing SQLite candidates on disk off the Qt main thread."""
+        if self._shutting_down or is_thread_running(self._cand_thread):
+            return
 
-            if not has_valid_child:
-                parent_item.setCheckState(0, Qt.CheckState.Unchecked)
+        if not is_thread_running(self._worker_thread):
+            self._status_label.setText(ui_strings.SCANNER_VERIFYING_CANDIDATES)
 
-            self._db_tree.addTopLevelItem(parent_item)
+        self._cand_thread = QThread(self)
+        self._cand_worker = CandidateVerifyWorker(reconciler=self._reconciler)
+        self._cand_worker.moveToThread(self._cand_thread)
 
-        self._db_tree.expandAll()
-        self._db_tree.blockSignals(False)
-        self._update_selected_db_summary()
+        self._cand_thread.started.connect(self._cand_worker.run)
+        self._cand_worker.status_changed.connect(self._on_cand_worker_status)
+        self._cand_worker.verification_completed.connect(self._on_verification_completed)
+        self._cand_worker.error_occurred.connect(self._on_cand_worker_error)
+        self._cand_worker.finished.connect(self._cand_thread.quit)
+        self._cand_worker.finished.connect(self._cand_worker.deleteLater)
+        self._cand_thread.finished.connect(self._on_cand_worker_teardown)
+
+        self._cand_thread.start()
+
+    def _start_candidate_ingest_worker(self, paths: Sequence[Path]) -> None:
+        if self._shutting_down:
+            return
+        if not is_thread_running(self._worker_thread):
+            self._status_label.setText(ui_strings.SCANNER_INGESTING_CANDIDATES)
+
+        self._cand_thread = QThread(self)
+        self._cand_worker = CandidateIngestWorker(
+            reconciler=self._reconciler,
+            paths=tuple(paths),
+            probe_durations=False,
+        )
+        self._cand_worker.moveToThread(self._cand_thread)
+
+        self._cand_thread.started.connect(self._cand_worker.run)
+        self._cand_worker.status_changed.connect(self._on_cand_worker_status)
+        self._cand_worker.ingestion_completed.connect(self._on_ingestion_completed)
+        self._cand_worker.error_occurred.connect(self._on_cand_worker_error)
+        self._cand_worker.finished.connect(self._cand_thread.quit)
+        self._cand_worker.finished.connect(self._cand_worker.deleteLater)
+        self._cand_thread.finished.connect(self._on_cand_worker_teardown)
+
+        self._cand_thread.start()
+
+    @Slot(str)
+    def _on_cand_worker_status(self, message: str) -> None:
+        if not self._shutting_down and not is_thread_running(self._worker_thread):
+            self._status_label.setText(message)
+
+    @Slot(object)
+    def _on_ingestion_completed(self, result: CandidateIngestionResult) -> None:
+        if self._shutting_down:
+            return
+        self.refresh_candidates_from_db()
+        msg = ui_strings.SCANNER_CANDIDATES_ADDED_FMT.format(
+            added=result.new_candidates + result.updated_candidates,
+            total=result.total_candidates,
+        )
+        if not is_thread_running(self._worker_thread):
+            self._status_label.setText(msg)
+        self.log_requested.emit(f"[+] {msg}")
+
+    @Slot(object)
+    def _on_verification_completed(self, result: CandidateVerificationResult) -> None:
+        if self._shutting_down:
+            return
+        self.refresh_candidates_from_db()
+        if not is_thread_running(self._worker_thread):
+            self._status_label.setText(
+                ui_strings.SCANNER_CANDIDATES_VERIFIED_FMT.format(
+                    total=result.total_candidates,
+                    missing=result.missing_candidates,
+                )
+            )
+
+    @Slot(str)
+    def _on_cand_worker_error(self, err: str) -> None:
+        if self._shutting_down:
+            return
+        msg = ui_strings.SCANNER_RECONCILE_ERROR_FMT.format(error=err)
+        if not is_thread_running(self._worker_thread):
+            self._status_label.setText(msg)
+        self.log_requested.emit(f"[!] {msg}")
+
+    @Slot()
+    def _on_cand_worker_teardown(self) -> None:
+        thread = self._cand_thread
+        worker = self._cand_worker
+        self._cand_worker = None
+        self._cand_thread = None
+        finalize_finished_qthread(thread, worker=worker)
+        del worker
+
+        if not self._shutting_down and self._pending_ingest_paths:
+            queued = list(self._pending_ingest_paths)
+            self._pending_ingest_paths.clear()
+            self._start_candidate_ingest_worker(queued)
 
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:
         """Handle keyboard shortcuts such as Delete key on the candidate table."""
         if watched == self._cand_table and event.type() == QEvent.Type.KeyPress:
-            if isinstance(event, QKeyEvent) and event.key() in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace):
+            if isinstance(event, QKeyEvent) and event.key() in (
+                Qt.Key.Key_Delete,
+                Qt.Key.Key_Backspace,
+            ):
                 self._delete_selected_candidates()
                 return True
         return super().eventFilter(watched, event)
 
     @Slot(QPoint)
     def _show_cand_context_menu(self, pos: QPoint) -> None:
-        """Display context menu to remove selected candidates."""
-        selected_rows = sorted(set(idx.row()
-                               for idx in self._cand_table.selectedIndexes()))
+        selected_rows = sorted(
+            set(idx.row() for idx in self._cand_table.selectedIndexes())
+        )
         if not selected_rows:
             return
 
         menu = QMenu(self._cand_table)
         action_remove = menu.addAction(
-            f"Remove Candidate(s) ({len(selected_rows)})")
+            f"{ui_strings.SCANNER_ACTION_REMOVE_SELECTED} ({len(selected_rows)})"
+        )
         action = menu.exec(self._cand_table.viewport().mapToGlobal(pos))
         if action == action_remove:
             self._delete_selected_candidates()
 
     @Slot()
     def purge_missing_candidates(self) -> None:
-        """Delete all candidates marked as missing from the repository."""
+        """Delete all candidates marked as missing from the queue."""
         deleted = self._candidate_repo.delete_missing_candidates()
         if deleted > 0:
-            self.log_requested.emit(
-                f"[-] Purged {deleted} missing candidate(s) from database.")
+            self.log_requested.emit(f"[-] Cleared {deleted} missing candidate(s).")
+        self.refresh_candidates_from_db()
+
+    @Slot()
+    def clear_scanned_candidates(self) -> None:
+        """Delete all candidates already marked as scanned from the queue."""
+        deleted = self._candidate_repo.delete_scanned_candidates()
+        if deleted > 0:
+            self.log_requested.emit(f"[-] Cleared {deleted} scanned candidate(s).")
+        self.refresh_candidates_from_db()
+
+    @Slot()
+    def clear_all_candidates(self) -> None:
+        """Confirm and clear all candidates from the queue (files on disk stay untouched)."""
+        if not self._candidates:
+            return
+        reply = QMessageBox.question(
+            self,
+            ui_strings.SCANNER_CONFIRM_CLEAR_ALL_TITLE,
+            ui_strings.SCANNER_CONFIRM_CLEAR_ALL_BODY,
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        deleted = self._candidate_repo.delete_all_candidates()
+        self.log_requested.emit(f"[-] Cleared {deleted} candidate(s) from queue.")
         self.refresh_candidates_from_db()
 
     @Slot()
     def _delete_selected_candidates(self) -> None:
-        """Delete selected candidate rows from persistent storage."""
-        selected_rows = sorted(set(idx.row()
-                               for idx in self._cand_table.selectedIndexes()))
+        selected_rows = sorted(
+            set(idx.row() for idx in self._cand_table.selectedIndexes())
+        )
         if not selected_rows:
             return
 
@@ -778,8 +1189,7 @@ class ScannerView(QWidget):
 
         if cand_ids:
             deleted = self._candidate_repo.delete_candidates(cand_ids)
-            self.log_requested.emit(
-                f"[-] Removed {deleted} candidate(s) from database.")
+            self.log_requested.emit(f"[-] Removed {deleted} candidate(s) from queue.")
             self.refresh_candidates_from_db()
 
     @Slot()
@@ -788,87 +1198,411 @@ class ScannerView(QWidget):
         self._candidates = self._candidate_repo.list_candidates()
         raw_counts = self._candidate_repo.get_match_counts_by_candidate()
         self._match_counts = dict(raw_counts) if isinstance(raw_counts, dict) else {}
+        self._cand_stack.setCurrentIndex(1 if self._candidates else 0)
         self._apply_candidate_filter(self._cand_filter_combo.text())
 
+    @Slot(str)
+    def _apply_candidate_filter(self, filter_text: str = "") -> None:
+        """Filter candidate table in memory using palette-driven semantic colors."""
+        query = filter_text.strip().lower()
+        pal = get_palette(self._theme)
+        self._cand_table.setRowCount(0)
+
+        for cand in self._candidates:
+            if (
+                query
+                and query not in cand.file_name.lower()
+                and query not in cand.relative_path.lower()
+            ):
+                continue
+
+            row = self._cand_table.rowCount()
+            self._cand_table.insertRow(row)
+
+            cb_item = QTableWidgetItem()
+            cb_item.setFlags(
+                Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled
+            )
+            cb_item.setCheckState(
+                Qt.CheckState.Checked
+                if cand.status != ScanCandidateStatus.MISSING
+                else Qt.CheckState.Unchecked
+            )
+            cb_item.setData(Qt.ItemDataRole.UserRole, cand.id)
+            self._cand_table.setItem(row, 0, cb_item)
+
+            status_item = QTableWidgetItem(cand.status.value.upper())
+            if cand.status == ScanCandidateStatus.SCANNED:
+                status_item.setForeground(QColor(pal.status_ok_text))
+            elif cand.status == ScanCandidateStatus.MISSING:
+                status_item.setForeground(QColor(pal.status_broken_text))
+            else:
+                status_item.setForeground(QColor(pal.status_missing_text))
+            self._cand_table.setItem(row, 1, status_item)
+
+            name_item = QTableWidgetItem(cand.file_name)
+            name_item.setToolTip(str(cand.file_path))
+            self._cand_table.setItem(row, 2, name_item)
+
+            self._cand_table.setItem(
+                row, 3, QTableWidgetItem(_format_duration(cand.duration_seconds))
+            )
+
+            quick_text = cand.quick_scanned_at[:19] if cand.quick_scanned_at else "-"
+            self._cand_table.setItem(row, 4, QTableWidgetItem(quick_text))
+
+            long_text = cand.long_scanned_at[:19] if cand.long_scanned_at else "-"
+            self._cand_table.setItem(row, 5, QTableWidgetItem(long_text))
+
+            match_count = self._match_counts.get(cand.id, 0) if cand.id else 0
+            match_item = QTableWidgetItem(str(match_count))
+            if match_count > 0:
+                match_item.setForeground(QColor(pal.accent))
+                match_item.setToolTip(f"{match_count} match hits detected")
+            self._cand_table.setItem(row, 6, match_item)
+
+    # --------------------------------------------------------------------------
+    # Target .pklz Database Tree & Async Library Linking
+    # --------------------------------------------------------------------------
+
+    def _capture_db_check_states(self) -> None:
+        """Record current user checkbox states from _db_tree before reloading."""
+        for i in range(self._db_tree.topLevelItemCount()):
+            parent = self._db_tree.topLevelItem(i)
+            if parent is None:
+                continue
+            for j in range(parent.childCount()):
+                child = parent.child(j)
+                if child is None:
+                    continue
+                raw = child.data(0, Qt.ItemDataRole.UserRole)
+                if raw:
+                    self._user_db_check_states[Path(raw)] = (
+                        child.checkState(0) == Qt.CheckState.Checked
+                    )
+
     @Slot()
-    def start_candidate_reconciliation(self) -> None:
-        """Reconcile input_dir on a background QThread without blocking the Qt main thread."""
-        if self._shutting_down or is_thread_running(self._reconcile_thread):
+    def reload_databases(
+        self,
+        auto_check_paths: set[Path] | None = None,
+        probe_availability: bool = False,
+    ) -> None:
+        """Reload .pklz catalog entries while preserving user checkbox selections."""
+        self._capture_db_check_states()
+        self._catalog_entries = self._catalog_repo.list_entries()
+        self._db_stack.setCurrentIndex(1 if self._catalog_entries else 0)
+        self._render_database_tree(auto_check_paths=auto_check_paths)
+
+        if (
+            probe_availability
+            and self._catalog_service is not None
+            and self._catalog_entries
+            and not self._shutting_down
+        ):
+            self._enqueue_or_start_catalog_sync(CatalogSyncMode.PROBE_AVAILABILITY)
+
+    def _render_database_tree(
+        self, auto_check_paths: set[Path] | None = None
+    ) -> None:
+        """Populate _db_tree strictly from in-memory catalog entries and availability cache."""
+        pal = get_palette(self._theme)
+        auto_check = auto_check_paths or set()
+
+        self._db_tree.blockSignals(True)
+        self._db_tree.clear()
+
+        groups: dict[str, list[PklzCatalogEntry]] = {}
+        for entry in self._catalog_entries:
+            groups.setdefault(entry.prefix_label, []).append(entry)
+
+        for prefix, entries in sorted(groups.items()):
+            valid_tracks = sum(
+                e.track_count
+                for e in entries
+                if self._db_availability_cache.get(e.file_path, True)
+            )
+            parent_item = QTreeWidgetItem([prefix, f"{valid_tracks:,} tracks"])
+            parent_item.setFlags(
+                parent_item.flags()
+                | Qt.ItemFlag.ItemIsUserCheckable
+                | Qt.ItemFlag.ItemIsAutoTristate
+            )
+
+            checked_children = 0
+            for e in entries:
+                is_available = self._db_availability_cache.get(e.file_path, True)
+                display_name = (
+                    e.file_name
+                    if is_available
+                    else f"{ui_strings.SCANNER_DB_OFFLINE_PREFIX} {e.file_name}"
+                )
+                child = QTreeWidgetItem([display_name, f"{e.track_count:,}"])
+                child.setFlags(child.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                child.setData(0, Qt.ItemDataRole.UserRole, str(e.file_path))
+
+                if not is_available:
+                    child.setCheckState(0, Qt.CheckState.Unchecked)
+                    child.setForeground(0, QColor(pal.status_missing_text))
+                    child.setToolTip(
+                        0, f"{ui_strings.SCANNER_DB_OFFLINE_PREFIX} {e.file_path}"
+                    )
+                else:
+                    child.setToolTip(0, str(e.file_path))
+                    if e.file_path in auto_check:
+                        should_check = True
+                    elif e.file_path in self._user_db_check_states:
+                        should_check = self._user_db_check_states[e.file_path]
+                    else:
+                        should_check = True
+                    child.setCheckState(
+                        0,
+                        Qt.CheckState.Checked
+                        if should_check
+                        else Qt.CheckState.Unchecked,
+                    )
+                    if should_check:
+                        checked_children += 1
+
+                parent_item.addChild(child)
+
+            if checked_children == 0:
+                parent_item.setCheckState(0, Qt.CheckState.Unchecked)
+            elif checked_children == len(entries):
+                parent_item.setCheckState(0, Qt.CheckState.Checked)
+            else:
+                parent_item.setCheckState(0, Qt.CheckState.PartiallyChecked)
+
+            self._db_tree.addTopLevelItem(parent_item)
+
+        self._db_tree.expandAll()
+        self._db_tree.blockSignals(False)
+        self._update_selected_db_summary()
+
+    @Slot()
+    def on_add_pklz_files(self) -> None:
+        if self._catalog_service is None:
+            return
+        files, _ = QFileDialog.getOpenFileNames(
+            self,
+            ui_strings.SCANNER_DIALOG_ADD_PKLZ_TITLE,
+            "",
+            "PKLZ Fingerprint Databases (*.pklz);;All Files (*)",
+        )
+        if files:
+            self._enqueue_or_start_catalog_sync(
+                CatalogSyncMode.ADD_FILES, paths=tuple(Path(f) for f in files)
+            )
+
+    @Slot()
+    def on_link_pklz_folder(self) -> None:
+        if self._catalog_service is None:
+            return
+        folder = QFileDialog.getExistingDirectory(
+            self, ui_strings.SCANNER_DIALOG_LINK_FOLDER_TITLE, ""
+        )
+        if folder:
+            self._enqueue_or_start_catalog_sync(
+                CatalogSyncMode.LINK_FOLDER, folder=Path(folder)
+            )
+
+    @Slot()
+    def start_catalog_sync(self) -> None:
+        if self._catalog_service is None:
+            return
+        self._enqueue_or_start_catalog_sync(CatalogSyncMode.SYNC_ALL)
+
+    def _enqueue_or_start_catalog_sync(
+        self,
+        mode: CatalogSyncMode,
+        paths: tuple[Path, ...] = (),
+        folder: Path | None = None,
+    ) -> None:
+        if self._shutting_down or self._catalog_service is None:
+            return
+        if is_thread_running(self._catalog_thread):
+            if mode != CatalogSyncMode.PROBE_AVAILABILITY:
+                self._pending_catalog_ops.append((mode, paths, folder))
+            return
+        self._start_catalog_sync_worker(mode, paths=paths, folder=folder)
+
+    def _start_catalog_sync_worker(
+        self,
+        mode: CatalogSyncMode,
+        paths: tuple[Path, ...] = (),
+        folder: Path | None = None,
+    ) -> None:
+        if self._shutting_down or self._catalog_service is None:
             return
 
         settings = self._settings_repo.load() if self._settings_repo else None
-        if settings is None:
-            return
-        input_dir = settings.paths.input_dir
-        if not input_dir.is_dir():
-            return
+        builtin_dir = settings.paths.db_dir if settings else None
 
-        if not is_thread_running(self._worker_thread):
-            self._status_label.setText(ui_strings.SCANNER_RECONCILING_CANDIDATES)
-
-        self._reconcile_thread = QThread(self)
-        self._reconcile_worker = CandidateReconcileWorker(
-            reconciler=self._reconciler,
-            input_dir=input_dir,
-            probe_durations=False,
+        self._catalog_thread = QThread(self)
+        self._catalog_worker = CatalogSyncWorker(
+            catalog_service=self._catalog_service,
+            mode=mode,
+            builtin_db_dir=builtin_dir,
+            paths=paths,
+            folder=folder,
         )
-        self._reconcile_worker.moveToThread(self._reconcile_thread)
+        self._catalog_worker.moveToThread(self._catalog_thread)
 
-        self._reconcile_thread.started.connect(self._reconcile_worker.run)
-        self._reconcile_worker.status_changed.connect(self._on_reconcile_status)
-        self._reconcile_worker.reconciliation_completed.connect(
-            self._on_reconcile_completed
+        self._catalog_thread.started.connect(self._catalog_worker.run)
+        self._catalog_worker.status_changed.connect(self._on_cand_worker_status)
+        self._catalog_worker.sync_completed.connect(self._on_catalog_sync_completed)
+        self._catalog_worker.availability_probed.connect(
+            self._on_catalog_availability_probed
         )
-        self._reconcile_worker.error_occurred.connect(self._on_reconcile_error)
-        self._reconcile_worker.finished.connect(self._reconcile_thread.quit)
-        self._reconcile_worker.finished.connect(self._reconcile_worker.deleteLater)
-        self._reconcile_thread.finished.connect(self._on_reconcile_teardown)
+        self._catalog_worker.error_occurred.connect(self._on_catalog_sync_error)
+        self._catalog_worker.finished.connect(self._catalog_thread.quit)
+        self._catalog_worker.finished.connect(self._catalog_worker.deleteLater)
+        self._catalog_thread.finished.connect(self._on_catalog_sync_teardown)
 
-        self._reconcile_thread.start()
-
-    @Slot(str)
-    def _on_reconcile_status(self, message: str) -> None:
-        if not self._shutting_down and not is_thread_running(self._worker_thread):
-            self._status_label.setText(message)
+        self._catalog_thread.start()
 
     @Slot(object)
-    def _on_reconcile_completed(self, result: object) -> None:
+    def _on_catalog_availability_probed(self, availability: dict[Path, bool]) -> None:
         if self._shutting_down:
             return
-        self.refresh_candidates_from_db()
-        if not is_thread_running(self._worker_thread) and result is not None:
-            total = getattr(result, "total_candidates", len(self._candidates))
-            self._status_label.setText(
-                ui_strings.SCANNER_RECONCILE_COMPLETE_FMT.format(total=total)
-            )
+        self._capture_db_check_states()
+        self._db_availability_cache.update(availability)
+        self._render_database_tree()
+
+    @Slot(object)
+    def _on_catalog_sync_completed(self, result: LibrarySyncResult) -> None:
+        if self._shutting_down:
+            return
+        self._db_availability_cache.update(result.availability_map)
+        added_set = set(result.added_paths)
+        self.reload_databases(auto_check_paths=added_set)
+        self.catalog_updated.emit()
 
     @Slot(str)
-    def _on_reconcile_error(self, err: str) -> None:
-        if self._shutting_down:
-            return
-        msg = ui_strings.SCANNER_RECONCILE_ERROR_FMT.format(error=err)
-        if not is_thread_running(self._worker_thread):
-            self._status_label.setText(msg)
-        self.log_requested.emit(f"[!] {msg}")
+    def _on_catalog_sync_error(self, err: str) -> None:
+        if not self._shutting_down:
+            self.log_requested.emit(f"[X] Library Error: {err}")
 
     @Slot()
-    def _on_reconcile_teardown(self) -> None:
-        thread = self._reconcile_thread
-        worker = self._reconcile_worker
-        self._reconcile_worker = None
-        self._reconcile_thread = None
+    def _on_catalog_sync_teardown(self) -> None:
+        thread = self._catalog_thread
+        worker = self._catalog_worker
+        self._catalog_worker = None
+        self._catalog_thread = None
         finalize_finished_qthread(thread, worker=worker)
         del worker
 
-    @Slot()
-    def reload_candidates(self) -> None:
-        """Refresh candidate table from SQLite immediately and trigger async disk reconciliation."""
-        self.refresh_candidates_from_db()
-        self.start_candidate_reconciliation()
+        if not self._shutting_down and self._pending_catalog_ops:
+            next_mode, next_paths, next_folder = self._pending_catalog_ops.pop(0)
+            self._start_catalog_sync_worker(
+                next_mode, paths=next_paths, folder=next_folder
+            )
+
+    @Slot(QTreeWidgetItem, int)
+    def _on_db_tree_item_changed(self, item: QTreeWidgetItem, column: int) -> None:
+        self._capture_db_check_states()
+        self._update_selected_db_summary()
+
+    def _select_all_databases(self) -> None:
+        self._db_tree.blockSignals(True)
+        for i in range(self._db_tree.topLevelItemCount()):
+            parent = self._db_tree.topLevelItem(i)
+            if parent is None:
+                continue
+            checked_any = False
+            for j in range(parent.childCount()):
+                child = parent.child(j)
+                if child is None:
+                    continue
+                raw = child.data(0, Qt.ItemDataRole.UserRole)
+                is_available = (
+                    self._db_availability_cache.get(Path(raw), True) if raw else True
+                )
+                if is_available:
+                    child.setCheckState(0, Qt.CheckState.Checked)
+                    checked_any = True
+            parent.setCheckState(
+                0, Qt.CheckState.Checked if checked_any else Qt.CheckState.Unchecked
+            )
+        self._db_tree.blockSignals(False)
+        self._capture_db_check_states()
+        self._update_selected_db_summary()
+
+    def _deselect_all_databases(self) -> None:
+        self._db_tree.blockSignals(True)
+        for i in range(self._db_tree.topLevelItemCount()):
+            parent = self._db_tree.topLevelItem(i)
+            if parent is None:
+                continue
+            parent.setCheckState(0, Qt.CheckState.Unchecked)
+            for j in range(parent.childCount()):
+                child = parent.child(j)
+                if child is not None:
+                    child.setCheckState(0, Qt.CheckState.Unchecked)
+        self._db_tree.blockSignals(False)
+        self._capture_db_check_states()
+        self._update_selected_db_summary()
+
+    def _update_selected_db_summary(self) -> None:
+        selected_paths = set(self.get_selected_database_paths())
+        selected_count = len(selected_paths)
+        total_tracks = sum(
+            e.track_count for e in self._catalog_entries if e.file_path in selected_paths
+        )
+        self._selected_dbs_summary_label.setText(
+            f"Selected: {selected_count} databases ({total_tracks:,} tracks)"
+        )
+
+    def get_selected_database_paths(self) -> list[Path]:
+        """Collect all file paths checked in the target database tree."""
+        paths: list[Path] = []
+        for i in range(self._db_tree.topLevelItemCount()):
+            parent = self._db_tree.topLevelItem(i)
+            if parent is None:
+                continue
+            for j in range(parent.childCount()):
+                child = parent.child(j)
+                if child is not None and child.checkState(0) == Qt.CheckState.Checked:
+                    raw = child.data(0, Qt.ItemDataRole.UserRole)
+                    if raw:
+                        paths.append(Path(raw))
+        return paths
+
+    # --------------------------------------------------------------------------
+    # Report Export (Modal Save As vs Non-Modal Programmatic API)
+    # --------------------------------------------------------------------------
+
+    def _prompt_and_export_report(
+        self, format_type: str = REPORT_FORMAT_JSON
+    ) -> Path | None:
+        """Open native Save As dialog defaulting to output_dir, then export report."""
+        settings = self._settings_repo.load() if self._settings_repo else None
+        output_dir = settings.paths.output_dir if settings else Path("output")
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        ext_map = {
+            REPORT_FORMAT_CSV: ("csv", "CSV Report (*.csv);;All Files (*)"),
+            REPORT_FORMAT_JSON: ("json", "JSON Report (*.json);;All Files (*)"),
+            REPORT_FORMAT_MD: ("md", "Markdown Report (*.md);;All Files (*)"),
+        }
+        ext, file_filter = ext_map.get(format_type, ("json", "All Files (*)"))
+        suggested = str(output_dir / f"asterismo_report_{timestamp}.{ext}")
+
+        chosen, _ = QFileDialog.getSaveFileName(
+            self,
+            ui_strings.SCANNER_DIALOG_EXPORT_TITLE,
+            suggested,
+            file_filter,
+        )
+        if not chosen:
+            return None
+        return self.export_report(format_type=format_type, target_path=Path(chosen))
 
     @Slot(str)
-    def export_report(self, format_type: str = REPORT_FORMAT_JSON) -> Path | None:
-        """Export candidate match hits into a structured audit report."""
+    def export_report(
+        self,
+        format_type: str = REPORT_FORMAT_JSON,
+        target_path: Path | None = None,
+    ) -> Path | None:
+        """Export candidate match hits into a structured audit report (non-modal)."""
         settings = self._settings_repo.load() if self._settings_repo else None
         output_dir = settings.paths.output_dir if settings else Path("output")
 
@@ -883,8 +1617,12 @@ class ScannerView(QWidget):
                 records=records,
                 output_dir=output_dir,
                 format_type=format_type,
+                target_path=target_path,
             )
-            msg = f"[+] Exported {len(records)} match record(s) to {out_file.name} ({format_type.upper()})"
+            msg = (
+                f"[+] Exported {len(records)} match record(s) to "
+                f"{out_file.name} ({format_type.upper()})"
+            )
             self.log_requested.emit(msg)
             return out_file
         except Exception as exc:
@@ -893,113 +1631,9 @@ class ScannerView(QWidget):
             self.log_requested.emit(f"[!] {err}")
             return None
 
-    @Slot(str)
-    def _apply_candidate_filter(self, filter_text: str = "") -> None:
-        """Filter candidate table in memory."""
-        query = filter_text.strip().lower()
-        self._cand_table.setRowCount(0)
-
-        for cand in self._candidates:
-            if query and query not in cand.file_name.lower() and query not in cand.relative_path.lower():
-                continue
-
-            row = self._cand_table.rowCount()
-            self._cand_table.insertRow(row)
-
-            # Checkbox item
-            cb_item = QTableWidgetItem()
-            cb_item.setFlags(Qt.ItemFlag.ItemIsUserCheckable |
-                             Qt.ItemFlag.ItemIsEnabled)
-            cb_item.setCheckState(Qt.CheckState.Checked if cand.status !=
-                                  ScanCandidateStatus.MISSING else Qt.CheckState.Unchecked)
-            cb_item.setData(Qt.ItemDataRole.UserRole, cand.id)
-            self._cand_table.setItem(row, 0, cb_item)
-
-            # Status badge
-            status_item = QTableWidgetItem(cand.status.value.upper())
-            if cand.status == ScanCandidateStatus.SCANNED:
-                status_item.setForeground(QColor("#16a34a"))
-            elif cand.status == ScanCandidateStatus.MISSING:
-                status_item.setForeground(QColor("#dc2626"))
-            else:
-                status_item.setForeground(QColor("#d97706"))
-            self._cand_table.setItem(row, 1, status_item)
-
-            # File Name & Path
-            name_item = QTableWidgetItem(cand.file_name)
-            name_item.setToolTip(cand.relative_path)
-            self._cand_table.setItem(row, 2, name_item)
-
-            # Duration
-            self._cand_table.setItem(row, 3, QTableWidgetItem(
-                _format_duration(cand.duration_seconds)))
-
-            # Quick Scanned
-            quick_text = cand.quick_scanned_at[:19] if cand.quick_scanned_at else "-"
-            self._cand_table.setItem(row, 4, QTableWidgetItem(quick_text))
-
-            # Long Scanned
-            long_text = cand.long_scanned_at[:19] if cand.long_scanned_at else "-"
-            self._cand_table.setItem(row, 5, QTableWidgetItem(long_text))
-
-            # Matches Count (preloaded in memory via single GROUP BY query)
-            match_count = self._match_counts.get(cand.id, 0) if cand.id else 0
-            match_item = QTableWidgetItem(str(match_count))
-            if match_count > 0:
-                match_item.setForeground(Qt.GlobalColor.cyan)
-                match_item.setToolTip(f"{match_count} match hits detected")
-            self._cand_table.setItem(row, 6, match_item)
-
-    # ------------------- Database Selector Helpers -------------------
-
-    @Slot(QTreeWidgetItem, int)
-    def _on_db_tree_item_changed(self, item: QTreeWidgetItem, column: int) -> None:
-        self._update_selected_db_summary()
-
-    def _select_all_databases(self) -> None:
-        self._db_tree.blockSignals(True)
-        for i in range(self._db_tree.topLevelItemCount()):
-            parent = self._db_tree.topLevelItem(i)
-            parent.setCheckState(0, Qt.CheckState.Checked)
-            for j in range(parent.childCount()):
-                parent.child(j).setCheckState(0, Qt.CheckState.Checked)
-        self._db_tree.blockSignals(False)
-        self._update_selected_db_summary()
-
-    def _deselect_all_databases(self) -> None:
-        self._db_tree.blockSignals(True)
-        for i in range(self._db_tree.topLevelItemCount()):
-            parent = self._db_tree.topLevelItem(i)
-            parent.setCheckState(0, Qt.CheckState.Unchecked)
-            for j in range(parent.childCount()):
-                parent.child(j).setCheckState(0, Qt.CheckState.Unchecked)
-        self._db_tree.blockSignals(False)
-        self._update_selected_db_summary()
-
-    def _update_selected_db_summary(self) -> None:
-        selected_paths = self.get_selected_database_paths()
-        selected_count = len(selected_paths)
-        total_tracks = sum(
-            e.track_count for e in self._catalog_entries if e.file_path in selected_paths
-        )
-        self._selected_dbs_summary_label.setText(
-            f"Selected: {selected_count} databases ({total_tracks:,} tracks)"
-        )
-
-    def get_selected_database_paths(self) -> list[Path]:
-        """Collect all file paths checked in the target database tree."""
-        paths: list[Path] = []
-        for i in range(self._db_tree.topLevelItemCount()):
-            parent = self._db_tree.topLevelItem(i)
-            for j in range(parent.childCount()):
-                child = parent.child(j)
-                if child.checkState(0) == Qt.CheckState.Checked:
-                    raw = child.data(0, Qt.ItemDataRole.UserRole)
-                    if raw:
-                        paths.append(Path(raw))
-        return paths
-
-    # ------------------- Candidate Selection Helpers -------------------
+    # --------------------------------------------------------------------------
+    # Candidate Selection & Match Inspector
+    # --------------------------------------------------------------------------
 
     def _select_all_candidates(self) -> None:
         for row in range(self._cand_table.rowCount()):
@@ -1030,12 +1664,11 @@ class ScannerView(QWidget):
 
     @Slot()
     def _on_candidate_selected(self) -> None:
-        """Display match records for the currently selected candidate in the lower table."""
+        """Display match records for the currently selected candidate."""
         selected_rows = self._cand_table.selectionModel().selectedRows()
         if not selected_rows:
             self._matches_table.setRowCount(0)
-            self._matches_title.setText(
-                "Detected Hits (Select a candidate to view matches):")
+            self._matches_title.setText(ui_strings.SCANNER_SECTION_MATCHES)
             return
 
         row = selected_rows[0].row()
@@ -1048,56 +1681,55 @@ class ScannerView(QWidget):
         if cand is None:
             return
 
+        pal = get_palette(self._theme)
         matches = self._candidate_repo.get_matches_for_candidate(cand_id)
         self._matches_title.setText(
-            f"Detected Hits for '{cand.file_name}' ({len(matches)} matches):")
+            f"Detected Hits for '{cand.file_name}' ({len(matches)} matches):"
+        )
         self._matches_table.setRowCount(0)
 
         for m in matches:
             m_row = self._matches_table.rowCount()
             self._matches_table.insertRow(m_row)
 
-            # 0: Engine
             engine_str = (m.engine or ENGINE_NAME_AUDFPRINT).upper()
             engine_item = QTableWidgetItem(engine_str)
             if engine_str == "AUDFPRINT":
-                engine_item.setForeground(Qt.GlobalColor.cyan)
+                engine_item.setForeground(QColor(pal.accent))
             elif engine_str == "SHAZAM":
-                engine_item.setForeground(Qt.GlobalColor.magenta)
+                engine_item.setForeground(QColor(pal.status_ok_text))
             elif engine_str == "ACOUSTID":
-                engine_item.setForeground(Qt.GlobalColor.yellow)
+                engine_item.setForeground(QColor(pal.status_missing_text))
             else:
-                engine_item.setForeground(Qt.GlobalColor.green)
+                engine_item.setForeground(QColor(pal.text_primary))
             self._matches_table.setItem(m_row, 0, engine_item)
 
-            # 1: Matched Title
             clean_track = extract_crossplatform_filename(m.matched_track)
             track_item = QTableWidgetItem(clean_track)
             track_item.setToolTip(m.matched_track)
             self._matches_table.setItem(m_row, 1, track_item)
 
-            # 2: Source Database
-            self._matches_table.setItem(
-                m_row, 2, QTableWidgetItem(m.matched_database))
+            self._matches_table.setItem(m_row, 2, QTableWidgetItem(m.matched_database))
 
-            # 3: Aligned / Details
-            if m.engine == ENGINE_NAME_AUDFPRINT:
-                details_text = f"{m.aligned_hashes} hashes"
-            else:
-                details_text = m.details_json or "-"
-            self._matches_table.setItem(
-                m_row, 3, QTableWidgetItem(details_text))
+            details_text = (
+                f"{m.aligned_hashes} hashes"
+                if m.engine == ENGINE_NAME_AUDFPRINT
+                else (m.details_json or "-")
+            )
+            self._matches_table.setItem(m_row, 3, QTableWidgetItem(details_text))
 
-            # 4: Offset (s)
-            offset_text = f"{m.offset_seconds:.2f}" if m.offset_seconds is not None else "-"
-            self._matches_table.setItem(
-                m_row, 4, QTableWidgetItem(offset_text))
+            offset_text = (
+                f"{m.offset_seconds:.2f}" if m.offset_seconds is not None else "-"
+            )
+            self._matches_table.setItem(m_row, 4, QTableWidgetItem(offset_text))
 
-            # 5: Confidence
             self._matches_table.setItem(
-                m_row, 5, QTableWidgetItem(f"{m.confidence:.1%}"))
+                m_row, 5, QTableWidgetItem(f"{m.confidence:.1%}")
+            )
 
-    # ------------------- Scan Orchestration Lifecycle -------------------
+    # --------------------------------------------------------------------------
+    # Scan Orchestration & Bounded 3-Worker Shutdown
+    # --------------------------------------------------------------------------
 
     @Slot()
     def start_scan(self) -> None:
@@ -1109,22 +1741,26 @@ class ScannerView(QWidget):
         if not selected_candidates:
             self._status_label.setText("No candidates selected.")
             self.log_requested.emit(
-                "[!] Scan aborted: No candidate audio tracks selected.")
+                "[!] Scan aborted: No candidate audio tracks selected."
+            )
             return
 
         enabled_engines = self.get_enabled_engines()
         if not enabled_engines:
             self._status_label.setText("No recognition engines selected.")
             self.log_requested.emit(
-                "[!] Scan aborted: At least one recognition engine must be enabled.")
+                "[!] Scan aborted: At least one recognition engine must be enabled."
+            )
             return
 
         selected_dbs = self.get_selected_database_paths()
         if ENGINE_NAME_AUDFPRINT in enabled_engines and not selected_dbs:
             self._status_label.setText(
-                "No target databases selected for Local matching.")
+                "No target databases selected for Local matching."
+            )
             self.log_requested.emit(
-                "[!] Scan aborted: At least one target .pklz database must be selected when Local engine is enabled.")
+                "[!] Scan aborted: At least one target .pklz database must be selected when Local engine is enabled."
+            )
             return
 
         if (
@@ -1132,9 +1768,12 @@ class ScannerView(QWidget):
             and not self._cb_allow_cloud_long_scan.isChecked()
             and ENGINE_NAME_AUDFPRINT not in enabled_engines
         ):
-            self._status_label.setText("Long Scan omitted: Cloud permutations permission is not enabled.")
+            self._status_label.setText(
+                "Long Scan omitted: Cloud permutations permission is not enabled."
+            )
             self.log_requested.emit(
-                "[!] Long Scan omitted: Cloud permutations permission is not enabled.")
+                "[!] Long Scan omitted: Cloud permutations permission is not enabled."
+            )
             return
 
         scan_mode = self.get_scan_mode()
@@ -1164,8 +1803,14 @@ class ScannerView(QWidget):
         webhook_service = None
         if self._secrets_store:
             secrets = self._secrets_store.load()
-            if secrets and secrets.discord_webhook_url and secrets.discord_webhook_url.strip():
-                webhook_service = DiscordWebhookService(secrets.discord_webhook_url.strip())
+            if (
+                secrets
+                and secrets.discord_webhook_url
+                and secrets.discord_webhook_url.strip()
+            ):
+                webhook_service = DiscordWebhookService(
+                    secrets.discord_webhook_url.strip()
+                )
 
         self._worker_thread = QThread(self)
         self._worker = MatcherWorker(
@@ -1192,24 +1837,28 @@ class ScannerView(QWidget):
 
     @Slot()
     def cancel_scan(self) -> None:
-        """Request graceful abort of active scan worker."""
         if self._worker is not None:
             self._worker.cancel()
             self._status_label.setText("Cancelling scan...")
 
     def request_cancel(self) -> None:
-        """Request cooperative cancellation of active scan and candidate reconciliation workers."""
+        """Request cooperative cancellation of scan, candidate, and catalog workers."""
         self._shutting_down = True
+        self._pending_ingest_paths.clear()
+        self._pending_catalog_ops.clear()
         if self._worker is not None and is_thread_running(self._worker_thread):
             self._worker.cancel()
-        if self._reconcile_worker is not None and is_thread_running(self._reconcile_thread):
-            self._reconcile_worker.cancel()
+        if self._cand_worker is not None and is_thread_running(self._cand_thread):
+            self._cand_worker.cancel()
+        if self._catalog_worker is not None and is_thread_running(self._catalog_thread):
+            self._catalog_worker.cancel()
 
     def shutdown_worker(self, timeout_ms: int = WORKER_SHUTDOWN_TIMEOUT_MS) -> bool:
-        """Stop active MatcherWorker and CandidateReconcileWorker threads within shared budget."""
+        """Stop all 3 Scanner worker threads within the shared timeout budget."""
         self.request_cancel()
         deadline = time.monotonic() + max(0, int(timeout_ms)) / 1000.0
 
+        # 1. MatcherWorker
         thread = self._worker_thread
         worker = self._worker
 
@@ -1243,40 +1892,76 @@ class ScannerView(QWidget):
         self._worker = None
         self._worker_thread = None
 
-        rec_thread = self._reconcile_thread
-        rec_worker = self._reconcile_worker
+        # 2. CandidateVerifyWorker / CandidateIngestWorker
+        cand_thread = self._cand_thread
+        cand_worker = self._cand_worker
 
-        def _disconnect_reconcile() -> None:
-            if rec_worker is not None:
+        def _disconnect_cand() -> None:
+            if cand_worker is not None:
+                for sig_name, slot in (
+                    ("status_changed", self._on_cand_worker_status),
+                    ("ingestion_completed", self._on_ingestion_completed),
+                    ("verification_completed", self._on_verification_completed),
+                    ("error_occurred", self._on_cand_worker_error),
+                ):
+                    sig = getattr(cand_worker, sig_name, None)
+                    if sig is not None:
+                        try:
+                            sig.disconnect(slot)
+                        except RuntimeError:
+                            pass
+            if cand_thread is not None:
+                try:
+                    cand_thread.finished.disconnect(self._on_cand_worker_teardown)
+                except RuntimeError:
+                    pass
+
+        rem_ms = max(0, int((deadline - time.monotonic()) * 1000.0))
+        stopped_cand = shutdown_qthread(
+            cand_thread,
+            cand_worker,
+            timeout_ms=rem_ms,
+            disconnect_signals=_disconnect_cand,
+        )
+        self._cand_worker = None
+        self._cand_thread = None
+
+        # 3. CatalogSyncWorker
+        cat_thread = self._catalog_thread
+        cat_worker = self._catalog_worker
+
+        def _disconnect_cat() -> None:
+            if cat_worker is not None:
                 for sig, slot in (
-                    (rec_worker.status_changed, self._on_reconcile_status),
-                    (rec_worker.reconciliation_completed, self._on_reconcile_completed),
-                    (rec_worker.error_occurred, self._on_reconcile_error),
+                    (cat_worker.status_changed, self._on_cand_worker_status),
+                    (cat_worker.sync_completed, self._on_catalog_sync_completed),
+                    (cat_worker.availability_probed, self._on_catalog_availability_probed),
+                    (cat_worker.error_occurred, self._on_catalog_sync_error),
                 ):
                     try:
                         sig.disconnect(slot)
                     except RuntimeError:
                         pass
-            if rec_thread is not None:
+            if cat_thread is not None:
                 try:
-                    rec_thread.finished.disconnect(self._on_reconcile_teardown)
+                    cat_thread.finished.disconnect(self._on_catalog_sync_teardown)
                 except RuntimeError:
                     pass
 
         rem_ms = max(0, int((deadline - time.monotonic()) * 1000.0))
-        stopped_reconcile = shutdown_qthread(
-            rec_thread,
-            rec_worker,
+        stopped_cat = shutdown_qthread(
+            cat_thread,
+            cat_worker,
             timeout_ms=rem_ms,
-            disconnect_signals=_disconnect_reconcile,
+            disconnect_signals=_disconnect_cat,
         )
-        self._reconcile_worker = None
-        self._reconcile_thread = None
-        return stopped_scan and stopped_reconcile
+        self._catalog_worker = None
+        self._catalog_thread = None
+
+        return stopped_scan and stopped_cand and stopped_cat
 
     @Slot(str, str)
     def _on_variation_progress(self, filename: str, variation_label: str) -> None:
-        """Update status label during long scan acoustic permutations."""
         self._status_label.setText(f"Scanning '{filename}' [{variation_label}]...")
 
     @Slot(int, int, str)
@@ -1287,19 +1972,15 @@ class ScannerView(QWidget):
 
     @Slot(object)
     def _on_candidate_completed(self, result: object) -> None:
-        """Update candidate table row state from SQLite without walking disk."""
         self.refresh_candidates_from_db()
 
     @Slot(list)
     def _on_scan_completed(self, results: list) -> None:
-        """Process scan completion event from SQLite without walking disk."""
         self.refresh_candidates_from_db()
-        self._status_label.setText(
-            f"Scan finished. Processed {len(results)} tracks.")
+        self._status_label.setText(f"Scan finished. Processed {len(results)} tracks.")
 
     @Slot()
     def _on_worker_teardown(self) -> None:
-        """Restore button states when worker terminates."""
         thread = self._worker_thread
         worker = self._worker
         self._worker = None

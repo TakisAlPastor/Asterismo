@@ -523,6 +523,10 @@ def test_database_catalog_view_rapid_selection_latest_wins_and_cache_hit(
 
     mock_service = create_autospec(CatalogService, instance=True)
     mock_service.list_catalog.return_value = entries
+    mock_service.list_sources.return_value = []
+    mock_service.probe_availability.return_value = {
+        p: True for p in (db_a, db_b, db_c, db_cached)
+    }
     mock_service.get_catalog_summary.return_value = {
         "total_databases": 4,
         "total_tracks": 8,
@@ -530,7 +534,7 @@ def test_database_catalog_view_rapid_selection_latest_wins_and_cache_hit(
         "total_size_bytes": 16,
     }
 
-    def _cached_lookup(file_path: Path) -> list[str] | None:
+    def _cached_lookup(file_path: Path, allow_offline: bool = False) -> list[str] | None:
         if file_path.resolve() == db_cached.resolve():
             return ["Cached Track 1", "Cached Track 2"]
         return None
