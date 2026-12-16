@@ -65,12 +65,27 @@ def test_release_workflow_triggers_and_least_privilege_permissions() -> None:
     assert "contents: write" not in perms_block
 
 
+def test_validate_job_enforces_version_parity_and_least_privilege() -> None:
+    """validate job runs first with read-only permissions and exposes release outputs."""
+    content = _read_workflow()
+    job = _extract_job_block(content, "validate")
+
+    assert "runs-on: ubuntu-latest" in job
+    assert "contents: write" not in job
+    assert "scripts/validate_release.py" in job
+    assert "release_version:" in job
+    assert "is_prerelease:" in job
+
+
 def test_build_windows_job_invariants() -> None:
     """build-windows runs on windows-latest, omits build-time binaries, builds, smoke-tests, and zips."""
     content = _read_workflow()
     job = _extract_job_block(content, "build-windows")
 
     assert "runs-on: windows-latest" in job
+    assert "needs: [validate]" in job
+    assert "needs.validate.outputs.release_version" in job
+    assert "${{ github.ref" not in job
     assert "contents: write" not in job
     assert "fetch_binaries.py" not in job
     assert "uv sync --frozen --group packaging" in job
@@ -94,6 +109,9 @@ def test_build_linux_job_invariants() -> None:
     job = _extract_job_block(content, "build-linux")
 
     assert "runs-on: ubuntu-22.04" in job
+    assert "needs: [validate]" in job
+    assert "needs.validate.outputs.release_version" in job
+    assert "${{ github.ref" not in job
     assert "contents: write" not in job
     assert "fetch_binaries.py" not in job
     assert "uv sync --frozen --group packaging" in job
@@ -122,9 +140,12 @@ def test_publish_job_scopes_write_permission_and_generates_checksums() -> None:
     content = _read_workflow()
     job = _extract_job_block(content, "publish")
 
-    assert "build-windows" in job and "build-linux" in job
+    assert "validate" in job and "build-windows" in job and "build-linux" in job
     assert "startsWith(github.ref, 'refs/tags/v')" in job
     assert "contents: write" in job
     assert "SHA256SUMS.txt" in job
     assert "sha256sum" in job
-    assert "gh release" in job or "softprops/action-gh-release" in job
+    assert "gh release create" in job
+    assert "--verify-tag" in job
+    assert "--prerelease" in job
+    assert "needs.validate.outputs.is_prerelease" in job
