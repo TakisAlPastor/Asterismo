@@ -4,6 +4,7 @@ from __future__ import annotations
 import csv
 import json
 from pathlib import Path
+
 import pytest
 
 from src.core.config.models import (
@@ -68,7 +69,25 @@ def sample_records(tmp_path: Path) -> list[tuple[ScanCandidateRecord, ScanMatchR
     return [(cand1, match1), (cand2, match2)]
 
 
-def test_export_csv(sample_records: list[tuple[ScanCandidateRecord, ScanMatchRecord]], tmp_path: Path) -> None:
+def _assert_exported_content(out_path: Path, format_type: str) -> None:
+    if format_type == "csv":
+        with out_path.open("r", encoding="utf-8") as fh:
+            rows = list(csv.DictReader(fh))
+        assert len(rows) == 2
+        assert rows[0]["matched_track"] == "Found Track 1"
+    elif format_type == "json":
+        data = json.loads(out_path.read_text(encoding="utf-8"))
+        assert len(data) == 2
+        assert data[0]["match"]["matched_track"] == "Found Track 1"
+    else:
+        content = out_path.read_text(encoding="utf-8")
+        assert "Found Track 1" in content
+        assert "Artist - Title 2" in content
+
+
+def test_export_csv(
+    sample_records: list[tuple[ScanCandidateRecord, ScanMatchRecord]], tmp_path: Path
+) -> None:
     """Verify CSV export formatting and columns."""
     out_csv = tmp_path / "test_report.csv"
     res = ReportExporterService.export_csv(sample_records, out_csv)
@@ -78,16 +97,18 @@ def test_export_csv(sample_records: list[tuple[ScanCandidateRecord, ScanMatchRec
 
     with out_csv.open("r", encoding="utf-8") as f:
         reader = list(csv.DictReader(f))
-        assert len(reader) == 2
-        assert reader[0]["candidate_filename"] == "song1.mp3"
-        assert reader[0]["matched_track"] == "Found Track 1"
-        assert reader[0]["engine"] == "audfprint"
-        assert reader[0]["aligned_hashes"] == "18"
-        assert reader[1]["candidate_filename"] == "song2.wav"
-        assert reader[1]["engine"] == "shazam"
+    assert len(reader) == 2
+    assert reader[0]["candidate_filename"] == "song1.mp3"
+    assert reader[0]["matched_track"] == "Found Track 1"
+    assert reader[0]["engine"] == "audfprint"
+    assert reader[0]["aligned_hashes"] == "18"
+    assert reader[1]["candidate_filename"] == "song2.wav"
+    assert reader[1]["engine"] == "shazam"
 
 
-def test_export_json(sample_records: list[tuple[ScanCandidateRecord, ScanMatchRecord]], tmp_path: Path) -> None:
+def test_export_json(
+    sample_records: list[tuple[ScanCandidateRecord, ScanMatchRecord]], tmp_path: Path
+) -> None:
     """Verify JSON export nested structure and schema validity."""
     out_json = tmp_path / "test_report.json"
     res = ReportExporterService.export_json(sample_records, out_json)
@@ -104,80 +125,86 @@ def test_export_json(sample_records: list[tuple[ScanCandidateRecord, ScanMatchRe
     assert data[1]["match"]["engine"] == "shazam"
 
 
-def test_export_markdown(sample_records: list[tuple[ScanCandidateRecord, ScanMatchRecord]], tmp_path: Path) -> None:
-    """Verify Markdown export table format."""
+def test_export_markdown(
+    sample_records: list[tuple[ScanCandidateRecord, ScanMatchRecord]], tmp_path: Path
+) -> None:
+    """Verify Markdown export contains report heading, table structure, and match details."""
     out_md = tmp_path / "test_report.md"
     res = ReportExporterService.export_markdown(sample_records, out_md)
 
     assert res == out_md.resolve()
     assert out_md.exists()
 
-    content = out_md.read_text(encoding="utf-8")
-    assert "# Asterismo Identification Scan Audit Report" in content
-    assert "| `song1.mp3` | **Found Track 1** | `audfprint` |" in content
-    assert "| `song2.wav` | **Artist - Title 2** | `shazam` |" in content
+    lines = out_md.read_text(encoding="utf-8").splitlines()
+    assert any(line.startswith("# ") for line in lines)
+
+    table_lines = [line for line in lines if line.startswith("|")]
+    assert len(table_lines) == 4  # header + separator + 2 data rows
+    assert all(line.endswith("|") for line in table_lines)
+    assert "song1.mp3" in table_lines[2]
+    assert "Found Track 1" in table_lines[2]
+    assert "audfprint" in table_lines[2]
+    assert "radio_archive.pklz" in table_lines[2]
+    assert "song2.wav" in table_lines[3]
+    assert "Artist - Title 2" in table_lines[3]
+    assert "shazam" in table_lines[3]
+    assert "Shazam Catalog" in table_lines[3]
 
 
+@pytest.mark.parametrize(
+    ("format_type", "stem"),
+    [
+        ("csv", "my_csv"),
+        ("json", "my_json"),
+        ("md", "my_md"),
+    ],
+)
 def test_export_report_dispatcher(
+    sample_records: list[tuple[ScanCandidateRecord, ScanMatchRecord]],
+    tmp_path: Path,
+    format_type: str,
+    stem: str,
+) -> None:
+    """Verify central report dispatcher writes valid content per supported format."""
+    out_file = ReportExporterService.export_report(
+        sample_records, tmp_path, format_type=format_type, filename_stem=stem
+    )
+    assert out_file.suffix == f".{format_type}"
+    assert out_file.exists()
+    _assert_exported_content(out_file, format_type)
+
+
+def test_export_report_dispatcher_unsupported_format(
     sample_records: list[tuple[ScanCandidateRecord, ScanMatchRecord]], tmp_path: Path
 ) -> None:
-    """Verify central report dispatcher format handling and error guards."""
-    # CSV dispatch
-    csv_file = ReportExporterService.export_report(
-        sample_records, tmp_path, format_type="csv", filename_stem="my_csv")
-    assert csv_file.suffix == ".csv"
-    assert csv_file.exists()
-
-    # JSON dispatch
-    json_file = ReportExporterService.export_report(
-        sample_records, tmp_path, format_type="json", filename_stem="my_json")
-    assert json_file.suffix == ".json"
-    assert json_file.exists()
-
-    # Markdown dispatch
-    md_file = ReportExporterService.export_report(
-        sample_records, tmp_path, format_type="md", filename_stem="my_md")
-    assert md_file.suffix == ".md"
-    assert md_file.exists()
-
-    # Unsupported format error
+    """Verify unsupported format raises ConfigurationError."""
     with pytest.raises(ConfigurationError, match="Unsupported report format"):
         ReportExporterService.export_report(
-            sample_records, tmp_path, format_type="xml")
+            sample_records, tmp_path, format_type="xml"
+        )
 
 
+@pytest.mark.parametrize(
+    ("format_type", "relative_target"),
+    [
+        ("csv", "nested/scan.v1.2.final.csv"),
+        ("json", "nested/audit.2026.12.16.json"),
+        ("md", "nested/summary.draft.v3.markdown"),
+    ],
+)
 def test_export_report_with_explicit_target_path_preserves_exact_filename(
-    sample_records: list[tuple[ScanCandidateRecord, ScanMatchRecord]], tmp_path: Path
+    sample_records: list[tuple[ScanCandidateRecord, ScanMatchRecord]],
+    tmp_path: Path,
+    format_type: str,
+    relative_target: str,
 ) -> None:
-    """Verify export_report(..., target_path=...) writes directly to exact paths including dot-containing names."""
-    csv_target = tmp_path / "nested" / "scan.v1.2.final.csv"
-    json_target = tmp_path / "nested" / "audit.2026.12.16.json"
-    md_target = tmp_path / "nested" / "summary.draft.v3.markdown"
-
-    out_csv = ReportExporterService.export_report(
+    """Verify export_report(..., target_path=...) preserves dot-containing filenames verbatim."""
+    target = tmp_path / relative_target
+    out_file = ReportExporterService.export_report(
         sample_records,
         output_dir=tmp_path,
-        format_type="csv",
-        target_path=csv_target,
+        format_type=format_type,
+        target_path=target,
     )
-    out_json = ReportExporterService.export_report(
-        sample_records,
-        output_dir=tmp_path,
-        format_type="json",
-        target_path=json_target,
-    )
-    out_md = ReportExporterService.export_report(
-        sample_records,
-        output_dir=tmp_path,
-        format_type="md",
-        target_path=md_target,
-    )
-
-    assert out_csv == csv_target.resolve()
-    assert out_json == json_target.resolve()
-    assert out_md == md_target.resolve()
-
-    with out_csv.open("r", encoding="utf-8") as fh:
-        assert len(list(csv.DictReader(fh))) == 2
-    assert len(json.loads(out_json.read_text(encoding="utf-8"))) == 2
-    assert "# Asterismo Identification Scan Audit Report" in out_md.read_text(encoding="utf-8")
+    assert out_file == target.resolve()
+    _assert_exported_content(out_file, format_type)

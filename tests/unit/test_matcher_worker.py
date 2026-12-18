@@ -9,6 +9,7 @@ from PySide6.QtWidgets import QApplication
 
 from src.core.config.constants import ENGINE_NAME_AUDFPRINT, ENGINE_NAME_SHAZAM
 from src.core.config.models import (
+    LocalMatchResult,
     MatchOptions,
     ScanCandidateRecord,
     ScanMatchRecord,
@@ -22,6 +23,7 @@ from src.core.matcher.multi_matcher import (
     MultiEngineCandidateResult,
     MultiEngineMatcherService,
 )
+from src.core.notifications import DiscordWebhookService
 from src.ui.workers.matcher_worker import MatcherWorker
 
 
@@ -36,6 +38,20 @@ def sample_candidate(tmp_path: Path) -> ScanCandidateRecord:
         file_size_bytes=len(audio_file.read_bytes()),
         duration_seconds=30.0,
         id=1,
+    )
+
+
+@pytest.fixture
+def second_candidate(tmp_path: Path) -> ScanCandidateRecord:
+    audio_file = tmp_path / "second.mp3"
+    audio_file.write_bytes(b"\xFF\xFB\x90\x00" * 10)
+    return ScanCandidateRecord(
+        file_path=audio_file,
+        file_name="second.mp3",
+        relative_path="second.mp3",
+        file_size_bytes=audio_file.stat().st_size,
+        duration_seconds=15.0,
+        id=2,
     )
 
 
@@ -119,7 +135,6 @@ def test_matcher_worker_cancellation(qapp: QApplication, sample_candidate: ScanC
     worker.log_emitted.connect(log_events.append)
     worker.finished.connect(lambda: finished_called.append(True))
 
-    # Pre-cancel before run
     worker.cancel()
     worker.run()
 
@@ -165,7 +180,6 @@ def test_matcher_worker_legacy_fallback(qapp: QApplication, sample_candidate: Sc
         offset_seconds=12.0,
         aligned_hashes=42,
     )
-    from src.core.config.models import LocalMatchResult
     local_res = LocalMatchResult(
         candidate_path=sample_candidate.file_path,
         candidate_id=1,
@@ -195,42 +209,43 @@ def test_matcher_worker_legacy_fallback(qapp: QApplication, sample_candidate: Sc
     assert len(completed_events) == 1
 
 
-def test_matcher_worker_teardown_invoked(qapp: QApplication, sample_candidate: ScanCandidateRecord) -> None:
-    """Verify MatcherWorker invokes aclose on service on completion, cancellation, and error."""
-    # 1. Success case
+@pytest.mark.parametrize("outcome", ["success", "cancel", "error"])
+def test_matcher_worker_teardown_invoked(
+    qapp: QApplication,
+    sample_candidate: ScanCandidateRecord,
+    outcome: str,
+) -> None:
+    """Verify MatcherWorker invokes aclose on service and emits finished on completion, cancellation, and error."""
     mock_service = MagicMock(spec=MultiEngineMatcherService)
-    mock_service.match_candidate = AsyncMock(return_value=MultiEngineCandidateResult(
-        candidate_path=sample_candidate.file_path,
-        candidate_id=1,
-        matches=(),
-        engines_queried=(ENGINE_NAME_SHAZAM,),
-        elapsed_seconds=0.1,
-    ))
     mock_service.aclose = AsyncMock()
+    if outcome == "success":
+        mock_service.match_candidate = AsyncMock(
+            return_value=MultiEngineCandidateResult(
+                candidate_path=sample_candidate.file_path,
+                candidate_id=1,
+                matches=(),
+                engines_queried=(ENGINE_NAME_SHAZAM,),
+                elapsed_seconds=0.1,
+            )
+        )
+    elif outcome == "error":
+        mock_service.match_candidate = AsyncMock(
+            side_effect=RuntimeError("Fatal scan failure")
+        )
 
-    worker = MatcherWorker(matcher_service=mock_service,
-                           candidates=[sample_candidate])
+    worker = MatcherWorker(
+        matcher_service=mock_service,
+        candidates=[sample_candidate],
+    )
+    finished: list[bool] = []
+    worker.finished.connect(lambda: finished.append(True))
+    if outcome == "cancel":
+        worker.cancel()
+
     worker.run()
+
     mock_service.aclose.assert_awaited_once()
-
-    # 2. Cancellation case
-    mock_service_cancel = MagicMock(spec=MultiEngineMatcherService)
-    mock_service_cancel.aclose = AsyncMock()
-    worker_cancel = MatcherWorker(
-        matcher_service=mock_service_cancel, candidates=[sample_candidate])
-    worker_cancel.cancel()
-    worker_cancel.run()
-    mock_service_cancel.aclose.assert_awaited_once()
-
-    # 3. Error case
-    mock_service_err = MagicMock(spec=MultiEngineMatcherService)
-    mock_service_err.match_candidate = AsyncMock(
-        side_effect=RuntimeError("Fatal scan failure"))
-    mock_service_err.aclose = AsyncMock()
-    worker_err = MatcherWorker(
-        matcher_service=mock_service_err, candidates=[sample_candidate])
-    worker_err.run()
-    mock_service_err.aclose.assert_awaited_once()
+    assert finished == [True]
 
 
 def test_matcher_worker_variation_progress_and_webhook_dispatch(
@@ -238,7 +253,7 @@ def test_matcher_worker_variation_progress_and_webhook_dispatch(
 ) -> None:
     """Verify MatcherWorker emits variation_progress and routes hits to DiscordWebhookService."""
     mock_service = MagicMock(spec=MultiEngineMatcherService)
-    mock_webhook = MagicMock()
+    mock_webhook = MagicMock(spec=DiscordWebhookService)
     mock_webhook.is_configured = True
     mock_webhook.send_match_alert = AsyncMock()
 
@@ -280,12 +295,9 @@ def test_matcher_worker_variation_progress_and_webhook_dispatch(
 
     worker.run()
 
-    # Confirm variation_progress signal emitted
     assert len(variation_events) == 1
     assert variation_events[0] == ("song.mp3", "Speed Drift (+4.17%)")
-
-    # Confirm webhook dispatch called with correct arguments even without mock sleep
-    mock_webhook.send_match_alert.assert_called_once_with(
+    mock_webhook.send_match_alert.assert_awaited_once_with(
         candidate_name="song.mp3",
         match=match_record,
         variation_label="Speed Drift (+4.17%)",
@@ -303,7 +315,6 @@ def test_matcher_worker_awaits_slow_webhook_before_teardown(
         is_configured = True
 
         async def send_match_alert(self, candidate_name: str, match: ScanMatchRecord, variation_label: str = "Raw Audio") -> bool:
-            # Yield control across multiple event-loop turns to verify pending task draining
             for _ in range(3):
                 await asyncio.sleep(0)
             completed_alerts.append(f"{candidate_name}:{match.matched_track}:{variation_label}")
@@ -408,20 +419,11 @@ def test_matcher_worker_engine_error_notice_and_webhook_failure_resilience(
 
 
 def test_matcher_worker_cancels_mid_batch(
-    qapp: QApplication, tmp_path: Path, sample_candidate: ScanCandidateRecord
+    qapp: QApplication,
+    sample_candidate: ScanCandidateRecord,
+    second_candidate: ScanCandidateRecord,
 ) -> None:
     """Verify worker cancellation mid-batch routes through batch_match and emits cancelled status."""
-    second_file = tmp_path / "second.mp3"
-    second_file.write_bytes(b"\xFF\xFB\x90\x00" * 10)
-    second_cand = ScanCandidateRecord(
-        file_path=second_file,
-        file_name="second.mp3",
-        relative_path="second.mp3",
-        file_size_bytes=second_file.stat().st_size,
-        duration_seconds=10.0,
-        id=2,
-    )
-
     mock_service = MagicMock(spec=MultiEngineMatcherService)
 
     async def _cancel_mid_batch(
@@ -449,7 +451,7 @@ def test_matcher_worker_cancels_mid_batch(
 
     worker = MatcherWorker(
         matcher_service=mock_service,
-        candidates=[sample_candidate, second_cand],
+        candidates=[sample_candidate, second_candidate],
     )
 
     statuses: list[str] = []
@@ -511,22 +513,13 @@ def test_matcher_worker_formats_windows_authored_track_name_on_posix(
 
 
 def test_matcher_worker_routes_multi_candidate_multi_engine_through_batch_match(
-    qapp: QApplication, tmp_path: Path, sample_candidate: ScanCandidateRecord
+    qapp: QApplication,
+    sample_candidate: ScanCandidateRecord,
+    second_candidate: ScanCandidateRecord,
 ) -> None:
     """MatcherWorker routes len > 1 multi-engine scans through batch_match with candidate-aware callbacks."""
-    second_file = tmp_path / "second.mp3"
-    second_file.write_bytes(b"\xFF\xFB\x90\x00" * 10)
-    second_cand = ScanCandidateRecord(
-        file_path=second_file,
-        file_name="second.mp3",
-        relative_path="second.mp3",
-        file_size_bytes=second_file.stat().st_size,
-        duration_seconds=15.0,
-        id=2,
-    )
-
     mock_service = MagicMock(spec=MultiEngineMatcherService)
-    mock_webhook = MagicMock()
+    mock_webhook = MagicMock(spec=DiscordWebhookService)
     mock_webhook.is_configured = True
     mock_webhook.send_match_alert = AsyncMock(return_value=True)
 
@@ -546,7 +539,7 @@ def test_matcher_worker_routes_multi_candidate_multi_engine_through_batch_match(
         elapsed_seconds=0.1,
     )
     res_2 = MultiEngineCandidateResult(
-        candidate_path=second_cand.file_path,
+        candidate_path=second_candidate.file_path,
         candidate_id=2,
         matches=(hit_2,),
         engines_queried=(ENGINE_NAME_AUDFPRINT,),
@@ -564,9 +557,9 @@ def test_matcher_worker_routes_multi_candidate_multi_engine_through_batch_match(
         **kwargs,
     ):
         if on_variation_started:
-            on_variation_started(second_cand, "Speed Drift (+4.17%)")
+            on_variation_started(second_candidate, "Speed Drift (+4.17%)")
         if on_engine_finished:
-            on_engine_finished(second_cand, ENGINE_NAME_AUDFPRINT, [hit_2], "Speed Drift (+4.17%)")
+            on_engine_finished(second_candidate, ENGINE_NAME_AUDFPRINT, [hit_2], "Speed Drift (+4.17%)")
         if on_candidate_completed:
             on_candidate_completed(res_1)
             on_candidate_completed(res_2)
@@ -577,7 +570,7 @@ def test_matcher_worker_routes_multi_candidate_multi_engine_through_batch_match(
 
     worker = MatcherWorker(
         matcher_service=mock_service,
-        candidates=[sample_candidate, second_cand],
+        candidates=[sample_candidate, second_candidate],
         webhook_service=mock_webhook,
     )
 
@@ -606,22 +599,12 @@ def test_matcher_worker_routes_multi_candidate_multi_engine_through_batch_match(
 
 
 def test_matcher_worker_routes_multi_candidate_legacy_local_through_batch_match(
-    qapp: QApplication, tmp_path: Path, sample_candidate: ScanCandidateRecord
+    qapp: QApplication,
+    tmp_path: Path,
+    sample_candidate: ScanCandidateRecord,
+    second_candidate: ScanCandidateRecord,
 ) -> None:
     """MatcherWorker routes len > 1 legacy LocalMatcherService scans through LocalMatcherService.batch_match."""
-    from src.core.config.models import LocalMatchResult
-
-    second_file = tmp_path / "second.mp3"
-    second_file.write_bytes(b"\xFF\xFB\x90\x00" * 10)
-    second_cand = ScanCandidateRecord(
-        file_path=second_file,
-        file_name="second.mp3",
-        relative_path="second.mp3",
-        file_size_bytes=second_file.stat().st_size,
-        duration_seconds=12.0,
-        id=2,
-    )
-
     mock_local = MagicMock(spec=LocalMatcherService)
     hit_1 = ScanMatchRecord(
         candidate_id=1,
@@ -639,7 +622,7 @@ def test_matcher_worker_routes_multi_candidate_legacy_local_through_batch_match(
         elapsed_seconds=0.1,
     )
     res_2 = LocalMatchResult(
-        candidate_path=second_cand.file_path,
+        candidate_path=second_candidate.file_path,
         candidate_id=2,
         matches=(),
         databases_searched=1,
@@ -649,14 +632,14 @@ def test_matcher_worker_routes_multi_candidate_legacy_local_through_batch_match(
     def _fake_local_batch(candidates, target_databases, options=None, cancel_event=None, progress_callback=None):
         if progress_callback:
             progress_callback(1, 2, sample_candidate, res_1)
-            progress_callback(2, 2, second_cand, res_2)
+            progress_callback(2, 2, second_candidate, res_2)
         return [res_1, res_2]
 
     mock_local.batch_match.side_effect = _fake_local_batch
 
     worker = MatcherWorker(
         matcher_service=mock_local,
-        candidates=[sample_candidate, second_cand],
+        candidates=[sample_candidate, second_candidate],
         target_databases=[tmp_path / "db.pklz"],
     )
 

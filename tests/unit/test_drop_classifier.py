@@ -113,6 +113,7 @@ def test_mixed_folder_walk_short_circuits_once_both_types_found(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """Contract check: directory traversal stops early once both audio and PKLZ are found."""
     mixed_dir = tmp_path / "huge_mixed"
     mixed_dir.mkdir()
 

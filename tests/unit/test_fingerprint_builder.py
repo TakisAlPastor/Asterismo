@@ -1,0 +1,943 @@
+"""Unit tests for fingerprint builder helpers and FingerprintBuilderService."""
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import os
+import sys
+import threading
+import time
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+import numpy as np
+import pytest
+
+from src.core.database.catalog_repository import CatalogRepository
+from src.core.database.connection import DatabaseManager
+from src.core.fingerprinter.audfprint_runtime import ensure_audfprint_importable
+from src.core.fingerprinter.builder import (
+    FingerprintBuilderCancelledError,
+    FingerprintBuilderError,
+    FingerprintBuilderService,
+    PklzInspectionStats,
+    compute_file_sha256,
+    partition_into_batches,
+    resolve_unique_pklz_path,
+)
+from src.core.process.binary_locator import BinaryLocator
+from src.core.process.runner import ProcessResult, SilentProcessRunner
+
+
+# ==============================================================================
+# Pure Function Tests
+# ==============================================================================
+
+
+def test_partition_into_batches() -> None:
+    files = [Path(f"track_{i}.mp3") for i in range(25)]
+    batches = partition_into_batches(files, batch_size=10)
+
+    assert [len(b) for b in batches] == [10, 10, 5]
+
+
+def test_resolve_unique_pklz_path(tmp_path: Path) -> None:
+    path1 = resolve_unique_pklz_path(tmp_path, "@Artist", batch_index=1, overwrite=False)
+    assert path1.name == "@Artist-1.pklz"
+    path1.write_bytes(b"FAKE_PKLZ")
+
+    path2 = resolve_unique_pklz_path(tmp_path, "@Artist", batch_index=1, overwrite=False)
+    assert path2.name == "@Artist-1_2.pklz"
+
+    path_overwrite = resolve_unique_pklz_path(
+        tmp_path, "@Artist", batch_index=1, overwrite=True
+    )
+    assert path_overwrite.name == "@Artist-1.pklz"
+
+
+def test_builder_compute_file_sha256(tmp_path: Path) -> None:
+    payload = b"Asterismo landmark test string"
+    test_file = tmp_path / "sample.bin"
+    test_file.write_bytes(payload)
+
+    assert compute_file_sha256(test_file) == hashlib.sha256(payload).hexdigest()
+
+
+# ==============================================================================
+# Inspection & Catalog Registration Tests
+# ==============================================================================
+
+
+def test_builder_register_in_catalog(tmp_path: Path) -> None:
+    mock_catalog_repo = MagicMock(spec=CatalogRepository)
+    service = FingerprintBuilderService(
+        runner=MagicMock(spec=SilentProcessRunner),
+        locator=MagicMock(spec=BinaryLocator),
+        catalog_repo=mock_catalog_repo,
+    )
+
+    fake_pklz = tmp_path / "test-1.pklz"
+    fake_pklz.write_bytes(b"FAKE_PKLZ_CONTENT_12345")
+    expected_size = fake_pklz.stat().st_size
+
+    stats = PklzInspectionStats(
+        file_path=fake_pklz,
+        track_count=10,
+        total_hashes=5000,
+        stored_hashes=4950,
+        dropped_hashes=50,
+        dropped_percent=1.0,
+        sample_rate=11025,
+        hashbits=20,
+        bucketsize=100,
+        maxtime=16384,
+        file_size_bytes=expected_size,
+        sha256_hash="abcdef1234567890",
+    )
+
+    service.register_in_catalog(stats, prefix_label="TestPrefix", batch_index=1)
+    mock_catalog_repo.upsert_entry.assert_called_once_with(
+        file_path=fake_pklz,
+        prefix_label="TestPrefix",
+        batch_index=1,
+        track_count=10,
+        total_hashes=5000,
+        file_size_bytes=expected_size,
+        sha256_hash="abcdef1234567890",
+    )
+
+
+def test_inspect_hashtable_in_memory(tmp_path: Path) -> None:
+    service = FingerprintBuilderService(
+        runner=MagicMock(spec=SilentProcessRunner),
+        locator=MagicMock(spec=BinaryLocator),
+    )
+
+    payload = b"DATA"
+    fake_file = tmp_path / "mock.pklz"
+    fake_file.write_bytes(payload)
+
+    mock_ht = MagicMock()
+    mock_ht.names = ["track1.wav", "track2.wav", None]
+    mock_ht.counts = [100, 200, 50]
+    mock_ht.depth = 100
+    mock_ht.params = {"samplerate": 11025}
+    mock_ht.hashbits = 20
+    mock_ht.maxtimebits = 14
+
+    stats = service.inspect_hashtable(mock_ht, file_path=fake_file, compute_sha256=True)
+
+    assert stats.track_count == 2
+    assert stats.total_hashes == 350
+    # min(100, 100) + min(100, 200) + min(100, 50) = 250
+    assert stats.stored_hashes == 250
+    assert stats.dropped_hashes == 100
+    assert stats.sample_rate == 11025
+    assert stats.hashbits == 20
+    assert stats.maxtime == 16384
+    assert stats.file_size_bytes == len(payload)
+    assert stats.sha256_hash == hashlib.sha256(payload).hexdigest()
+
+
+def test_pklz_inspection_stats_track_names_default_and_populated(tmp_path: Path) -> None:
+    fake_file = tmp_path / "stats.pklz"
+    fake_file.write_bytes(b"DATA")
+
+    stats_default = PklzInspectionStats(
+        file_path=fake_file,
+        track_count=1,
+        total_hashes=10,
+        stored_hashes=10,
+        dropped_hashes=0,
+        dropped_percent=0.0,
+        sample_rate=11025,
+        hashbits=20,
+        bucketsize=100,
+        maxtime=16384,
+        file_size_bytes=4,
+        sha256_hash="0" * 64,
+    )
+    assert stats_default.track_names == ()
+
+    service = FingerprintBuilderService(
+        runner=MagicMock(spec=SilentProcessRunner),
+        locator=MagicMock(spec=BinaryLocator),
+    )
+    mock_ht = MagicMock()
+    mock_ht.names = ["alpha.wav", None, "beta.mp3"]
+    mock_ht.counts = [10, 20]
+    mock_ht.depth = 100
+    mock_ht.params = {"samplerate": 11025}
+    mock_ht.hashbits = 20
+    mock_ht.maxtimebits = 14
+
+    inspected = service.inspect_hashtable(mock_ht, file_path=fake_file, compute_sha256=False)
+    assert inspected.track_names == ("alpha.wav", "beta.mp3")
+
+
+def test_builder_inspect_pklz_errors_and_empty_or_cancelled_batches(tmp_path: Path) -> None:
+    service = FingerprintBuilderService(
+        runner=MagicMock(spec=SilentProcessRunner),
+        locator=MagicMock(spec=BinaryLocator),
+    )
+
+    assert service.build_batches([], tmp_path, "empty") == []
+
+    with pytest.raises(FingerprintBuilderError, match="Database file not found"):
+        service.inspect_pklz(tmp_path / "missing.pklz")
+
+    corrupt_pklz = tmp_path / "corrupt.pklz"
+    corrupt_pklz.write_bytes(b"NOT_A_PICKLE")
+    with patch("hash_table.HashTable", side_effect=ValueError("bad pickle")):
+        with pytest.raises(FingerprintBuilderError, match="Failed loading"):
+            service.inspect_pklz(corrupt_pklz)
+
+    audio = tmp_path / "a.wav"
+    audio.write_bytes(b"A")
+    cancel_ev = threading.Event()
+    cancel_ev.set()
+    with pytest.raises(FingerprintBuilderCancelledError):
+        service.build_batches([audio], tmp_path, "pref", cancel_event=cancel_ev)
+
+
+# ==============================================================================
+# In-Process Build Tests
+# ==============================================================================
+
+
+def test_builder_uses_tempfile_work_dir_and_cleans_up(tmp_path: Path) -> None:
+    """Verify build_batches uses managed tempdir (not output_dir/.work) and records catalog stats."""
+    mock_locator = MagicMock(spec=BinaryLocator)
+    mock_locator.locate.return_value = None
+    service = FingerprintBuilderService(
+        runner=MagicMock(spec=SilentProcessRunner), locator=mock_locator
+    )
+
+    output_dir = tmp_path / "databases"
+    output_dir.mkdir()
+    audio = tmp_path / "track.wav"
+    audio.write_bytes(b"RIFF")
+
+    mock_ht = MagicMock()
+    mock_ht.names = ["track.wav"]
+    mock_ht.counts = [42]
+    mock_ht.depth = 100
+    mock_ht.params = {"samplerate": 11025}
+    mock_ht.hashbits = 20
+    mock_ht.maxtimebits = 14
+    mock_ht.save.side_effect = lambda p: Path(p).write_bytes(b"PKLZ")
+
+    with (
+        patch("audfprint_analyze.Analyzer") as mock_analyzer_cls,
+        patch("hash_table.HashTable", return_value=mock_ht),
+    ):
+        mock_analyzer = MagicMock()
+        mock_analyzer.ingest.return_value = (12.0, 42)
+        mock_analyzer_cls.return_value = mock_analyzer
+
+        results = service.build_batches(
+            audio_files=[audio],
+            output_dir=output_dir,
+            archive_prefix="test",
+        )
+
+    assert len(results) == 1
+    assert results[0].pklz_path.is_file()
+    assert results[0].stats.track_count == 1
+    assert results[0].stats.total_hashes == 42
+    assert not (output_dir / ".work").exists()
+
+
+def test_builder_track_name_sanitization_inprocess(tmp_path: Path) -> None:
+    """Verify build_batch_inprocess stores clean filenames instead of staging paths."""
+    mock_locator = MagicMock(spec=BinaryLocator)
+    mock_locator.locate.return_value = None
+    service = FingerprintBuilderService(
+        runner=MagicMock(spec=SilentProcessRunner), locator=mock_locator
+    )
+
+    staging_dir = tmp_path / "Input" / ".staging_task_9_youtubecom_watch"
+    staging_dir.mkdir(parents=True)
+    staging_file = staging_dir / "Wonderless.m4a"
+    staging_file.write_bytes(b"AUDIO_DATA")
+    output_pklz = tmp_path / "db.pklz"
+
+    with (
+        patch("audfprint_analyze.Analyzer") as mock_analyzer_cls,
+        patch("hash_table.HashTable") as mock_ht_cls,
+    ):
+        mock_analyzer = MagicMock()
+        mock_analyzer.ingest.return_value = (180.0, 500)
+        mock_analyzer_cls.return_value = mock_analyzer
+
+        mock_ht = MagicMock()
+        mock_ht.names = [str(staging_file.resolve())]
+        mock_ht.save.side_effect = lambda p: Path(p).write_bytes(b"PKLZ")
+        mock_ht_cls.return_value = mock_ht
+
+        service.build_batch_inprocess([staging_file], output_pklz)
+        assert mock_ht.names[-1] == "Wonderless.m4a"
+
+
+def test_builder_inprocess_rejects_zero_hash_batch_without_writing_or_cataloging(
+    memory_db: DatabaseManager,
+    tmp_path: Path,
+) -> None:
+    """In-process batch producing 0 hashes raises FingerprintBuilderError without saving or cataloging."""
+    ensure_audfprint_importable()
+    import audio_read
+
+    catalog_repo = CatalogRepository(memory_db)
+    mock_locator = MagicMock(spec=BinaryLocator)
+    mock_locator.locate.return_value = None
+    service = FingerprintBuilderService(
+        runner=MagicMock(spec=SilentProcessRunner),
+        locator=mock_locator,
+        catalog_repo=catalog_repo,
+    )
+
+    bad_audio = tmp_path / "corrupt.mp3"
+    bad_audio.write_bytes(b"NOT_AUDIO")
+    out_dir = tmp_path / "dbs"
+
+    def _failing_popen(*args: object, **kwargs: object) -> MagicMock:
+        proc = MagicMock()
+        proc.stdout = io.BytesIO(b"")
+        proc.stderr = io.BytesIO(b"Invalid data found when processing input\n")
+        proc.stdin = None
+        proc.returncode = 1
+        return proc
+
+    with patch.object(audio_read.subprocess, "Popen", side_effect=_failing_popen):
+        with pytest.raises(FingerprintBuilderError, match="0"):
+            service.build_batches([bad_audio], out_dir, "broken")
+
+    assert list(out_dir.glob("*.pklz*")) == []
+    assert catalog_repo.list_entries() == []
+
+
+def test_builder_inprocess_propagates_ffmpeg_bin_and_exact_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """In-process builder sets ASTERISMO_FFMPEG_BIN and prepends PATH without substring collision."""
+    ensure_audfprint_importable()
+    import audfprint_analyze
+
+    mock_locator = MagicMock(spec=BinaryLocator)
+    ffmpeg_bin = tmp_path / "bin" / "ffmpeg"
+    mock_locator.locate.return_value = ffmpeg_bin
+    service = FingerprintBuilderService(
+        runner=MagicMock(spec=SilentProcessRunner), locator=mock_locator
+    )
+
+    # Substring collision in PATH: bin_extra contains "bin"
+    sep = os.pathsep
+    monkeypatch.setenv("PATH", f"{tmp_path / 'bin_extra'}{sep}/usr/bin")
+    monkeypatch.delenv("ASTERISMO_FFMPEG_BIN", raising=False)
+
+    audio = tmp_path / "track.wav"
+    audio.write_bytes(b"RIFF0000WAVE")
+    out_pklz = tmp_path / "out" / "batch.pklz"
+
+    def _fake_ingest(self_analyzer, ht, filename: str) -> tuple[float, int]:
+        hashes = np.array([[10, 100], [20, 200]], dtype=np.int32)
+        ht.store(filename, hashes)
+        return 1.0, len(hashes)
+
+    with patch.object(audfprint_analyze.Analyzer, "ingest", _fake_ingest):
+        built_path, unreadable, _ = service.build_batch_inprocess(
+            [audio], out_pklz, hashbits=8, bucketsize=8, maxtime=1024
+        )
+
+    assert built_path == out_pklz
+    assert unreadable == []
+    assert out_pklz.is_file()
+    assert list(out_pklz.parent.glob("*.tmp")) == []
+    assert os.environ["ASTERISMO_FFMPEG_BIN"] == str(ffmpeg_bin)
+    assert os.environ["PATH"].split(sep)[0] == str(ffmpeg_bin.parent)
+
+
+def test_builder_inprocess_parallel_preserves_order_and_isolates_unreadable(
+    tmp_path: Path,
+) -> None:
+    """Parallel build_batch_inprocess preserves input order and isolates unreadable files."""
+    ensure_audfprint_importable()
+    import audfprint_analyze
+
+    mock_locator = MagicMock(spec=BinaryLocator)
+    mock_locator.locate.return_value = None
+    service = FingerprintBuilderService(
+        runner=MagicMock(spec=SilentProcessRunner), locator=mock_locator
+    )
+
+    files = [
+        tmp_path / "01_first.wav",
+        tmp_path / "02_bad.wav",
+        tmp_path / "03_second.wav",
+        tmp_path / "04_third.wav",
+    ]
+    for f in files:
+        f.write_bytes(b"RIFF")
+
+    third_done = threading.Event()
+    second_done = threading.Event()
+
+    def _fake_wavfile2hashes(self_analyzer, filename: str) -> np.ndarray:
+        name = Path(filename).name
+        if name == "02_bad.wav":
+            return np.empty((0, 2), dtype=np.int32)
+        if name == "04_third.wav":
+            third_done.set()
+            return np.array([[10, 300], [20, 301]], dtype=np.int32)
+        if name == "03_second.wav":
+            third_done.wait(timeout=2.0)
+            second_done.set()
+            return np.array([[10, 200], [20, 201]], dtype=np.int32)
+        # 01_first.wav finishes strictly last
+        second_done.wait(timeout=2.0)
+        return np.array([[10, 100], [20, 101]], dtype=np.int32)
+
+    out_pklz = tmp_path / "parallel_small.pklz"
+    with patch.object(audfprint_analyze.Analyzer, "wavfile2hashes", _fake_wavfile2hashes):
+        built_path, unreadable, ht = service.build_batch_inprocess(
+            files, out_pklz, hashbits=8, bucketsize=8, maxtime=1024, worker_count=3
+        )
+
+    assert built_path == out_pklz
+    assert built_path.is_file()
+    assert unreadable == [files[1]]
+    assert ht.names == ["01_first.wav", "03_second.wav", "04_third.wav"]
+    assert int(np.sum(ht.counts)) == 6
+
+
+def test_builder_inprocess_parallel_cancellation_terminates_decoders(
+    tmp_path: Path,
+) -> None:
+    """Cancellation during parallel extraction is non-blocking and terminates active ffmpeg procs."""
+    ensure_audfprint_importable()
+    import audio_read
+    import audfprint_analyze
+
+    mock_locator = MagicMock(spec=BinaryLocator)
+    mock_locator.locate.return_value = None
+    service = FingerprintBuilderService(
+        runner=MagicMock(spec=SilentProcessRunner), locator=mock_locator
+    )
+
+    files = [tmp_path / "01.wav", tmp_path / "02.wav"]
+    for f in files:
+        f.write_bytes(b"RIFF")
+
+    cancel_ev = threading.Event()
+    started_ev = threading.Event()
+    release_ev = threading.Event()
+
+    def _slow_wavfile2hashes(self_analyzer, filename: str) -> np.ndarray:
+        started_ev.set()
+        release_ev.wait(timeout=5.0)
+        return np.array([[10, 100]], dtype=np.int32)
+
+    cancel_out = tmp_path / "cancel_parallel.pklz"
+    with (
+        patch.object(audfprint_analyze.Analyzer, "wavfile2hashes", _slow_wavfile2hashes),
+        patch.object(audio_read, "terminate_active_ffmpeg_processes") as mock_terminate,
+    ):
+        def _trigger_cancel() -> None:
+            started_ev.wait(timeout=2.0)
+            cancel_ev.set()
+
+        canceller = threading.Thread(target=_trigger_cancel, daemon=True)
+        canceller.start()
+        t0 = time.monotonic()
+        try:
+            with pytest.raises(FingerprintBuilderCancelledError):
+                service.build_batch_inprocess(
+                    files,
+                    cancel_out,
+                    hashbits=8,
+                    bucketsize=8,
+                    maxtime=1024,
+                    worker_count=2,
+                    cancel_event=cancel_ev,
+                )
+        finally:
+            elapsed = time.monotonic() - t0
+            release_ev.set()
+            canceller.join(timeout=1.0)
+
+    assert elapsed < 2.0
+    mock_terminate.assert_called()
+    assert not cancel_out.exists()
+    assert list(tmp_path.glob("cancel_parallel*.tmp")) == []
+
+
+# ==============================================================================
+# Subprocess Build Tests
+# ==============================================================================
+
+
+def test_builder_subprocess_single_part_progress_and_errors(tmp_path: Path) -> None:
+    """Verify build_batch_subprocess parses unreadable/ingest stdout and surfaces exit errors."""
+    mock_runner = MagicMock(spec=SilentProcessRunner)
+    mock_locator = MagicMock(spec=BinaryLocator)
+    mock_locator.locate.return_value = tmp_path / "bin" / "ffmpeg.exe"
+    service = FingerprintBuilderService(runner=mock_runner, locator=mock_locator)
+
+    audio1 = tmp_path / "good.mp3"
+    audio2 = tmp_path / "bad.mp3"
+    audio1.write_bytes(b"1")
+    audio2.write_bytes(b"2")
+    work_dir = tmp_path / "work"
+    out_pklz = tmp_path / "out" / "single.pklz"
+
+    def _run_streaming_ok(cmd, on_stdout_line=None, **kwargs):
+        Path(cmd[cmd.index("--dbase") + 1]).write_bytes(b"TMP_PKLZ")
+        if on_stdout_line is not None:
+            on_stdout_line(f"ingesting #0: {audio1}")
+            on_stdout_line(f"wavfile2peaks: Error reading {audio2} skipping")
+        return ProcessResult(returncode=0, stdout="", stderr="", command=tuple(cmd))
+
+    mock_runner.run_streaming.side_effect = _run_streaming_ok
+    mock_ht = MagicMock(names=["good.mp3"])
+    progress: list[tuple[int, int, str]] = []
+
+    with patch("hash_table.HashTable", return_value=mock_ht):
+        built_path, unreadable = service.build_batch_subprocess(
+            [audio1, audio2],
+            out_pklz,
+            work_dir=work_dir,
+            parts=1,
+            progress_callback=lambda c, t, n: progress.append((c, t, n)),
+        )
+
+    assert built_path == out_pklz
+    assert out_pklz.is_file()
+    assert unreadable == [audio2]
+    assert progress == [(1, 2, "good.mp3")]
+
+    mock_runner.run_streaming.side_effect = None
+    mock_runner.run_streaming.return_value = ProcessResult(
+        returncode=2, stdout="", stderr="oom", command=("python",)
+    )
+    with pytest.raises(FingerprintBuilderError, match="audfprint failed with code 2"):
+        service.build_batch_subprocess([audio1], out_pklz, work_dir=work_dir, parts=1)
+
+
+def test_builder_subprocess_multipart_merge_and_part_failure(tmp_path: Path) -> None:
+    """Verify multi-part subprocess execution merges parts, cleans temp files, and raises on failure."""
+    mock_runner = MagicMock(spec=SilentProcessRunner)
+    mock_locator = MagicMock(spec=BinaryLocator)
+    mock_locator.locate.return_value = None
+    service = FingerprintBuilderService(runner=mock_runner, locator=mock_locator)
+
+    files = [tmp_path / f"t{i}.wav" for i in range(4)]
+    for f in files:
+        f.write_bytes(b"RIFF")
+
+    work_dir = tmp_path / "work"
+    out_pklz = tmp_path / "merged.pklz"
+
+    def _run_ok(cmd, on_stdout_line=None, **kwargs):
+        db_path = Path(cmd[cmd.index("--dbase") + 1])
+        db_path.write_bytes(b"MERGED" if "newmerge" in cmd else b"PART")
+        if on_stdout_line is not None and "newmerge" not in cmd:
+            on_stdout_line(f"ingesting #0: {files[0]}")
+        return ProcessResult(returncode=0, stdout="", stderr="", command=tuple(cmd))
+
+    mock_runner.run_streaming.side_effect = _run_ok
+    with patch("hash_table.HashTable", return_value=MagicMock(names=["t0.wav"])):
+        built, unreadable = service.build_batch_subprocess(
+            files, out_pklz, work_dir=work_dir, parts=2
+        )
+
+    assert built == out_pklz
+    assert out_pklz.is_file()
+    assert unreadable == []
+    assert mock_runner.run_streaming.call_count == 3
+    mock_runner.run.assert_not_called()
+    assert list(work_dir.glob("*.part*")) == []
+
+    # Part failure raises FingerprintBuilderError and leaves no intermediate files
+    fail_out = tmp_path / "failed_merge.pklz"
+    mock_runner.run_streaming.side_effect = lambda cmd, **kw: ProcessResult(
+        returncode=1, stdout="", stderr="part crashed", command=tuple(cmd)
+    )
+    with pytest.raises(FingerprintBuilderError, match="part jobs failed"):
+        service.build_batch_subprocess(files, fail_out, work_dir=work_dir, parts=2)
+
+    assert not fail_out.exists()
+    assert list(work_dir.glob("*.part*")) == []
+
+
+def test_builder_subprocess_source_env_has_clean_pythonpath(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Source mode sets PYTHONUNBUFFERED=1 with no trailing os.pathsep when PYTHONPATH is empty."""
+    mock_runner = MagicMock(spec=SilentProcessRunner)
+    mock_locator = MagicMock(spec=BinaryLocator)
+    mock_locator.locate.return_value = None
+    service = FingerprintBuilderService(runner=mock_runner, locator=mock_locator)
+
+    monkeypatch.setattr(sys, "frozen", False, raising=False)
+    monkeypatch.delenv("PYTHONPATH", raising=False)
+
+    audio = tmp_path / "s0.wav"
+    audio.write_bytes(b"RIFF")
+    captured_envs: list[dict[str, str]] = []
+
+    def _run_source(cmd, **kwargs):
+        captured_envs.append(kwargs["env"])
+        Path(cmd[cmd.index("--dbase") + 1]).write_bytes(b"PKLZ")
+        return ProcessResult(returncode=0, stdout="", stderr="", command=tuple(cmd))
+
+    mock_runner.run_streaming.side_effect = _run_source
+    with patch("hash_table.HashTable", return_value=MagicMock(names=["s0.wav"])):
+        service.build_batch_subprocess(
+            [audio], tmp_path / "out" / "source.pklz", work_dir=tmp_path / "work", parts=1
+        )
+
+    assert captured_envs[0]["PYTHONUNBUFFERED"] == "1"
+    assert not captured_envs[0]["PYTHONPATH"].endswith(os.pathsep)
+
+
+def test_builder_subprocess_frozen_single_part_command_and_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Frozen single-part build uses --audfprint-worker, PYTHONUNBUFFERED=1, and omits PYTHONPATH."""
+    mock_runner = MagicMock(spec=SilentProcessRunner)
+    mock_locator = MagicMock(spec=BinaryLocator)
+    mock_locator.locate.return_value = None
+    service = FingerprintBuilderService(runner=mock_runner, locator=mock_locator)
+
+    meipass = tmp_path / "meipass"
+    (meipass / "src" / "core" / "fingerprinter" / "audfprint").mkdir(parents=True)
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "_MEIPASS", str(meipass), raising=False)
+    monkeypatch.delenv("PYTHONPATH", raising=False)
+
+    audio = tmp_path / "s0.wav"
+    audio.write_bytes(b"RIFF")
+    captured_cmds: list[list[str]] = []
+    captured_envs: list[dict[str, str]] = []
+
+    def _run_frozen(cmd, **kwargs):
+        captured_cmds.append(list(cmd))
+        captured_envs.append(kwargs["env"])
+        Path(cmd[cmd.index("--dbase") + 1]).write_bytes(b"PKLZ")
+        return ProcessResult(returncode=0, stdout="", stderr="", command=tuple(cmd))
+
+    mock_runner.run_streaming.side_effect = _run_frozen
+    with patch("hash_table.HashTable", return_value=MagicMock(names=["s0.wav"])):
+        service.build_batch_subprocess(
+            [audio], tmp_path / "out" / "frozen_single.pklz", work_dir=tmp_path / "work", parts=1
+        )
+
+    assert captured_cmds[0][:3] == [sys.executable, "--audfprint-worker", "new"]
+    assert "-u" not in captured_cmds[0]
+    assert not any("audfprint.py" in part for part in captured_cmds[0])
+    assert captured_envs[0]["PYTHONUNBUFFERED"] == "1"
+    assert "PYTHONPATH" not in captured_envs[0]
+
+
+def test_builder_subprocess_frozen_multipart_command_and_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Frozen multi-part build invokes --audfprint-worker for parts and newmerge without PYTHONPATH."""
+    mock_runner = MagicMock(spec=SilentProcessRunner)
+    mock_locator = MagicMock(spec=BinaryLocator)
+    mock_locator.locate.return_value = None
+    service = FingerprintBuilderService(runner=mock_runner, locator=mock_locator)
+
+    meipass = tmp_path / "meipass"
+    (meipass / "src" / "core" / "fingerprinter" / "audfprint").mkdir(parents=True)
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "_MEIPASS", str(meipass), raising=False)
+    monkeypatch.delenv("PYTHONPATH", raising=False)
+
+    tracks = [tmp_path / f"track_{i:02d}.wav" for i in range(16)]
+    for t in tracks:
+        t.write_bytes(b"RIFF")
+
+    captured_cmds: list[list[str]] = []
+    captured_envs: list[dict[str, str]] = []
+
+    def _run_frozen(cmd, **kwargs):
+        captured_cmds.append(list(cmd))
+        captured_envs.append(kwargs["env"])
+        Path(cmd[cmd.index("--dbase") + 1]).write_bytes(
+            b"MERGED" if "newmerge" in cmd else b"PKLZ"
+        )
+        return ProcessResult(returncode=0, stdout="", stderr="", command=tuple(cmd))
+
+    mock_runner.run_streaming.side_effect = _run_frozen
+    with patch("hash_table.HashTable", return_value=MagicMock(names=["track_00.wav"])):
+        service.build_batch_subprocess(
+            tracks, tmp_path / "out" / "frozen_multi.pklz", work_dir=tmp_path / "work", parts=2
+        )
+
+    assert len(captured_cmds) == 3
+    for cmd, env in zip(captured_cmds, captured_envs):
+        assert cmd[:2] == [sys.executable, "--audfprint-worker"]
+        assert "-u" not in cmd
+        assert not any("audfprint.py" in part for part in cmd)
+        assert env["PYTHONUNBUFFERED"] == "1"
+        assert "PYTHONPATH" not in env
+    assert any(cmd[2] == "newmerge" for cmd in captured_cmds)
+
+
+def test_builder_subprocess_rejects_zero_hash_batch_and_uses_single_tmp_suffix(
+    tmp_path: Path,
+) -> None:
+    """Subprocess batch with 0 hashes unlinks temp archive, uses single .pklz.tmp, and raises."""
+    ensure_audfprint_importable()
+    import hash_table
+
+    mock_runner = MagicMock(spec=SilentProcessRunner)
+    mock_locator = MagicMock(spec=BinaryLocator)
+    mock_locator.locate.return_value = tmp_path / "bin" / "ffmpeg"
+    service = FingerprintBuilderService(runner=mock_runner, locator=mock_locator)
+
+    bad_audio = tmp_path / "bad.mp3"
+    bad_audio.write_bytes(b"BAD")
+    out_pklz = tmp_path / "out" / "zero.pklz"
+    seen_dbase_args: list[Path] = []
+
+    def _run_zero(cmd, on_stdout_line=None, **kwargs):
+        dbase_path = Path(cmd[cmd.index("--dbase") + 1])
+        seen_dbase_args.append(dbase_path)
+        hash_table.HashTable(hashbits=8, depth=8, maxtime=1024).save(str(dbase_path))
+        if on_stdout_line is not None:
+            on_stdout_line(f"wavfile2peaks: Error reading {bad_audio} skipping")
+        return ProcessResult(returncode=0, stdout="", stderr="", command=tuple(cmd))
+
+    mock_runner.run_streaming.side_effect = _run_zero
+
+    with pytest.raises(FingerprintBuilderError, match="0"):
+        service.build_batch_subprocess(
+            [bad_audio], out_pklz, work_dir=tmp_path / "work", parts=1
+        )
+
+    assert len(seen_dbase_args) == 1
+    assert seen_dbase_args[0].name == "zero.pklz.tmp"
+    assert not out_pklz.exists()
+    assert list(out_pklz.parent.glob("*.tmp")) == []
+
+
+def test_builder_subprocess_sanitizes_windows_and_posix_track_names_in_pklz(
+    tmp_path: Path,
+) -> None:
+    """Subprocess builder normalizes Windows backslash and POSIX track paths to bare filenames."""
+    ensure_audfprint_importable()
+    import hash_table
+
+    mock_runner = MagicMock(spec=SilentProcessRunner)
+    mock_locator = MagicMock(spec=BinaryLocator)
+    mock_locator.locate.return_value = None
+    service = FingerprintBuilderService(runner=mock_runner, locator=mock_locator)
+
+    audio = tmp_path / "win_song.mp3"
+    audio.write_bytes(b"AUDIO")
+    out_pklz = tmp_path / "out" / "sanitized.pklz"
+
+    def _run_with_windows_names(cmd, on_stdout_line=None, **kwargs):
+        dbase_path = Path(cmd[cmd.index("--dbase") + 1])
+        ht = hash_table.HashTable(hashbits=8, depth=8, maxtime=1024)
+        hashes = np.array([[10, 12345], [20, 67890]], dtype=np.int32)
+        ht.store(r"C:\Users\demo\Music\win_song.mp3", hashes)
+        ht.store("/home/user/posix_song.flac", hashes)
+        ht.save(str(dbase_path))
+        return ProcessResult(returncode=0, stdout="", stderr="", command=tuple(cmd))
+
+    mock_runner.run_streaming.side_effect = _run_with_windows_names
+
+    built_path, unreadable = service.build_batch_subprocess(
+        [audio], out_pklz, work_dir=tmp_path / "work", parts=1
+    )
+
+    assert built_path == out_pklz
+    assert unreadable == []
+    assert hash_table.HashTable(str(out_pklz)).names == ["win_song.mp3", "posix_song.flac"]
+
+
+def test_build_batches_multipart_uses_raw_parts_and_zero_reloads(
+    tmp_path: Path,
+) -> None:
+    """Multi-part build_batches uses --compress-level 0 parts and parses stats with zero .pklz reloads."""
+    mock_runner = MagicMock(spec=SilentProcessRunner)
+    mock_locator = MagicMock(spec=BinaryLocator)
+    mock_locator.locate.return_value = None
+    service = FingerprintBuilderService(runner=mock_runner, locator=mock_locator)
+
+    tracks = [tmp_path / f"track_{i:02d}.wav" for i in range(16)]
+    for t in tracks:
+        t.write_bytes(b"RIFF")
+
+    cancel_ev = threading.Event()
+    captured_cmds: list[list[str]] = []
+    captured_cancel_events: list[object] = []
+
+    def _run_streaming(cmd, on_stdout_line=None, cancel_event=None, **kwargs):
+        captured_cmds.append(list(cmd))
+        captured_cancel_events.append(cancel_event)
+        Path(cmd[cmd.index("--dbase") + 1]).write_bytes(b"PKLZ_PAYLOAD")
+        if "newmerge" in cmd and on_stdout_line is not None:
+            stats_json = json.dumps(
+                {
+                    "track_count": 16,
+                    "total_hashes": 320,
+                    "stored_hashes": 320,
+                    "sample_rate": 11025,
+                    "hashbits": 20,
+                    "bucketsize": 100,
+                    "maxtime": 16384,
+                    "track_names": [t.name for t in tracks],
+                }
+            )
+            on_stdout_line(f"ASTERISMO_PKLZ_STATS {stats_json}")
+        return ProcessResult(returncode=0, stdout="", stderr="", command=tuple(cmd))
+
+    mock_runner.run_streaming.side_effect = _run_streaming
+
+    with patch("hash_table.HashTable", side_effect=AssertionError("Unexpected .pklz reload")):
+        results = service.build_batches(
+            audio_files=tracks,
+            output_dir=tmp_path / "dbs",
+            archive_prefix="pack",
+            worker_count=2,
+            cancel_event=cancel_ev,
+        )
+
+    assert len(results) == 1
+    assert results[0].stats.track_count == 16
+    assert results[0].stats.total_hashes == 320
+    assert results[0].stats.track_names == tuple(t.name for t in tracks)
+    mock_runner.run.assert_not_called()
+
+    part_cmds = [c for c in captured_cmds if "new" in c]
+    merge_cmds = [c for c in captured_cmds if "newmerge" in c]
+    assert len(part_cmds) == 2
+    assert len(merge_cmds) == 1
+    for pc in part_cmds:
+        assert pc[pc.index("--compress-level") + 1] == "0"
+        assert "--basename-only" in pc
+    assert merge_cmds[0][merge_cmds[0].index("--compress-level") + 1] == "2"
+    assert "--basename-only" in merge_cmds[0]
+    assert all(ce is cancel_ev for ce in captured_cancel_events)
+
+
+def test_build_batches_multipart_merge_cancellation_cleans_artifacts(
+    tmp_path: Path,
+) -> None:
+    """Cancelling during newmerge via build_batches raises and removes .tmp and .part files."""
+    mock_runner = MagicMock(spec=SilentProcessRunner)
+    mock_locator = MagicMock(spec=BinaryLocator)
+    mock_locator.locate.return_value = None
+    service = FingerprintBuilderService(runner=mock_runner, locator=mock_locator)
+
+    tracks = [tmp_path / f"track_{i:02d}.wav" for i in range(16)]
+    for t in tracks:
+        t.write_bytes(b"RIFF")
+
+    out_dir = tmp_path / "dbs"
+    work_dir = tmp_path / "cancel_work"
+    cancel_merge_ev = threading.Event()
+
+    def _run_cancel_on_merge(cmd, on_stdout_line=None, cancel_event=None, **kwargs):
+        Path(cmd[cmd.index("--dbase") + 1]).write_bytes(b"PART")
+        if "newmerge" in cmd and cancel_event is not None:
+            cancel_event.set()
+            return ProcessResult(returncode=-1, stdout="", stderr="cancelled", command=tuple(cmd))
+        return ProcessResult(returncode=0, stdout="", stderr="", command=tuple(cmd))
+
+    mock_runner.run_streaming.side_effect = _run_cancel_on_merge
+    with pytest.raises(FingerprintBuilderCancelledError):
+        service.build_batches(
+            audio_files=tracks,
+            output_dir=out_dir,
+            archive_prefix="cancel_pack",
+            work_dir=work_dir,
+            worker_count=2,
+            cancel_event=cancel_merge_ev,
+        )
+
+    assert list(out_dir.glob("*.pklz*")) == []
+    assert list(work_dir.glob("*.part*")) == []
+
+
+def test_build_batches_multipart_fallback_single_load_when_stats_absent(
+    tmp_path: Path,
+) -> None:
+    """When ASTERISMO_PKLZ_STATS is omitted, build_batches loads .pklz once and populates stats."""
+    ensure_audfprint_importable()
+    import hash_table
+
+    mock_runner = MagicMock(spec=SilentProcessRunner)
+    mock_locator = MagicMock(spec=BinaryLocator)
+    mock_locator.locate.return_value = None
+    service = FingerprintBuilderService(runner=mock_runner, locator=mock_locator)
+
+    tracks = [tmp_path / f"track_{i:02d}.wav" for i in range(16)]
+    for t in tracks:
+        t.write_bytes(b"RIFF")
+
+    def _run_without_stats(cmd, on_stdout_line=None, **kwargs):
+        db_path = Path(cmd[cmd.index("--dbase") + 1])
+        ht = hash_table.HashTable(hashbits=8, depth=8, maxtime=1024)
+        ht.params["samplerate"] = 11025
+        ht.store(r"C:\music\fallback.wav", np.array([[10, 12], [20, 34]], dtype=np.int32))
+        ht.save(str(db_path))
+        return ProcessResult(returncode=0, stdout="", stderr="", command=tuple(cmd))
+
+    mock_runner.run_streaming.side_effect = _run_without_stats
+
+    load_count = 0
+    real_load_pkl = hash_table.HashTable.load_pkl
+
+    def _counting_load_pkl(self_ht, *args, **kwargs):
+        nonlocal load_count
+        load_count += 1
+        return real_load_pkl(self_ht, *args, **kwargs)
+
+    with patch.object(hash_table.HashTable, "load_pkl", _counting_load_pkl):
+        results = service.build_batches(
+            audio_files=tracks,
+            output_dir=tmp_path / "out",
+            archive_prefix="fb",
+            work_dir=tmp_path / "work",
+            worker_count=2,
+        )
+
+    assert load_count == 1
+    assert len(results) == 1
+    assert results[0].stats.track_count == 1
+    assert results[0].stats.total_hashes == 2
+    assert results[0].stats.track_names == ("fallback.wav",)
+
+
+def test_build_batch_subprocess_preserves_two_tuple_return(tmp_path: Path) -> None:
+    """Public build_batch_subprocess returns a 2-tuple (output_path, unreadable_files)."""
+    ensure_audfprint_importable()
+    import hash_table
+
+    mock_runner = MagicMock(spec=SilentProcessRunner)
+    mock_locator = MagicMock(spec=BinaryLocator)
+    mock_locator.locate.return_value = None
+    service = FingerprintBuilderService(runner=mock_runner, locator=mock_locator)
+
+    audio = tmp_path / "fallback.wav"
+    audio.write_bytes(b"RIFF")
+    out_pklz = tmp_path / "out" / "fallback.pklz"
+
+    def _run_ok(cmd, **kwargs):
+        db_path = Path(cmd[cmd.index("--dbase") + 1])
+        ht = hash_table.HashTable(hashbits=8, depth=8, maxtime=1024)
+        ht.store("fallback.wav", np.array([[10, 12]], dtype=np.int32))
+        ht.save(str(db_path))
+        return ProcessResult(returncode=0, stdout="", stderr="", command=tuple(cmd))
+
+    mock_runner.run_streaming.side_effect = _run_ok
+    ret = service.build_batch_subprocess([audio], out_pklz, work_dir=tmp_path / "work", parts=1)
+
+    assert isinstance(ret, tuple) and len(ret) == 2
+    assert ret == (out_pklz, [])

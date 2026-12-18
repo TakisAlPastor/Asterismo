@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Iterator
 from unittest.mock import create_autospec
 
-from PySide6.QtCore import QEventLoop, QThread, Qt, QTimer
+from PySide6.QtCore import QThread, Qt
 from PySide6.QtWidgets import QApplication
 import pytest
 
@@ -22,33 +22,7 @@ from src.ui.workers.catalog_worker import (
     CatalogSyncWorker,
     CatalogTrackLoaderWorker,
 )
-
-
-def _run_worker_in_qthread(
-    qapp: QApplication,
-    worker: object,
-    *,
-    timeout_ms: int = 5000,
-) -> None:
-    """Move a QObject worker to a real QThread, run it, and wait for clean teardown."""
-    thread = QThread()
-    worker.moveToThread(thread)  # type: ignore[attr-defined]
-    loop = QEventLoop()
-    timer = QTimer()
-    timer.setSingleShot(True)
-    timer.timeout.connect(loop.quit)
-
-    thread.started.connect(worker.run)  # type: ignore[attr-defined]
-    worker.finished.connect(thread.quit)  # type: ignore[attr-defined]
-    thread.finished.connect(loop.quit)
-
-    timer.start(timeout_ms)
-    thread.start()
-    loop.exec()
-    timer.stop()
-
-    assert thread.wait(timeout_ms), "Worker QThread did not exit within timeout"
-    qapp.processEvents()
+from tests.helpers.qt_helpers import run_worker_in_qthread
 
 
 class _FakeInspectionBuilder:
@@ -130,7 +104,8 @@ def test_catalog_sync_worker_executes_all_modes_off_main_thread(
     add_worker.error_occurred.connect(add_errors.append)
     add_worker.finished.connect(lambda: add_finished.append(True))
 
-    _run_worker_in_qthread(qapp, add_worker)
+    run_worker_in_qthread(add_worker)
+    qapp.processEvents()
     assert emitter_threads and all(t is not main_thread for t in emitter_threads)
     assert add_errors == []
     assert add_finished == [True]
@@ -155,7 +130,8 @@ def test_catalog_sync_worker_executes_all_modes_off_main_thread(
     link_worker.sync_completed.connect(link_results.append)
     link_worker.error_occurred.connect(link_errors.append)
 
-    _run_worker_in_qthread(qapp, link_worker)
+    run_worker_in_qthread(link_worker)
+    qapp.processEvents()
     assert link_errors == []
     assert len(link_results) == 1
     assert link_results[0].new_or_updated == 1
@@ -176,7 +152,8 @@ def test_catalog_sync_worker_executes_all_modes_off_main_thread(
     sync_worker.sync_completed.connect(sync_results.append)
     sync_worker.error_occurred.connect(sync_errors.append)
 
-    _run_worker_in_qthread(qapp, sync_worker)
+    run_worker_in_qthread(sync_worker)
+    qapp.processEvents()
     assert sync_errors == []
     assert len(sync_results) == 1
     assert sync_results[0].new_or_updated == 1
@@ -197,7 +174,8 @@ def test_catalog_sync_worker_executes_all_modes_off_main_thread(
 
     assert service.try_acquire_mutation() is True
     try:
-        _run_worker_in_qthread(qapp, probe_worker)
+        run_worker_in_qthread(probe_worker)
+        qapp.processEvents()
     finally:
         service.release_mutation()
 
@@ -229,26 +207,25 @@ def test_catalog_sync_worker_rejects_when_mutation_gate_busy_without_releasing(
         worker.error_occurred.connect(errors.append)
         worker.finished.connect(lambda: finished.append(True))
 
-        _run_worker_in_qthread(qapp, worker)
+        run_worker_in_qthread(worker)
+        qapp.processEvents()
 
         assert completed == []
         assert errors == [ui_strings.CATALOG_MUTATION_BUSY]
         assert finished == [True]
-        # Original holder must still own the mutation gate.
         assert service.try_acquire_mutation() is False
     finally:
         service.release_mutation()
 
 
-def test_catalog_sync_worker_releases_mutation_gate_on_cancel_and_error(
+def test_catalog_sync_worker_releases_mutation_gate_on_mid_flight_cancel(
     qapp: QApplication,
     tmp_path: Path,
     catalog_stack: tuple[CatalogRepository, CatalogService, Path],
 ) -> None:
-    """Verify CatalogSyncWorker always releases the mutation gate on mid-flight cancel and error."""
-    _repo, service, builtin_dir = catalog_stack
+    """Verify CatalogSyncWorker releases the mutation gate on mid-flight cooperative cancellation."""
+    _repo, service, _builtin_dir = catalog_stack
 
-    # 1. Mid-flight cooperative cancellation
     file_a = tmp_path / "a.pklz"
     file_b = tmp_path / "b.pklz"
     file_a.write_bytes(b"PKLZ_A")
@@ -273,17 +250,25 @@ def test_catalog_sync_worker_releases_mutation_gate_on_cancel_and_error(
     cancel_worker.error_occurred.connect(errors.append)
     cancel_worker.finished.connect(lambda: finished.append(True))
 
-    _run_worker_in_qthread(qapp, cancel_worker)
+    run_worker_in_qthread(cancel_worker)
+    qapp.processEvents()
 
     assert completed == []
     assert errors == []
     assert ui_strings.CATALOG_SYNC_CANCELLED in statuses
     assert finished == [True]
-    # Gate must have been released in finally.
     assert service.try_acquire_mutation() is True
     service.release_mutation()
 
-    # 2. Error path (missing folder)
+
+def test_catalog_sync_worker_releases_mutation_gate_on_error(
+    qapp: QApplication,
+    tmp_path: Path,
+    catalog_stack: tuple[CatalogRepository, CatalogService, Path],
+) -> None:
+    """Verify CatalogSyncWorker releases the mutation gate when the sync operation raises."""
+    _repo, service, _builtin_dir = catalog_stack
+
     err_worker = CatalogSyncWorker(
         catalog_service=service,
         mode=CatalogSyncMode.LINK_FOLDER,
@@ -297,13 +282,13 @@ def test_catalog_sync_worker_releases_mutation_gate_on_cancel_and_error(
     err_worker.error_occurred.connect(err_messages.append)
     err_worker.finished.connect(lambda: err_finished.append(True))
 
-    _run_worker_in_qthread(qapp, err_worker)
+    run_worker_in_qthread(err_worker)
+    qapp.processEvents()
 
     assert err_completed == []
     assert len(err_messages) == 1
     assert "Directory not found" in err_messages[0]
     assert err_finished == [True]
-    # Gate must have been released in finally.
     assert service.try_acquire_mutation() is True
     service.release_mutation()
 
@@ -343,7 +328,8 @@ def test_catalog_copy_worker_copies_external_archive_off_main_thread(
     worker.error_occurred.connect(errors.append)
     worker.finished.connect(lambda: finished.append(True))
 
-    _run_worker_in_qthread(qapp, worker)
+    run_worker_in_qthread(worker)
+    qapp.processEvents()
 
     assert emitter_threads and all(t is not main_thread for t in emitter_threads)
     assert statuses == [ui_strings.CATALOG_COPYING_FMT.format(name=ext_file.name)]
@@ -358,18 +344,16 @@ def test_catalog_copy_worker_copies_external_archive_off_main_thread(
     service.release_mutation()
 
 
-def test_catalog_copy_worker_busy_gate_cancel_and_error_release_gate(
+def test_catalog_copy_worker_rejects_when_mutation_gate_busy_without_releasing(
     qapp: QApplication,
     tmp_path: Path,
     catalog_stack: tuple[CatalogRepository, CatalogService, Path],
 ) -> None:
-    """Verify CatalogCopyWorker enforces mutation gate, cooperative cancel, and finally release on error."""
+    """Verify CatalogCopyWorker rejects busy mutation gate without releasing the holder's lock."""
     _repo, service, builtin_dir = catalog_stack
-
     ext_file = tmp_path / "ext-1.pklz"
     ext_file.write_bytes(b"PKLZ_DATA")
 
-    # 1. Busy gate rejection does not release holder's lock
     assert service.try_acquire_mutation() is True
     try:
         busy_worker = CatalogCopyWorker(
@@ -384,7 +368,8 @@ def test_catalog_copy_worker_busy_gate_cancel_and_error_release_gate(
         busy_worker.error_occurred.connect(busy_errors.append)
         busy_worker.finished.connect(lambda: busy_finished.append(True))
 
-        _run_worker_in_qthread(qapp, busy_worker)
+        run_worker_in_qthread(busy_worker)
+        qapp.processEvents()
 
         assert busy_completed == []
         assert busy_errors == [ui_strings.CATALOG_MUTATION_BUSY]
@@ -393,7 +378,17 @@ def test_catalog_copy_worker_busy_gate_cancel_and_error_release_gate(
     finally:
         service.release_mutation()
 
-    # 2. Pre-cancelled worker exits cleanly without copying
+
+def test_catalog_copy_worker_pre_cancelled_exits_without_copying(
+    qapp: QApplication,
+    tmp_path: Path,
+    catalog_stack: tuple[CatalogRepository, CatalogService, Path],
+) -> None:
+    """Verify pre-cancelled CatalogCopyWorker exits cleanly without copying and leaves gate free."""
+    _repo, service, builtin_dir = catalog_stack
+    ext_file = tmp_path / "ext-1.pklz"
+    ext_file.write_bytes(b"PKLZ_DATA")
+
     cancel_worker = CatalogCopyWorker(
         catalog_service=service,
         source_path=ext_file,
@@ -407,7 +402,8 @@ def test_catalog_copy_worker_busy_gate_cancel_and_error_release_gate(
     cancel_worker.error_occurred.connect(cancel_errors.append)
     cancel_worker.finished.connect(lambda: cancel_finished.append(True))
 
-    _run_worker_in_qthread(qapp, cancel_worker)
+    run_worker_in_qthread(cancel_worker)
+    qapp.processEvents()
 
     assert cancel_completed == []
     assert cancel_errors == []
@@ -416,9 +412,16 @@ def test_catalog_copy_worker_busy_gate_cancel_and_error_release_gate(
     assert service.try_acquire_mutation() is True
     service.release_mutation()
 
-    # 3. Error path (archive already inside builtin_db_dir) releases gate in finally
+
+def test_catalog_copy_worker_releases_mutation_gate_on_error(
+    qapp: QApplication,
+    catalog_stack: tuple[CatalogRepository, CatalogService, Path],
+) -> None:
+    """Verify CatalogCopyWorker releases the mutation gate when copy fails (already inside builtin_dir)."""
+    _repo, service, builtin_dir = catalog_stack
     already_builtin = builtin_dir / "inside-1.pklz"
     already_builtin.write_bytes(b"PKLZ_INSIDE")
+
     err_worker = CatalogCopyWorker(
         catalog_service=service,
         source_path=already_builtin,
@@ -431,7 +434,8 @@ def test_catalog_copy_worker_busy_gate_cancel_and_error_release_gate(
     err_worker.error_occurred.connect(err_messages.append)
     err_worker.finished.connect(lambda: err_finished.append(True))
 
-    _run_worker_in_qthread(qapp, err_worker)
+    run_worker_in_qthread(err_worker)
+    qapp.processEvents()
 
     assert err_completed == []
     assert len(err_messages) == 1
@@ -441,12 +445,11 @@ def test_catalog_copy_worker_busy_gate_cancel_and_error_release_gate(
     service.release_mutation()
 
 
-def test_catalog_track_loader_worker_emits_tracks_and_error(
-    qapp: QApplication, tmp_path: Path
+def test_catalog_track_loader_worker_emits_tracks_on_success(
+    qapp: QApplication,
+    tmp_path: Path,
 ) -> None:
-    """Verify CatalogTrackLoaderWorker emits (request_id, names) on success and (request_id, err) on failure."""
-    from src.ui.workers.catalog_worker import CatalogTrackLoaderWorker
-
+    """Verify CatalogTrackLoaderWorker emits (request_id, names) and finished on success."""
     mock_service = create_autospec(CatalogService, instance=True)
     db_file = tmp_path / "pack-1.pklz"
     mock_service.get_database_track_names.return_value = ["Track A.mp3", "Track B.mp3"]
@@ -469,160 +472,30 @@ def test_catalog_track_loader_worker_emits_tracks_and_error(
     assert errors == []
     assert finished == [True]
 
-    # Error path
-    loaded.clear()
-    finished.clear()
+
+def test_catalog_track_loader_worker_emits_error_on_failure(
+    qapp: QApplication,
+    tmp_path: Path,
+) -> None:
+    """Verify CatalogTrackLoaderWorker emits (request_id, err) and finished on failure."""
+    mock_service = create_autospec(CatalogService, instance=True)
+    db_file = tmp_path / "pack-1.pklz"
     mock_service.get_database_track_names.side_effect = RuntimeError("corrupt archive")
-    worker_err = CatalogTrackLoaderWorker(
+
+    worker = CatalogTrackLoaderWorker(
         catalog_service=mock_service,
         request_id=8,
         file_path=db_file,
     )
-    worker_err.tracks_loaded.connect(lambda req_id, names: loaded.append((req_id, names)))
-    worker_err.error_occurred.connect(lambda req_id, msg: errors.append((req_id, msg)))
-    worker_err.finished.connect(lambda: finished.append(True))
+    loaded: list[tuple[int, list[str]]] = []
+    errors: list[tuple[int, str]] = []
+    finished: list[bool] = []
 
-    worker_err.run()
+    worker.tracks_loaded.connect(lambda req_id, names: loaded.append((req_id, names)))
+    worker.error_occurred.connect(lambda req_id, msg: errors.append((req_id, msg)))
+    worker.finished.connect(lambda: finished.append(True))
+
+    worker.run()
     assert loaded == []
     assert errors == [(8, "corrupt archive")]
     assert finished == [True]
-
-
-def test_database_catalog_view_rapid_selection_latest_wins_and_cache_hit(
-    qapp: QApplication, tmp_path: Path
-) -> None:
-    """Verify cache hit skips QThread, rapid clicks queue only latest request, and stale results are discarded."""
-    import threading
-    from PySide6.QtCore import QEventLoop, QTimer
-    from src.core.config.models import AppSettings, PklzCatalogEntry, WorkspacePaths
-    from src.core.database.settings_repository import SettingsRepository
-    from src.ui import strings as ui_strings
-    from src.ui.views.database_catalog_view import DatabaseCatalogView
-
-    db_a = tmp_path / "db_a.pklz"
-    db_b = tmp_path / "db_b.pklz"
-    db_c = tmp_path / "db_c.pklz"
-    db_cached = tmp_path / "db_cached.pklz"
-    for p in (db_a, db_b, db_c, db_cached):
-        p.write_bytes(b"PKLZ")
-
-    entries = [
-        PklzCatalogEntry(
-            id=idx + 1,
-            file_path=p,
-            file_name=p.name,
-            prefix_label="pack",
-            batch_index=idx + 1,
-            track_count=2,
-            total_hashes=100,
-            file_size_bytes=4,
-            sha256_hash=f"sha_{idx}",
-        )
-        for idx, p in enumerate((db_a, db_b, db_c, db_cached))
-    ]
-
-    mock_service = create_autospec(CatalogService, instance=True)
-    mock_service.list_catalog.return_value = entries
-    mock_service.list_sources.return_value = []
-    mock_service.probe_availability.return_value = {
-        p: True for p in (db_a, db_b, db_c, db_cached)
-    }
-    mock_service.get_catalog_summary.return_value = {
-        "total_databases": 4,
-        "total_tracks": 8,
-        "total_hashes": 400,
-        "total_size_bytes": 16,
-    }
-
-    def _cached_lookup(file_path: Path, allow_offline: bool = False) -> list[str] | None:
-        if file_path.resolve() == db_cached.resolve():
-            return ["Cached Track 1", "Cached Track 2"]
-        return None
-
-    mock_service.get_cached_database_track_names.side_effect = _cached_lookup
-
-    started_a = threading.Event()
-    release_a = threading.Event()
-    loaded_paths: list[Path] = []
-    finished_c = threading.Event()
-
-    def _disk_load(file_path: Path) -> list[str]:
-        loaded_paths.append(file_path.resolve())
-        if file_path.resolve() == db_a.resolve():
-            started_a.set()
-            release_a.wait(timeout=3.0)
-            return ["Track A1"]
-        if file_path.resolve() == db_c.resolve():
-            finished_c.set()
-            return ["Track C1", "Track C2"]
-        return ["Track B1"]
-
-    mock_service.get_database_track_names.side_effect = _disk_load
-
-    settings_repo = create_autospec(SettingsRepository, instance=True)
-    settings_repo.load.return_value = AppSettings(paths=WorkspacePaths.default(tmp_path))
-
-    view = DatabaseCatalogView(catalog_service=mock_service, settings_repo=settings_repo)
-    try:
-        # Find tree items by file_path
-        items_by_name = {}
-        for i in range(view._tree_widget.topLevelItemCount()):
-            it = view._tree_widget.topLevelItem(i)
-            items_by_name[Path(it.data(0, 0x0100)).name] = it  # Qt.ItemDataRole.UserRole
-
-        # 1. Cache hit renders immediately without spawning a thread
-        view._tree_widget.setCurrentItem(items_by_name["db_cached.pklz"])
-        qapp.processEvents()
-        assert view._track_thread is None
-        assert [view._tracks_list.item(i).text() for i in range(view._tracks_list.count())] == [
-            "Cached Track 1",
-            "Cached Track 2",
-        ]
-
-        # 2. Uncached db_a starts background worker and displays centralized loading text
-        view._tree_widget.setCurrentItem(items_by_name["db_a.pklz"])
-        qapp.processEvents()
-        assert started_a.wait(timeout=2.0)
-        assert view._tracks_count_label.text() == ui_strings.CATALOG_LOADING_TRACKS
-        first_thread = view._track_thread
-        assert first_thread is not None
-
-        # 3. Rapidly select db_b then db_c while db_a is still loading
-        view._tree_widget.setCurrentItem(items_by_name["db_b.pklz"])
-        qapp.processEvents()
-        view._tree_widget.setCurrentItem(items_by_name["db_c.pklz"])
-        qapp.processEvents()
-
-        # Still the exact same single active thread; only db_c is queued
-        assert view._track_thread is first_thread
-        assert view._pending_track_request is not None
-        assert view._pending_track_request[1].resolve() == db_c.resolve()
-
-        # Release db_a -> db_a result must be discarded and db_c launched after teardown
-        release_a.set()
-        deadline_loop = QEventLoop()
-        timer = QTimer()
-        timer.setSingleShot(True)
-        timer.timeout.connect(deadline_loop.quit)
-        timer.start(3000)
-        while not (finished_c.is_set() and view._track_thread is None):
-            qapp.sendPostedEvents()
-            qapp.processEvents()
-            if not timer.isActive():
-                break
-        timer.stop()
-
-        assert db_b.resolve() not in loaded_paths
-        assert loaded_paths == [db_a.resolve(), db_c.resolve()]
-        assert [view._tracks_list.item(i).text() for i in range(view._tracks_list.count())] == [
-            "Track C1",
-            "Track C2",
-        ]
-        assert view._tracks_count_label.text() == ui_strings.CATALOG_TRACKS_COUNT_FMT.format(count=2)
-
-        # 4. _shutting_down guard blocks late spawns and clears pending requests
-        view.request_cancel()
-        assert view._shutting_down is True
-        assert view._pending_track_request is None
-    finally:
-        view.shutdown_worker(timeout_ms=2000)

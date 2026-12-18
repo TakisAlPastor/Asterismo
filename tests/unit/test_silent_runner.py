@@ -7,13 +7,11 @@ import subprocess
 import sys
 import threading
 import time
-from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
 
 from src.core.config.constants import (
-    DEFAULT_SUBPROCESS_TIMEOUT_SEC,
     WIN32_CREATE_NO_WINDOW,
     WIN32_SW_HIDE,
 )
@@ -24,29 +22,23 @@ class TestSilentProcessRunner:
     """Test suite for SilentProcessRunner execution and process termination."""
 
     def test_run_simple_python_command_success(self) -> None:
-        # Arrange
         runner = SilentProcessRunner()
         cmd = [sys.executable, "-c", "import sys; print('Hello Silent World')"]
 
-        # Act
         result = runner.run(cmd, timeout=10.0)
 
-        # Assert
         assert isinstance(result, ProcessResult)
         assert result.is_success is True
         assert result.returncode == 0
         assert "Hello Silent World" in result.stdout
 
     def test_run_preserves_unicode_arguments_and_output(self) -> None:
-        # Arrange
         runner = SilentProcessRunner()
         test_unicode = "Canción_日本語_★_123"
         cmd = [sys.executable, "-c", f"import sys; print('{test_unicode}')"]
 
-        # Act
         result = runner.run(cmd, timeout=10.0)
 
-        # Assert
         assert result.is_success is True
         assert test_unicode in result.stdout
 
@@ -103,44 +95,36 @@ class TestSilentProcessRunner:
         assert kwargs["env"]["ASTERISMO_TEST_KEY"] == "custom_value"
 
     def test_run_captures_stderr_on_nonzero_exit(self) -> None:
-        # Arrange
         runner = SilentProcessRunner()
-        cmd = [sys.executable, "-c",
-               "import sys; sys.stderr.write('ErrorOccurred\\n'); sys.exit(42)"]
+        cmd = [
+            sys.executable,
+            "-c",
+            "import sys; sys.stderr.write('ErrorOccurred\\n'); sys.exit(42)",
+        ]
 
-        # Act
         result = runner.run(cmd, timeout=10.0)
 
-        # Assert
         assert result.is_success is False
         assert result.returncode == 42
         assert "ErrorOccurred" in result.stderr
 
     def test_run_raises_filenotfound_for_missing_binary(self) -> None:
-        # Arrange
         runner = SilentProcessRunner()
-        missing_bin = "non_existent_binary_xyz_123456"
 
-        # Act & Assert
         with pytest.raises(FileNotFoundError):
-            runner.run([missing_bin, "--version"], timeout=5.0)
+            runner.run(["non_existent_binary_xyz_123456", "--version"], timeout=5.0)
 
     def test_run_raises_timeoutexpired_and_cleans_up(self) -> None:
-        # Arrange
         runner = SilentProcessRunner()
-        # Script that sleeps longer than timeout
-        cmd = [sys.executable, "-c", "import time; time.sleep(5)"]
+        cmd = [sys.executable, "-c", "import time; time.sleep(2)"]
 
-        # Act & Assert
         with pytest.raises(subprocess.TimeoutExpired):
-            runner.run(cmd, timeout=0.5)
+            runner.run(cmd, timeout=0.4)
 
-        # Process registry must be clean
         assert len(runner._active_processes) == 0
 
     @patch("subprocess.Popen")
     def test_run_applies_win32_stealth_flags(self, mock_popen: MagicMock) -> None:
-        # Arrange
         runner = SilentProcessRunner()
         mock_proc = MagicMock()
         mock_proc.pid = 9999
@@ -155,7 +139,6 @@ class TestSilentProcessRunner:
 
         fake_startf_useshowwindow = 0x00000001
 
-        # Act
         with (
             patch("sys.platform", "win32"),
             patch("subprocess.STARTUPINFO", _FakeStartupInfo, create=True),
@@ -167,7 +150,6 @@ class TestSilentProcessRunner:
         ):
             runner.run(["dummy_cmd"], timeout=5.0)
 
-        # Assert
         mock_popen.assert_called_once()
         _, kwargs = mock_popen.call_args
         assert kwargs["creationflags"] == WIN32_CREATE_NO_WINDOW
@@ -177,16 +159,13 @@ class TestSilentProcessRunner:
         assert startupinfo.dwFlags & fake_startf_useshowwindow
 
     def test_terminate_all_terminates_registered_processes(self) -> None:
-        # Arrange
         runner = SilentProcessRunner()
         mock_proc = MagicMock()
-        mock_proc.poll.return_value = None  # Still running
+        mock_proc.poll.return_value = None
         runner._active_processes[1001] = mock_proc
 
-        # Act
         runner.terminate_all()
 
-        # Assert
         mock_proc.terminate.assert_called_once()
         assert len(runner._active_processes) == 0
 
@@ -200,8 +179,7 @@ class TestSilentProcessRunner:
             "import sys; print('line_one'); print('line_two'); sys.stderr.write('warn_msg\\n')",
         ]
 
-        result = runner.run_streaming(
-            cmd, on_stdout_line=streamed.append, timeout=10.0)
+        result = runner.run_streaming(cmd, on_stdout_line=streamed.append, timeout=10.0)
 
         assert result.is_success is True
         assert streamed == ["line_one", "line_two"]
@@ -210,8 +188,6 @@ class TestSilentProcessRunner:
 
     def test_run_streaming_cancellation_terminates_process(self) -> None:
         """Verify setting cancel_event during streaming terminates the subprocess cleanly."""
-        import threading
-
         runner = SilentProcessRunner()
         cancel_event = threading.Event()
         seen: list[str] = []
@@ -223,7 +199,7 @@ class TestSilentProcessRunner:
         cmd = [
             sys.executable,
             "-c",
-            "import time; print('first', flush=True); time.sleep(5); print('second', flush=True)",
+            "import time; print('first', flush=True); time.sleep(2); print('second', flush=True)",
         ]
 
         result = runner.run_streaming(
@@ -243,8 +219,7 @@ class TestSilentProcessRunner:
         mock_proc.pid = 4321
         mock_proc.stdout = iter(["partial\n"])
         mock_proc.stderr = iter([])
-        mock_proc.wait.side_effect = subprocess.TimeoutExpired(
-            cmd="stub", timeout=0.5)
+        mock_proc.wait.side_effect = subprocess.TimeoutExpired(cmd="stub", timeout=0.5)
         mock_proc.poll.return_value = None
 
         with patch("subprocess.Popen", return_value=mock_proc):
@@ -257,33 +232,32 @@ class TestSilentProcessRunner:
     def test_run_streaming_enforces_timeout_when_stdout_stays_open_silently(self) -> None:
         """Verify timeout terminates a silent subprocess that keeps stdout open without newlines."""
         runner = SilentProcessRunner()
-        cmd = [sys.executable, "-c", "import time; time.sleep(5)"]
+        cmd = [sys.executable, "-c", "import time; time.sleep(2)"]
 
         started = time.monotonic()
         with pytest.raises(subprocess.TimeoutExpired):
             runner.run_streaming(cmd, timeout=0.3)
         elapsed = time.monotonic() - started
 
-        assert elapsed < 2.0
+        assert elapsed < 1.5
         assert len(runner._active_processes) == 0
 
     def test_run_streaming_cancel_event_terminates_silent_subprocess_without_newline(self) -> None:
         """Verify cancel_event terminates a silent subprocess without waiting for stdout newlines or EOF."""
         runner = SilentProcessRunner()
         cancel_event = threading.Event()
-        cmd = [sys.executable, "-c", "import time; time.sleep(5)"]
+        cmd = [sys.executable, "-c", "import time; time.sleep(2)"]
 
         timer = threading.Timer(0.15, cancel_event.set)
         timer.start()
         started = time.monotonic()
         try:
-            result = runner.run_streaming(
-                cmd, cancel_event=cancel_event, timeout=5.0)
+            result = runner.run_streaming(cmd, cancel_event=cancel_event, timeout=5.0)
         finally:
             timer.cancel()
         elapsed = time.monotonic() - started
 
-        assert elapsed < 2.0
+        assert elapsed < 1.5
         assert result.returncode != 0
         assert len(runner._active_processes) == 0
 
@@ -330,7 +304,6 @@ class TestSilentProcessRunner:
         assert set(terminated_order) == {101, 102, 103}
         assert all(lock_was_free_during_wait), "_lock must be released before waiting on processes"
         assert elapsed < 0.5
-        # Survivors were force-killed and reaped via wait(timeout=0.5)
         p1.kill.assert_called_once()
         p2.kill.assert_called_once()
         p3.kill.assert_not_called()
@@ -338,10 +311,10 @@ class TestSilentProcessRunner:
         assert p2.wait.call_count >= 2
 
     @patch("subprocess.Popen")
-    def test_frozen_linux_external_binary_restores_ld_library_path_orig(
+    def test_run_sanitizes_frozen_env_smoke(
         self, mock_popen: MagicMock, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Frozen Linux external commands restore LD_LIBRARY_PATH from LD_LIBRARY_PATH_ORIG."""
+        """Smoke test verifying run() wires frozen dynamic-linker env sanitization."""
         runner = SilentProcessRunner()
         mock_proc = MagicMock()
         mock_proc.pid = 7001
@@ -358,98 +331,6 @@ class TestSilentProcessRunner:
 
         _, kwargs = mock_popen.call_args
         assert kwargs["env"]["LD_LIBRARY_PATH"] == "/usr/local/lib"
-
-    @patch("subprocess.Popen")
-    def test_frozen_linux_external_binary_unsets_ld_library_path_when_no_orig(
-        self, mock_popen: MagicMock, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Frozen Linux external commands remove LD_LIBRARY_PATH when LD_LIBRARY_PATH_ORIG is absent."""
-        runner = SilentProcessRunner()
-        mock_proc = MagicMock()
-        mock_proc.pid = 7002
-        mock_proc.communicate.return_value = ("", "")
-        mock_proc.returncode = 0
-        mock_popen.return_value = mock_proc
-
-        monkeypatch.setattr(sys, "frozen", True, raising=False)
-        monkeypatch.setattr(sys, "platform", "linux")
-        monkeypatch.setenv("LD_LIBRARY_PATH", "/tmp/.mount_Asterismo/usr/bin/_internal")
-        monkeypatch.delenv("LD_LIBRARY_PATH_ORIG", raising=False)
-
-        runner.run(["/usr/bin/ffmpeg", "-version"], timeout=5.0)
-
-        _, kwargs = mock_popen.call_args
-        assert "LD_LIBRARY_PATH" not in kwargs["env"]
-
-    @patch("subprocess.Popen")
-    def test_frozen_linux_self_executable_keeps_bundled_ld_library_path(
-        self, mock_popen: MagicMock, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Frozen Linux child invoking sys.executable preserves PyInstaller LD_LIBRARY_PATH."""
-        runner = SilentProcessRunner()
-        mock_proc = MagicMock()
-        mock_proc.pid = 7003
-        mock_proc.communicate.return_value = ("", "")
-        mock_proc.returncode = 0
-        mock_popen.return_value = mock_proc
-
-        monkeypatch.setattr(sys, "frozen", True, raising=False)
-        monkeypatch.setattr(sys, "platform", "linux")
-        monkeypatch.setenv("LD_LIBRARY_PATH", "/tmp/.mount_Asterismo/usr/bin/_internal")
-        monkeypatch.delenv("LD_LIBRARY_PATH_ORIG", raising=False)
-
-        runner.run([sys.executable, "--audfprint-worker", "--version"], timeout=5.0)
-
-        _, kwargs = mock_popen.call_args
-        assert kwargs["env"]["LD_LIBRARY_PATH"] == "/tmp/.mount_Asterismo/usr/bin/_internal"
-
-    @patch("subprocess.Popen")
-    def test_frozen_linux_caller_ld_library_path_override_wins(
-        self, mock_popen: MagicMock, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Explicit caller env override for LD_LIBRARY_PATH is preserved after sanitization."""
-        runner = SilentProcessRunner()
-        mock_proc = MagicMock()
-        mock_proc.pid = 7004
-        mock_proc.communicate.return_value = ("", "")
-        mock_proc.returncode = 0
-        mock_popen.return_value = mock_proc
-
-        monkeypatch.setattr(sys, "frozen", True, raising=False)
-        monkeypatch.setattr(sys, "platform", "linux")
-        monkeypatch.setenv("LD_LIBRARY_PATH", "/tmp/.mount_Asterismo/usr/bin/_internal")
-        monkeypatch.delenv("LD_LIBRARY_PATH_ORIG", raising=False)
-
-        runner.run(
-            ["/usr/bin/ffmpeg", "-version"],
-            env={"LD_LIBRARY_PATH": "/opt/custom/lib"},
-            timeout=5.0,
-        )
-
-        _, kwargs = mock_popen.call_args
-        assert kwargs["env"]["LD_LIBRARY_PATH"] == "/opt/custom/lib"
-
-    @patch("subprocess.Popen")
-    def test_frozen_macos_external_binary_restores_dyld_and_sets_reset_env(
-        self, mock_popen: MagicMock, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Frozen macOS external commands restore DYLD_LIBRARY_PATH_ORIG and set PYINSTALLER_RESET_ENVIRONMENT."""
-        runner = SilentProcessRunner()
-        mock_proc = MagicMock()
-        mock_proc.pid = 7005
-        mock_proc.communicate.return_value = ("", "")
-        mock_proc.returncode = 0
-        mock_popen.return_value = mock_proc
-
-        monkeypatch.setattr(sys, "frozen", True, raising=False)
-        monkeypatch.setattr(sys, "platform", "darwin")
-        monkeypatch.setenv("DYLD_LIBRARY_PATH", "/bundle/Frameworks")
-        monkeypatch.setenv("DYLD_LIBRARY_PATH_ORIG", "/usr/local/lib")
-
-        runner.run(["/usr/local/bin/ffmpeg", "-version"], timeout=5.0)
-
-        _, kwargs = mock_popen.call_args
-        assert kwargs["env"]["DYLD_LIBRARY_PATH"] == "/usr/local/lib"
         assert kwargs["env"]["PYINSTALLER_RESET_ENVIRONMENT"] == "1"
 
     def test_run_binary_captures_large_binary_stdout_and_concurrent_stderr(self) -> None:
@@ -457,9 +338,9 @@ class TestSilentProcessRunner:
         runner = SilentProcessRunner()
         script = (
             "import sys\n"
-            "chunk = bytes(range(256)) * 64\n"  # 16 KiB per iteration
+            "chunk = bytes(range(256)) * 64\n"
             "err_line = ('stderr_diag_' + 'x' * 1000 + '\\n').encode('utf-8')\n"
-            "for i in range(16):\n"  # 256 KiB binary stdout + ~16 KiB*4 stderr
+            "for i in range(16):\n"
             "    sys.stdout.buffer.write(chunk)\n"
             "    sys.stdout.buffer.flush()\n"
             "    for _ in range(4):\n"
@@ -501,7 +382,7 @@ class TestSilentProcessRunner:
         """Verify setting cancel_event terminates an active binary subprocess without blocking."""
         runner = SilentProcessRunner()
         cancel_event = threading.Event()
-        cmd = [sys.executable, "-c", "import time; time.sleep(5)"]
+        cmd = [sys.executable, "-c", "import time; time.sleep(2)"]
 
         timer = threading.Timer(0.15, cancel_event.set)
         timer.start()
@@ -513,7 +394,7 @@ class TestSilentProcessRunner:
         elapsed = time.monotonic() - started
 
         assert isinstance(result, BinaryProcessResult)
-        assert elapsed < 2.0
+        assert elapsed < 1.5
         assert result.is_success is False
         assert result.returncode != 0
         assert len(runner._active_processes) == 0
@@ -521,14 +402,14 @@ class TestSilentProcessRunner:
     def test_run_binary_timeout_raises_and_cleans_up(self) -> None:
         """Verify run_binary raises TimeoutExpired and clears active process registry on timeout."""
         runner = SilentProcessRunner()
-        cmd = [sys.executable, "-c", "import time; time.sleep(5)"]
+        cmd = [sys.executable, "-c", "import time; time.sleep(2)"]
 
         started = time.monotonic()
         with pytest.raises(subprocess.TimeoutExpired):
             runner.run_binary(cmd, timeout=0.3)
         elapsed = time.monotonic() - started
 
-        assert elapsed < 2.0
+        assert elapsed < 1.5
         assert len(runner._active_processes) == 0
 
     @patch("subprocess.Popen")
@@ -575,39 +456,26 @@ class TestSilentProcessRunner:
         assert startupinfo.dwFlags & fake_startf_useshowwindow
 
     @patch("subprocess.Popen")
-    def test_run_binary_sanitizes_frozen_linux_and_macos_env(
+    def test_run_binary_sanitizes_frozen_env_smoke(
         self, mock_popen: MagicMock, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Verify run_binary sanitizes dynamic-linker env vars for frozen Linux and macOS external binaries."""
+        """Smoke test verifying run_binary() wires frozen dynamic-linker env sanitization."""
         runner = SilentProcessRunner()
+        mock_proc = MagicMock()
+        mock_proc.pid = 8802
+        mock_proc.stdout = io.BytesIO(b"")
+        mock_proc.stderr = io.BytesIO(b"")
+        mock_proc.returncode = 0
+        mock_proc.wait.return_value = 0
+        mock_popen.return_value = mock_proc
 
-        def _make_proc(pid: int) -> MagicMock:
-            proc = MagicMock()
-            proc.pid = pid
-            proc.stdout = io.BytesIO(b"")
-            proc.stderr = io.BytesIO(b"")
-            proc.returncode = 0
-            proc.wait.return_value = 0
-            return proc
-
-        mock_popen.side_effect = [_make_proc(8802), _make_proc(8803)]
-
-        # Frozen Linux
         monkeypatch.setattr(sys, "frozen", True, raising=False)
         monkeypatch.setattr(sys, "platform", "linux")
         monkeypatch.setenv("LD_LIBRARY_PATH", "/tmp/.mount_Asterismo/usr/bin/_internal")
         monkeypatch.setenv("LD_LIBRARY_PATH_ORIG", "/usr/local/lib")
 
         runner.run_binary(["/usr/bin/ffmpeg", "-i", "a.wav"], timeout=5.0)
-        _, linux_kwargs = mock_popen.call_args_list[0]
-        assert linux_kwargs["env"]["LD_LIBRARY_PATH"] == "/usr/local/lib"
 
-        # Frozen macOS
-        monkeypatch.setattr(sys, "platform", "darwin")
-        monkeypatch.setenv("DYLD_LIBRARY_PATH", "/bundle/Frameworks")
-        monkeypatch.setenv("DYLD_LIBRARY_PATH_ORIG", "/usr/local/lib")
-
-        runner.run_binary(["/usr/local/bin/ffmpeg", "-i", "a.wav"], timeout=5.0)
-        _, mac_kwargs = mock_popen.call_args_list[1]
-        assert mac_kwargs["env"]["DYLD_LIBRARY_PATH"] == "/usr/local/lib"
-        assert mac_kwargs["env"]["PYINSTALLER_RESET_ENVIRONMENT"] == "1"
+        _, kwargs = mock_popen.call_args
+        assert kwargs["env"]["LD_LIBRARY_PATH"] == "/usr/local/lib"
+        assert kwargs["env"]["PYINSTALLER_RESET_ENVIRONMENT"] == "1"

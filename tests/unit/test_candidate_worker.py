@@ -4,7 +4,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Iterator
 
-from PySide6.QtCore import QEventLoop, QThread, Qt, QTimer
+from PySide6.QtCore import QThread, Qt
 from PySide6.QtWidgets import QApplication
 import pytest
 
@@ -22,33 +22,7 @@ from src.ui.workers.candidate_worker import (
     CandidateIngestWorker,
     CandidateVerifyWorker,
 )
-
-
-def _run_worker_in_qthread(
-    qapp: QApplication,
-    worker: object,
-    *,
-    timeout_ms: int = 5000,
-) -> None:
-    """Move a QObject worker to a real QThread, run it, and wait for clean teardown."""
-    thread = QThread()
-    worker.moveToThread(thread)  # type: ignore[attr-defined]
-    loop = QEventLoop()
-    timer = QTimer()
-    timer.setSingleShot(True)
-    timer.timeout.connect(loop.quit)
-
-    thread.started.connect(worker.run)  # type: ignore[attr-defined]
-    worker.finished.connect(thread.quit)  # type: ignore[attr-defined]
-    thread.finished.connect(loop.quit)
-
-    timer.start(timeout_ms)
-    thread.start()
-    loop.exec()
-    timer.stop()
-
-    assert thread.wait(timeout_ms), "Worker QThread did not exit within timeout"
-    qapp.processEvents()
+from tests.helpers.qt_helpers import run_worker_in_qthread
 
 
 @pytest.fixture
@@ -62,6 +36,16 @@ def candidate_stack(
     reconciler = CandidateReconciler(candidate_repo=repo)
     yield repo, reconciler
     db.close()
+
+
+@pytest.fixture
+def unmigrated_reconciler(tmp_path: Path) -> Iterator[CandidateReconciler]:
+    """CandidateReconciler backed by an unmigrated SQLite DB to trigger real OperationalError."""
+    db = DatabaseManager(tmp_path / "unmigrated.db")
+    try:
+        yield CandidateReconciler(candidate_repo=CandidateRepository(db))
+    finally:
+        db.close()
 
 
 def test_candidate_ingest_worker_ingests_paths_off_main_thread(
@@ -108,7 +92,8 @@ def test_candidate_ingest_worker_ingests_paths_off_main_thread(
     worker.error_occurred.connect(errors.append)
     worker.finished.connect(lambda: finished.append(True))
 
-    _run_worker_in_qthread(qapp, worker)
+    run_worker_in_qthread(worker)
+    qapp.processEvents()
 
     assert emitter_threads
     assert all(t is not main_thread for t in emitter_threads)
@@ -163,7 +148,8 @@ def test_candidate_verify_worker_checks_availability_off_main_thread(
     worker.error_occurred.connect(errors.append)
     worker.finished.connect(lambda: finished.append(True))
 
-    _run_worker_in_qthread(qapp, worker)
+    run_worker_in_qthread(worker)
+    qapp.processEvents()
 
     assert emitter_threads
     assert all(t is not main_thread for t in emitter_threads)
@@ -217,7 +203,8 @@ def test_candidate_ingest_worker_mid_flight_cancellation(
     worker.error_occurred.connect(errors.append)
     worker.finished.connect(lambda: finished.append(True))
 
-    _run_worker_in_qthread(qapp, worker)
+    run_worker_in_qthread(worker)
+    qapp.processEvents()
 
     assert completed == []
     assert errors == []
@@ -244,7 +231,8 @@ def test_candidate_verify_worker_pre_cancelled_emits_only_finished(
     worker.error_occurred.connect(errors.append)
     worker.finished.connect(lambda: finished.append(True))
 
-    _run_worker_in_qthread(qapp, worker)
+    run_worker_in_qthread(worker)
+    qapp.processEvents()
 
     assert statuses == []
     assert completed == []
@@ -252,48 +240,49 @@ def test_candidate_verify_worker_pre_cancelled_emits_only_finished(
     assert finished == [True]
 
 
-def test_candidate_workers_propagate_errors_and_emit_finished(
+def test_candidate_ingest_worker_propagates_error_and_emits_finished(
     qapp: QApplication,
     tmp_path: Path,
+    unmigrated_reconciler: CandidateReconciler,
 ) -> None:
-    """Verify unexpected failures in both candidate workers emit error_occurred and finished."""
-    # Unmigrated database lacks scan_candidates, causing real SQLite OperationalError off-thread.
-    db = DatabaseManager(tmp_path / "unmigrated.db")
-    try:
-        repo = CandidateRepository(db)
-        reconciler = CandidateReconciler(candidate_repo=repo)
+    """Verify unexpected failures in CandidateIngestWorker emit error_occurred and finished."""
+    audio = tmp_path / "song.mp3"
+    audio.write_bytes(b"ID3song")
 
-        audio = tmp_path / "song.mp3"
-        audio.write_bytes(b"ID3song")
+    worker = CandidateIngestWorker(reconciler=unmigrated_reconciler, paths=[audio])
+    completed: list[object] = []
+    errors: list[str] = []
+    finished: list[bool] = []
+    worker.ingestion_completed.connect(completed.append)
+    worker.error_occurred.connect(errors.append)
+    worker.finished.connect(lambda: finished.append(True))
 
-        ingest_worker = CandidateIngestWorker(reconciler=reconciler, paths=[audio])
-        ingest_completed: list[object] = []
-        ingest_errors: list[str] = []
-        ingest_finished: list[bool] = []
-        ingest_worker.ingestion_completed.connect(ingest_completed.append)
-        ingest_worker.error_occurred.connect(ingest_errors.append)
-        ingest_worker.finished.connect(lambda: ingest_finished.append(True))
+    run_worker_in_qthread(worker)
+    qapp.processEvents()
 
-        _run_worker_in_qthread(qapp, ingest_worker)
+    assert completed == []
+    assert len(errors) == 1
+    assert "scan_candidates" in errors[0]
+    assert finished == [True]
 
-        assert ingest_completed == []
-        assert len(ingest_errors) == 1
-        assert "scan_candidates" in ingest_errors[0]
-        assert ingest_finished == [True]
 
-        verify_worker = CandidateVerifyWorker(reconciler=reconciler)
-        verify_completed: list[object] = []
-        verify_errors: list[str] = []
-        verify_finished: list[bool] = []
-        verify_worker.verification_completed.connect(verify_completed.append)
-        verify_worker.error_occurred.connect(verify_errors.append)
-        verify_worker.finished.connect(lambda: verify_finished.append(True))
+def test_candidate_verify_worker_propagates_error_and_emits_finished(
+    qapp: QApplication,
+    unmigrated_reconciler: CandidateReconciler,
+) -> None:
+    """Verify unexpected failures in CandidateVerifyWorker emit error_occurred and finished."""
+    worker = CandidateVerifyWorker(reconciler=unmigrated_reconciler)
+    completed: list[object] = []
+    errors: list[str] = []
+    finished: list[bool] = []
+    worker.verification_completed.connect(completed.append)
+    worker.error_occurred.connect(errors.append)
+    worker.finished.connect(lambda: finished.append(True))
 
-        _run_worker_in_qthread(qapp, verify_worker)
+    run_worker_in_qthread(worker)
+    qapp.processEvents()
 
-        assert verify_completed == []
-        assert len(verify_errors) == 1
-        assert "scan_candidates" in verify_errors[0]
-        assert verify_finished == [True]
-    finally:
-        db.close()
+    assert completed == []
+    assert len(errors) == 1
+    assert "scan_candidates" in errors[0]
+    assert finished == [True]

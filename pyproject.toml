@@ -35,6 +35,9 @@ packaging = [
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
+markers = [
+    "integration: tests invoking real external binaries, QThread+disk-SQLite, or full app restarts",
+]
 
 [tool.uv]
 package = false

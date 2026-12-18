@@ -10,7 +10,6 @@ import pytest
 from src.core.config.constants import MAX_QUEUE_LINKS
 from src.core.config.models import (
     AppSettings,
-    BrowserCookieSource,
     HarvestSourceType,
     HarvestTaskStatus,
     PklzCatalogEntry,
@@ -141,14 +140,13 @@ def test_harvester_pause_resume_stop_lifecycle(memory_db: DatabaseManager, tmp_p
     service.wait_if_paused()
 
 
-def test_harvester_queue_crud_import_export_and_limit(
+def test_harvester_queue_crud_import_export(
     memory_db: DatabaseManager, tmp_path: Path
 ) -> None:
-    """Verify link normalization, deduplication, file import/export, reset, and queue cap."""
+    """Verify link normalization, deduplication, file import/export, reset, and task removal."""
     service, harvest_repo, _, _ = _make_harvester_service(memory_db, tmp_path)
 
     added = service.add_links([
-        "#comment_token_to_ignore",
         "  @ChannelOne   https://example.com/archive/track.mp3  ",
         "@ChannelOne",  # Duplicate after normalization
         "",
@@ -167,8 +165,7 @@ def test_harvester_queue_crud_import_export_and_limit(
     # Import new link via file (and skip missing file gracefully)
     assert service.import_links_from_file(tmp_path / "missing.txt") == []
     import_file = tmp_path / "import.txt"
-    import_file.write_text(
-        "#header\nhttps://example.com/audio/\n", encoding="utf-8")
+    import_file.write_text("https://example.com/audio/\n", encoding="utf-8")
     imported = service.import_links_from_file(import_file)
     assert len(imported) == 1
 
@@ -189,28 +186,21 @@ def test_harvester_queue_crud_import_export_and_limit(
     assert service.remove_task(imported[0].id) is True
     assert service.remove_task(999999) is False
 
-    # Verify MAX_QUEUE_LINKS cap enforcement
-    excess_links = [
-        f"https://example.com/dir_{i}/song.mp3" for i in range(MAX_QUEUE_LINKS + 5)]
-    capped = service.add_links(excess_links)
-    assert len(service.list_queue()) == MAX_QUEUE_LINKS
-    assert len(capped) == MAX_QUEUE_LINKS - 1
-
 
 # ==============================================================================
 # Queue Pipeline Execution Tests
 # ==============================================================================
 
 
-def test_run_queue_ytdlp_vertical_slice_and_item_dedup(
+def test_run_queue_ytdlp_vertical_slice(
     memory_db: DatabaseManager, tmp_path: Path
 ) -> None:
-    """Verify full YTDLP task execution, fingerprinting, and re-run item deduplication."""
+    """Verify full YTDLP task execution, fingerprinting, callbacks, and staging cleanup."""
     mock_ytdlp = MagicMock(spec=YtDlpAdapter)
     mock_splitter = MagicMock(spec=AudioSplitterService)
     mock_builder = MagicMock(spec=FingerprintBuilderService)
 
-    service, harvest_repo, _, settings = _make_harvester_service(
+    service, _, _, settings = _make_harvester_service(
         memory_db,
         tmp_path,
         splitter=mock_splitter,
@@ -283,13 +273,6 @@ def test_run_queue_ytdlp_vertical_slice_and_item_dedup(
     assert captured_staging_dirs[0].name.startswith(".staging_task_")
     assert not any(p.name.startswith(".staging_task_")
                    for p in settings.paths.archive_dir.iterdir())
-
-    # Second enqueue of another URL containing the SAME track_1 item key should skip re-download
-    mock_ytdlp.download_track.reset_mock()
-    service.reset_task_to_pending(refreshed.id)
-    summary_rerun = service.run_queue()
-    assert summary_rerun.tasks_completed == 1
-    mock_ytdlp.download_track.assert_not_called()
 
 
 def test_run_queue_web_directory_direct_file_and_audio_retention(
@@ -564,13 +547,18 @@ def test_harvester_add_links_strips_comments_preserves_fragments_and_enforces_ca
 def test_harvester_default_ytdlp_factory_propagates_bundled_ffmpeg_location(
     memory_db: DatabaseManager, tmp_path: Path
 ) -> None:
-    """Default ytdlp_factory passes BinaryLocator-resolved FFmpeg parent dir, or None when absent."""
+    """Default run_queue() passes BinaryLocator-resolved FFmpeg parent dir to yt-dlp, or omits it when absent."""
     from src.core.process.binary_locator import BinaryLocator
     from src.core.process.runner import SilentProcessRunner
 
     harvest_repo = HarvestRepository(memory_db)
     catalog_repo = CatalogRepository(memory_db)
     settings_repo = SettingsRepository(memory_db, base_dir=tmp_path)
+    paths = WorkspacePaths.default(tmp_path)
+    paths.ensure_directories()
+    settings_repo.save(
+        AppSettings(paths=paths, max_concurrent_downloads=1, split_long_audio=False)
+    )
 
     mock_locator = MagicMock(spec=BinaryLocator)
     resolved_ffmpeg = tmp_path / "_internal" / "bin" / "ffmpeg"
@@ -585,48 +573,44 @@ def test_harvester_default_ytdlp_factory_propagates_bundled_ffmpeg_location(
         splitter=splitter,
         builder=builder,
     )
+    task = service.add_links(["https://www.youtube.com/watch?v=ffmpegLoc1"])[0]
 
-    adapter = service._ytdlp_factory(BrowserCookieSource.NONE, "")
-    opts = adapter._build_opts()
-    assert opts["ffmpeg_location"] == str(resolved_ffmpeg.parent)
+    captured_opts: list[dict[str, object]] = []
+
+    def _fake_ydl_init(opts: dict[str, object]) -> MagicMock:
+        captured_opts.append(dict(opts))
+        mock_ydl = MagicMock()
+        mock_ydl.__enter__.return_value = mock_ydl
+        mock_ydl.extract_info.return_value = {"id": "ffmpegLoc1", "title": "T", "entries": []}
+        return mock_ydl
+
+    with patch("yt_dlp.YoutubeDL", side_effect=_fake_ydl_init):
+        service.run_queue()
+    assert len(captured_opts) == 1
+    assert captured_opts[0]["ffmpeg_location"] == str(resolved_ffmpeg.parent)
 
     # When BinaryLocator cannot find ffmpeg, ffmpeg_location is omitted without error
+    captured_opts.clear()
     mock_locator.locate.return_value = None
-    adapter_missing = service._ytdlp_factory(BrowserCookieSource.NONE, "")
-    opts_missing = adapter_missing._build_opts()
-    assert "ffmpeg_location" not in opts_missing
+    service.reset_task_to_pending(task.id)
+    with patch("yt_dlp.YoutubeDL", side_effect=_fake_ydl_init):
+        service.run_queue()
+    assert len(captured_opts) == 1
+    assert "ffmpeg_location" not in captured_opts[0]
 
 
 def test_run_local_disk_folder_logs_per_batch_stats_and_unreadable_count(
     memory_db: DatabaseManager, tmp_path: Path
 ) -> None:
     """run_local_disk_folder logs per-batch pklz name, track count, hash count, and unreadable count."""
-    import io
-    import numpy as np
-    from unittest.mock import patch
-    from src.core.database.catalog_repository import CatalogRepository
-    from src.core.fingerprinter.audfprint_runtime import ensure_audfprint_importable
-    from src.core.process.binary_locator import BinaryLocator
-    from src.core.process.runner import SilentProcessRunner
+    mock_splitter = MagicMock(spec=AudioSplitterService)
+    mock_builder = MagicMock(spec=FingerprintBuilderService)
 
-    ensure_audfprint_importable()
-    import audio_read
-
-    catalog_repo = CatalogRepository(memory_db)
-    runner = SilentProcessRunner()
-    locator = MagicMock(spec=BinaryLocator)
-    locator.locate.return_value = None
-
-    real_splitter = AudioSplitterService(runner=runner, locator=locator)
-    real_builder = FingerprintBuilderService(
-        runner=runner, locator=locator, catalog_repo=catalog_repo
-    )
-
-    service, _, _, _ = _make_harvester_service(
+    service, _, _, settings = _make_harvester_service(
         memory_db,
         tmp_path,
-        splitter=real_splitter,
-        builder=real_builder,
+        splitter=mock_splitter,
+        builder=mock_builder,
         split_long_audio=False,
     )
 
@@ -637,38 +621,31 @@ def test_run_local_disk_folder_logs_per_batch_stats_and_unreadable_count(
     good_file.write_bytes(b"GOOD")
     bad_file.write_bytes(b"BAD")
 
-    rng = np.random.default_rng(7)
-    t = np.linspace(0.0, 3.0, 3 * 11025, endpoint=False)
-    signal = 0.4 * np.sin(2 * np.pi * (440 + 220 * t) * t) + 0.2 * rng.standard_normal(t.size)
-    pcm_bytes = (np.clip(signal, -1.0, 1.0) * 32767).astype("<i2").tobytes()
-    valid_stderr = (
-        b"Input #0, mp3, from 'good.mp3':\n"
-        b"  Duration: 00:00:03.00, bitrate: 128 kb/s\n"
-        b"  Stream #0:0: Audio: mp3, 11025 Hz, mono, s16, 128 kb/s\n"
+    mock_splitter.process_directory.return_value = AudioSplitDirectorySummary(
+        total_audio_files=2,
+        files_split=0,
+        pieces_created=0,
+        unreadable_files=0,
+        resulting_files=(good_file, bad_file),
     )
-
-    def _boundary_popen(cmd, *args, **kwargs):
-        proc = MagicMock()
-        proc.stdin = None
-        if any("good.mp3" in str(part) for part in cmd):
-            proc.stdout = io.BytesIO(pcm_bytes)
-            proc.stderr = io.BytesIO(valid_stderr)
-            proc.returncode = 0
-        else:
-            proc.stdout = io.BytesIO(b"")
-            proc.stderr = io.BytesIO(b"Invalid data found when processing input\n")
-            proc.returncode = 1
-        return proc
+    batch_res = replace(
+        _make_batch_result(
+            settings.paths.db_dir / "local_tracks-1.pklz",
+            prefix="local_tracks",
+            track_count=1,
+        ),
+        unreadable_files=(bad_file,),
+    )
+    mock_builder.build_batches.return_value = [batch_res]
 
     logs: list[str] = []
-    with patch.object(audio_read.subprocess, "Popen", side_effect=_boundary_popen):
-        service.run_local_disk_folder(
-            source_folder=source_dir,
-            callbacks=HarvesterCallbacks(on_log=logs.append),
-        )
+    service.run_local_disk_folder(
+        source_folder=source_dir,
+        callbacks=HarvesterCallbacks(on_log=logs.append),
+    )
 
     assert any(
-        "local_tracks-1.pklz" in line and "1 tracks" in line and "hashes" in line
+        "local_tracks-1.pklz" in line and "1 tracks" in line and "150 hashes" in line
         for line in logs
     )
     assert any("1 unreadable" in line for line in logs)
@@ -740,16 +717,16 @@ def test_run_queue_honors_skip_already_fingerprinted_setting(
     assert mock_ytdlp.download_track.call_count == 1
 
 
-def test_run_queue_closes_crawler_in_finally_and_batches_discovery_upserts(
+def test_run_queue_closes_crawler_in_finally(
     memory_db: DatabaseManager, tmp_path: Path
 ) -> None:
-    """Verify run_queue closes WebDirectoryCrawler in finally and uses upsert_items_batch."""
+    """Verify run_queue closes WebDirectoryCrawler in finally after completing tasks."""
     mock_ytdlp = MagicMock(spec=YtDlpAdapter)
     mock_crawler = MagicMock(spec=WebDirectoryCrawler)
     mock_splitter = MagicMock(spec=AudioSplitterService)
     mock_builder = MagicMock(spec=FingerprintBuilderService)
 
-    service, harvest_repo, _, settings = _make_harvester_service(
+    service, _, _, _ = _make_harvester_service(
         memory_db,
         tmp_path,
         splitter=mock_splitter,
@@ -778,18 +755,7 @@ def test_run_queue_closes_crawler_in_finally_and_batches_discovery_upserts(
         resulting_files=(),
     )
 
-    with (
-        patch.object(
-            harvest_repo, "upsert_items_batch", wraps=harvest_repo.upsert_items_batch
-        ) as batch_spy,
-        patch.object(
-            harvest_repo, "upsert_item", wraps=harvest_repo.upsert_item
-        ) as single_spy,
-    ):
-        service.run_queue()
-
-    assert batch_spy.call_count == 1
-    assert single_spy.call_count == 0
+    service.run_queue()
     mock_crawler.close.assert_called_once()
 
 

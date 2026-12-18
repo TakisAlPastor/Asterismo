@@ -14,7 +14,9 @@ from src.core.harvester.service import (
 from src.ui.workers.harvester_worker import HarvesterWorker
 
 
-def test_harvester_worker_queue_mode_emits_callbacks_and_summary(qapp: QApplication, tmp_path: Path) -> None:
+def test_harvester_worker_queue_mode_emits_callbacks_and_summary(
+    qapp: QApplication, tmp_path: Path
+) -> None:
     """Verify queue mode forwards HarvesterCallbacks to Qt signals and emits queue_completed and finished."""
     mock_service = MagicMock(spec=HarvesterService)
     summary = HarvestRunSummary(
@@ -26,11 +28,6 @@ def test_harvester_worker_queue_mode_emits_callbacks_and_summary(qapp: QApplicat
     )
 
     def _run_queue(callbacks: HarvesterCallbacks) -> HarvestRunSummary:
-        assert callbacks.on_log is not None
-        assert callbacks.on_status is not None
-        assert callbacks.on_progress is not None
-        assert callbacks.on_task_updated is not None
-        assert callbacks.on_backoff is not None
         callbacks.on_log("Starting harvest")
         callbacks.on_status("Downloading")
         callbacks.on_progress(1, 2, "Downloading")
@@ -71,15 +68,16 @@ def test_harvester_worker_queue_mode_emits_callbacks_and_summary(qapp: QApplicat
     assert finished == [True]
 
 
-def test_harvester_worker_disk_mode_and_error_handling(qapp: QApplication, tmp_path: Path) -> None:
-    """Verify disk mode, invalid folder guard, and unknown mode emit error_occurred and finished."""
+def test_harvester_worker_disk_mode_emits_results_and_finished(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    """Verify valid disk mode delegates to run_local_disk_folder and emits disk_completed and finished."""
     mock_service = MagicMock(spec=HarvesterService)
     mock_service.run_local_disk_folder.return_value = ["batch_1"]
 
-    # 1. Valid disk folder
     folder = tmp_path / "audio"
     folder.mkdir()
-    worker_ok = HarvesterWorker(
+    worker = HarvesterWorker(
         service=mock_service,
         mode="disk",
         disk_folder=folder,
@@ -87,36 +85,52 @@ def test_harvester_worker_disk_mode_and_error_handling(qapp: QApplication, tmp_p
         disk_split=False,
     )
     disk_results: list[list] = []
-    finished_ok: list[bool] = []
-    worker_ok.disk_completed.connect(disk_results.append)
-    worker_ok.finished.connect(lambda: finished_ok.append(True))
-    worker_ok.run()
+    errors: list[str] = []
+    finished: list[bool] = []
+    worker.disk_completed.connect(disk_results.append)
+    worker.error_occurred.connect(errors.append)
+    worker.finished.connect(lambda: finished.append(True))
+    worker.run()
 
     assert disk_results == [["batch_1"]]
-    assert finished_ok == [True]
+    assert errors == []
+    assert finished == [True]
     mock_service.run_local_disk_folder.assert_called_once()
 
-    # 2. Missing folder emits error_occurred
-    worker_bad_dir = HarvesterWorker(
+
+def test_harvester_worker_disk_mode_invalid_folder_emits_error_and_finished(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    """Verify missing disk folder emits error_occurred and finished."""
+    mock_service = MagicMock(spec=HarvesterService)
+    worker = HarvesterWorker(
         service=mock_service,
         mode="disk",
         disk_folder=tmp_path / "nonexistent",
     )
-    errors_dir: list[str] = []
-    finished_dir: list[bool] = []
-    worker_bad_dir.error_occurred.connect(errors_dir.append)
-    worker_bad_dir.finished.connect(lambda: finished_dir.append(True))
-    worker_bad_dir.run()
+    errors: list[str] = []
+    finished: list[bool] = []
+    worker.error_occurred.connect(errors.append)
+    worker.finished.connect(lambda: finished.append(True))
+    worker.run()
 
-    assert len(errors_dir) == 1
-    assert "Invalid disk source folder" in errors_dir[0]
-    assert finished_dir == [True]
+    assert len(errors) == 1
+    assert "Invalid disk source folder" in errors[0]
+    assert finished == [True]
 
-    # 3. Unknown mode emits error_occurred
-    worker_unknown = HarvesterWorker(service=mock_service, mode="invalid_mode")
-    errors_mode: list[str] = []
-    worker_unknown.error_occurred.connect(errors_mode.append)
-    worker_unknown.run()
 
-    assert len(errors_mode) == 1
-    assert "Unknown harvester worker mode" in errors_mode[0]
+def test_harvester_worker_unknown_mode_emits_error_and_finished(
+    qapp: QApplication,
+) -> None:
+    """Verify unknown harvester worker mode emits error_occurred and finished."""
+    mock_service = MagicMock(spec=HarvesterService)
+    worker = HarvesterWorker(service=mock_service, mode="invalid_mode")
+    errors: list[str] = []
+    finished: list[bool] = []
+    worker.error_occurred.connect(errors.append)
+    worker.finished.connect(lambda: finished.append(True))
+    worker.run()
+
+    assert len(errors) == 1
+    assert "Unknown harvester worker mode" in errors[0]
+    assert finished == [True]

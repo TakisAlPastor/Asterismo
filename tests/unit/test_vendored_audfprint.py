@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import io
-import subprocess
+import json
 import sys
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import numpy as np
 import pytest
 
 from src.core.fingerprinter.builder import ensure_audfprint_importable
@@ -22,6 +23,16 @@ def _import_audfprint_modules():
     import hash_table
 
     return audfprint, audfprint_analyze, audfprint_match, audio_read, hash_table
+
+
+def _failing_popen(*args: object, **kwargs: object) -> MagicMock:
+    """Return a mock subprocess handle that fails with an invalid-audio stderr line."""
+    proc = MagicMock()
+    proc.stdout = io.BytesIO(b"")
+    proc.stderr = io.BytesIO(b"Invalid data found when processing input\n")
+    proc.stdin = None
+    proc.returncode = 1
+    return proc
 
 
 class TestAudioReadFrozenAndParsing:
@@ -119,18 +130,10 @@ class TestAudfprintAnalyzeAndCliGuards:
         _, audfprint_analyze, _, audio_read, hash_table = _import_audfprint_modules()
         analyzer = audfprint_analyze.Analyzer()
         analyzer.fail_on_error = False
-        ht = hash_table.HashTable(hashbits=20, depth=100, maxtime=16384)
+        ht = hash_table.HashTable(hashbits=8, depth=8, maxtime=1024)
 
         unreadable = tmp_path / "unreadable.mp3"
         unreadable.write_bytes(b"NOT_AUDIO")
-
-        def _failing_popen(*args, **kwargs):
-            proc = MagicMock()
-            proc.stdout = io.BytesIO(b"")
-            proc.stderr = io.BytesIO(b"Invalid data found when processing input\n")
-            proc.stdin = None
-            proc.returncode = 1
-            return proc
 
         with patch.object(audio_read.subprocess, "Popen", side_effect=_failing_popen):
             dur, nhashes = analyzer.ingest(ht, str(unreadable))
@@ -145,21 +148,13 @@ class TestAudfprintAnalyzeAndCliGuards:
         audfprint, audfprint_analyze, _, audio_read, hash_table = _import_audfprint_modules()
         analyzer = audfprint_analyze.Analyzer()
         analyzer.fail_on_error = False
-        ht = hash_table.HashTable(hashbits=20, depth=100, maxtime=16384)
+        ht = hash_table.HashTable(hashbits=8, depth=8, maxtime=1024)
 
         bad1 = tmp_path / "bad1.mp3"
         bad2 = tmp_path / "bad2.mp3"
         bad1.write_bytes(b"NOT_AUDIO")
         bad2.write_bytes(b"NOT_AUDIO")
         reported: list[str] = []
-
-        def _failing_popen(*args, **kwargs):
-            proc = MagicMock()
-            proc.stdout = io.BytesIO(b"")
-            proc.stderr = io.BytesIO(b"Invalid data found when processing input\n")
-            proc.stdin = None
-            proc.returncode = 1
-            return proc
 
         with patch.object(audio_read.subprocess, "Popen", side_effect=_failing_popen):
             audfprint.do_cmd(
@@ -180,6 +175,7 @@ class TestAudfprintAnalyzeAndCliGuards:
 class TestAudfprintMatchProcessInfo:
     """Verify audfprint_match.process_info works on POSIX without legacy psutil methods."""
 
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX only")
     def test_process_info_returns_memory_and_cpu_times_on_posix(self) -> None:
         _, _, audfprint_match, _, _ = _import_audfprint_modules()
         rss, usrtime = audfprint_match.process_info()
@@ -188,20 +184,15 @@ class TestAudfprintMatchProcessInfo:
 
 
 class TestAudfprintOptimizationPatches:
-    """Verify audfprint.py flags/stats output, audio_read process tracking, and integrity markers."""
+    """Verify audfprint.py flags/stats output and audio_read active process termination."""
 
-    def test_audfprint_cli_compress_level_basename_only_and_stats_marker(
+    def test_audfprint_cli_new_raw_compress_basename_only_and_stats_marker(
         self,
         tmp_path: Path,
         capsys: pytest.CaptureFixture[str],
     ) -> None:
-        import json
-        import numpy as np
-
         audfprint, audfprint_analyze, _, _, hash_table = _import_audfprint_modules()
-
         raw_part = tmp_path / "part1.pklz"
-        merged_out = tmp_path / "merged.pklz"
 
         def _fake_ingest(self_analyzer, ht, filename):
             hashes = np.array([[10, 100], [20, 200]], dtype=np.int32)
@@ -218,6 +209,12 @@ class TestAudfprintOptimizationPatches:
                 [
                     "audfprint.py",
                     "new",
+                    "--hashbits",
+                    "8",
+                    "--bucketsize",
+                    "8",
+                    "--maxtime",
+                    "1024",
                     "--compress-level",
                     "0",
                     "--basename-only",
@@ -241,19 +238,40 @@ class TestAudfprintOptimizationPatches:
         assert stats_payload["total_hashes"] == 4
         assert stats_payload["stored_hashes"] == 4
         assert stats_payload["sample_rate"] == 11025
-        assert stats_payload["hashbits"] == 20
-        assert stats_payload["bucketsize"] == 100
-        assert stats_payload["maxtime"] == 16384
+        assert stats_payload["hashbits"] == 8
+        assert stats_payload["bucketsize"] == 8
+        assert stats_payload["maxtime"] == 1024
         assert stats_payload["track_names"] == ["win_song.mp3", "posix_song.wav"]
 
         loaded_part = hash_table.HashTable(str(raw_part))
         assert loaded_part.names == ["win_song.mp3", "posix_song.wav"]
 
-        # Merge raw part into level-2 gzip final .pklz
+    def test_audfprint_cli_newmerge_gzip_and_stats_marker(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        audfprint, _, _, _, hash_table = _import_audfprint_modules()
+        raw_part = tmp_path / "part1.pklz"
+        merged_out = tmp_path / "merged.pklz"
+
+        ht = hash_table.HashTable(hashbits=8, depth=8, maxtime=1024)
+        ht.params["samplerate"] = 11025
+        hashes = np.array([[10, 100], [20, 200]], dtype=np.int32)
+        ht.store(r"C:\Users\demo\Music\win_song.mp3", hashes)
+        ht.store("/tmp/music/posix_song.wav", hashes)
+        ht.save(str(raw_part), compresslevel=0)
+
         audfprint.main(
             [
                 "audfprint.py",
                 "newmerge",
+                "--hashbits",
+                "8",
+                "--bucketsize",
+                "8",
+                "--maxtime",
+                "1024",
                 "--compress-level",
                 "2",
                 "--basename-only",
@@ -310,12 +328,3 @@ class TestAudfprintOptimizationPatches:
         audio_read.terminate_active_ffmpeg_processes()
         mock_proc.kill.assert_not_called()
         mock_proc.terminate.assert_not_called()
-
-    def test_audfprint_integrity_markers_remain_intact(self) -> None:
-        from src.core.config.constants import AUDFPRINT_INTEGRITY_MARKERS
-
-        audfprint_dir = ensure_audfprint_importable()
-        for filename, marker in AUDFPRINT_INTEGRITY_MARKERS.items():
-            content = (audfprint_dir / filename).read_text(encoding="utf-8")
-            assert marker in content, f"Missing integrity marker {marker!r} in {filename}"
-

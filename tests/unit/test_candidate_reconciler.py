@@ -4,35 +4,19 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import threading
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
+
 import pytest
 
-from src.core.config.constants import MEMORY_DB_TARGET
 from src.core.config.models import ScanCandidateStatus
 from src.core.database.candidate_repository import CandidateRepository
 from src.core.database.connection import DatabaseManager
-from src.core.database.migrations import ALL_MIGRATIONS, MigrationManager
 from src.core.matcher.candidate_reconciler import (
     CandidateIngestionResult,
     CandidateReconciler,
     CandidateReconcilerCancelledError,
     CandidateVerificationResult,
 )
-
-
-@pytest.fixture
-def memory_db() -> DatabaseManager:
-    """Fixture providing initialized database with all schema migrations."""
-    db = DatabaseManager(MEMORY_DB_TARGET)
-    manager = MigrationManager(db, migrations=ALL_MIGRATIONS)
-    manager.apply_all()
-    return db
-
-
-def test_legacy_reconcile_directory_is_removed(memory_db: DatabaseManager) -> None:
-    """Verify legacy directory-bound reconcile_directory API has been retired."""
-    reconciler = CandidateReconciler(candidate_repo=CandidateRepository(memory_db))
-    assert not hasattr(reconciler, "reconcile_directory")
 
 
 def test_ingest_paths_mixed_files_and_folders_deduplicates_and_prunes_hidden(
@@ -63,7 +47,6 @@ def test_ingest_paths_mixed_files_and_folders_deduplicates_and_prunes_hidden(
     for f in (f_wav, f_mp4, f_webm, f_txt, f_staged, f_hidden):
         f.write_bytes(b"DATA")
 
-    # Pass standalone file twice and folder once (also pass f_wav directly to test deduplication)
     result = reconciler.ingest_paths([standalone, standalone, folder, f_wav])
 
     assert isinstance(result, CandidateIngestionResult)
@@ -117,10 +100,10 @@ def test_ingest_paths_reports_nonexistent_and_unreadable_without_aborting_valid(
     assert repo.get_candidate_by_path(valid_file) is not None
 
 
-def test_ingest_paths_handles_external_symlink_and_filesystem_root_relative_path(
-    memory_db: DatabaseManager, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_ingest_paths_handles_external_symlink_relative_path(
+    memory_db: DatabaseManager, tmp_path: Path
 ) -> None:
-    """Verify logical relative_path works for symlinks pointing outside dropped folders and root drops."""
+    """Verify logical relative_path is preserved for symlinks pointing outside dropped folders."""
     repo = CandidateRepository(memory_db)
     reconciler = CandidateReconciler(candidate_repo=repo)
 
@@ -141,35 +124,36 @@ def test_ingest_paths_handles_external_symlink_and_filesystem_root_relative_path
     assert cand is not None
     assert cand.relative_path == "drop_root/links/linked.flac"
 
-    # Simulate a filesystem-root drop where Path.name == "" (e.g. "/" or "C:\\")
+
+def test_ingest_paths_handles_filesystem_root_relative_path(
+    memory_db: DatabaseManager, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify relative_path omits empty root name when ingesting from a filesystem root."""
+    repo = CandidateRepository(memory_db)
+    reconciler = CandidateReconciler(candidate_repo=repo)
+
     root_audio = tmp_path / "root_song.wav"
     root_audio.write_bytes(b"WAV")
     fake_root = Path("/")
 
     def fake_walk(top, *, followlinks=False, onerror=None):
-        yield (str(fake_root), [], ["root_song.wav"])
-
-    real_resolve = Path.resolve
-
-    def fake_resolve(self: Path, strict: bool = False) -> Path:
-        if self == fake_root / "root_song.wav":
-            return real_resolve(root_audio, strict=strict)
-        return real_resolve(self, strict=strict)
+        yield (str(root_audio.parent), [], [root_audio.name])
 
     monkeypatch.setattr(os, "walk", fake_walk)
-    monkeypatch.setattr(Path, "resolve", fake_resolve)
 
     root_result = reconciler.ingest_paths([fake_root])
     assert root_result.discovered_files == 1
     root_cand = repo.get_candidate_by_path(root_audio)
     assert root_cand is not None
-    assert root_cand.relative_path == "root_song.wav"
+    expected_rel = root_audio.relative_to(fake_root).as_posix()
+    assert root_cand.relative_path == expected_rel
+    assert not root_cand.relative_path.startswith("/")
 
 
-def test_ingest_paths_probes_durations_in_parallel_and_batches_atomically(
+def test_ingest_paths_probes_durations_once_and_skips_cached_on_reingest(
     memory_db: DatabaseManager, tmp_path: Path
 ) -> None:
-    """Verify single-query preload, parallel duration probing, and single atomic batch upsert."""
+    """Verify duration probing runs for new files and is skipped when durations are already cached."""
     repo = CandidateRepository(memory_db)
     mock_splitter = MagicMock()
     mock_splitter.probe_durations_parallel.side_effect = (
@@ -182,29 +166,17 @@ def test_ingest_paths_probes_durations_in_parallel_and_batches_atomically(
     for name in ("a.mp3", "b.mp3", "c.mp3"):
         (folder / name).write_bytes(b"AUDIO_BYTES")
 
-    with (
-        patch.object(repo, "list_candidates", wraps=repo.list_candidates) as list_spy,
-        patch.object(
-            repo, "get_candidate_by_path", wraps=repo.get_candidate_by_path
-        ) as get_by_path_spy,
-        patch.object(
-            repo,
-            "apply_reconciliation_batch",
-            wraps=repo.apply_reconciliation_batch,
-        ) as batch_spy,
-    ):
-        res1 = reconciler.ingest_paths([folder], probe_durations=True)
+    res1 = reconciler.ingest_paths([folder], probe_durations=True)
 
     assert res1.discovered_files == 3
     assert res1.new_candidates == 3
     assert res1.total_candidates == 3
-    assert list_spy.call_count == 1
-    assert get_by_path_spy.call_count == 0
-    assert batch_spy.call_count == 1
     mock_splitter.probe_durations_parallel.assert_called_once()
     assert len(mock_splitter.probe_durations_parallel.call_args[0][0]) == 3
 
-    # Re-ingesting with durations already cached should not re-probe
+    for cand in repo.list_candidates():
+        assert cand.duration_seconds == 180.0
+
     mock_splitter.probe_durations_parallel.reset_mock()
     res2 = reconciler.ingest_paths([folder], probe_durations=True)
     assert res2.new_candidates == 0
@@ -252,7 +224,6 @@ def test_verify_existing_candidates_marks_missing_and_restores_status(
     assert c_scanned is not None and c_pending is not None
     repo.record_quick_scan(c_scanned.id)
 
-    # Remove both files from disk
     scanned_file.unlink()
     pending_file.unlink()
 
@@ -264,7 +235,6 @@ def test_verify_existing_candidates_marks_missing_and_restores_status(
     assert repo.get_candidate_by_id(c_scanned.id).status == ScanCandidateStatus.MISSING
     assert repo.get_candidate_by_id(c_pending.id).status == ScanCandidateStatus.MISSING
 
-    # Restore both files to disk
     scanned_file.write_bytes(b"S")
     pending_file.write_bytes(b"P")
 

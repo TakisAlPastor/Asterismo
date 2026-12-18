@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from unittest.mock import MagicMock, create_autospec, patch
 
+import pytest
 from PySide6.QtWidgets import QApplication
 
 from src.core.config.constants import BIN_NAME_FFMPEG, BIN_NAME_FFPROBE
@@ -14,7 +15,12 @@ from src.core.database.settings_repository import SettingsRepository
 from src.core.process.binary_locator import BinaryLocator
 from src.core.process.dependency_doctor import DependencyDoctorService
 from src.core.process.runner import SilentProcessRunner
+from src.ui import strings as ui_strings
 from src.ui.main_window import MainWindow
+from src.ui.views.dependency_doctor_view import (
+    DependencyDoctorDialog,
+    DependencyDoctorView,
+)
 
 
 def _build_window(
@@ -47,26 +53,44 @@ def _build_window(
 class TestStartupMissingBinaryBanner:
     """Tests for the non-blocking startup missing-binary banner in MainWindow."""
 
-    def test_banner_visible_and_dismissible_when_ffmpeg_or_ffprobe_missing_without_subprocesses(
-        self, qapp: QApplication, tmp_path: Path
+    @pytest.mark.parametrize(
+        ("missing_bins", "present_bins"),
+        [
+            ((BIN_NAME_FFMPEG,), (BIN_NAME_FFPROBE,)),
+            ((BIN_NAME_FFPROBE,), (BIN_NAME_FFMPEG,)),
+            ((BIN_NAME_FFMPEG, BIN_NAME_FFPROBE), ()),
+        ],
+        ids=["missing_ffmpeg", "missing_ffprobe", "missing_both"],
+    )
+    def test_banner_visible_and_dismissible_when_required_binaries_missing(
+        self,
+        qapp: QApplication,
+        tmp_path: Path,
+        missing_bins: tuple[str, ...],
+        present_bins: tuple[str, ...],
     ) -> None:
         locator = BinaryLocator(bin_dir=tmp_path / "empty_bin")
 
+        def _locate(name: str) -> Path | None:
+            if name in present_bins:
+                return tmp_path / "empty_bin" / name
+            return None
+
         with (
-            patch.object(locator, "locate", side_effect=lambda name: None),
+            patch.object(locator, "locate", side_effect=_locate),
             patch("subprocess.Popen") as mock_popen,
             patch("subprocess.run") as mock_run,
         ):
             window = _build_window(tmp_path, locator)
             try:
                 assert window._missing_binary_banner.isHidden() is False
-                banner_text = window._missing_binary_label.text().lower()
-                assert "ffmpeg" in banner_text
-                assert "ffprobe" in banner_text
+                expected_text = ui_strings.STARTUP_BANNER_MESSAGE_FMT.format(
+                    missing=", ".join(missing_bins)
+                )
+                assert window._missing_binary_label.text() == expected_text
                 mock_popen.assert_not_called()
                 mock_run.assert_not_called()
 
-                # Dismiss button hides banner without blocking window
                 window._dismiss_banner_btn.click()
                 assert window._missing_binary_banner.isHidden() is True
             finally:
@@ -109,8 +133,12 @@ class TestStartupMissingBinaryBanner:
             try:
                 assert window._missing_binary_banner.isHidden() is False
 
-                fake_dialog = MagicMock()
-                fake_dialog.doctor_view = MagicMock()
+                fake_dialog = create_autospec(DependencyDoctorDialog, instance=True)
+                fake_doctor_view = create_autospec(DependencyDoctorView, instance=True)
+                fake_doctor_view.log_requested = MagicMock(
+                    spec=["connect", "disconnect", "emit"]
+                )
+                fake_dialog.doctor_view = fake_doctor_view
 
                 def _fake_exec() -> int:
                     state["installed"] = True
@@ -125,7 +153,7 @@ class TestStartupMissingBinaryBanner:
                     window._open_doctor_banner_btn.click()
 
                 mock_dialog_cls.assert_called_once()
-                fake_dialog.doctor_view.start_diagnostics.assert_called_once()
+                fake_doctor_view.start_diagnostics.assert_called_once()
                 fake_dialog.exec.assert_called_once()
                 assert window._missing_binary_banner.isHidden() is True
             finally:

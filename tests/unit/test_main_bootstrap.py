@@ -1,4 +1,4 @@
-"""Unit tests for deterministic DatabaseManager shutdown in src/main.py."""
+"""Unit tests for src/main.py bootstrap, worker dispatch, and runtime base dir resolution."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -12,8 +12,8 @@ from src.core.database.connection import DatabaseManager
 from src.ui.main_window import MainWindow
 
 
-class TestMainShutdown:
-    """Verify bootstrap_application() and main() close DatabaseManager deterministically."""
+class TestMainBootstrap:
+    """Verify public bootstrap_application() and main() contracts and deterministic shutdown."""
 
     def test_bootstrap_closes_db_manager_on_startup_failure(
         self,
@@ -21,7 +21,7 @@ class TestMainShutdown:
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """If startup fails after DatabaseManager opens a connection, db_manager.close() runs before propagating."""
+        """If startup fails after DatabaseManager opens a connection, db_manager.close() runs."""
         created_managers: list[DatabaseManager] = []
         original_db_manager = main_module.DatabaseManager
 
@@ -49,7 +49,7 @@ class TestMainShutdown:
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """bootstrap_application() returns (QApplication, MainWindow) and wires app.aboutToQuit -> db_manager.close."""
+        """bootstrap_application() returns (QApplication, MainWindow) and closes DB on aboutToQuit."""
         created_managers: list[DatabaseManager] = []
         original_db_manager = main_module.DatabaseManager
 
@@ -71,7 +71,6 @@ class TestMainShutdown:
             db_manager = created_managers[0]
             assert db_manager.open_connection_count >= 1
 
-            # Emitting aboutToQuit must close the database manager deterministically
             app.aboutToQuit.emit()
             assert db_manager.open_connection_count == 0
             assert db_manager.is_connected is False
@@ -80,63 +79,73 @@ class TestMainShutdown:
             for mgr in created_managers:
                 mgr.close()
 
-    def test_main_closes_db_manager_in_finally_on_normal_exit(
+    def test_main_closes_db_manager_on_normal_exit(
         self,
+        qapp: QApplication,
+        tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """main() closes db_manager in finally: and returns app.exec() exit code."""
-        fake_app = MagicMock()
-        fake_app.exec.return_value = 0
-        fake_window = MagicMock()
-        fake_db = MagicMock()
+        """main() closes DatabaseManager and returns QApplication.exec() exit code."""
+        created_managers: list[DatabaseManager] = []
+        original_db_manager = main_module.DatabaseManager
 
-        monkeypatch.setattr(
-            main_module,
-            "_bootstrap_with_resources",
-            lambda: (fake_app, fake_window, fake_db),
-        )
+        def _tracking_db_manager(target: Path | str) -> DatabaseManager:
+            manager = original_db_manager(target)
+            created_managers.append(manager)
+            return manager
 
-        exit_code = main_module.main()
+        monkeypatch.setattr(main_module, "resolve_runtime_base_dir", lambda: tmp_path)
+        monkeypatch.setattr(main_module, "DatabaseManager", _tracking_db_manager)
+        monkeypatch.setattr(qapp, "exec", lambda: 0)
+
+        exit_code = main_module.main([])
 
         assert exit_code == 0
-        fake_window.show.assert_called_once()
-        fake_app.exec.assert_called_once()
-        fake_db.close.assert_called_once()
+        assert len(created_managers) == 1
+        assert created_managers[0].open_connection_count == 0
+        assert created_managers[0].is_connected is False
 
-    def test_main_closes_db_manager_in_finally_on_exception(
+    def test_main_closes_db_manager_on_event_loop_exception(
         self,
+        qapp: QApplication,
+        tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """main() closes db_manager in finally: even if app.exec() raises."""
-        fake_app = MagicMock()
-        fake_app.exec.side_effect = RuntimeError("Event loop crash")
-        fake_window = MagicMock()
-        fake_db = MagicMock()
+        """main() closes DatabaseManager even when QApplication.exec() raises."""
+        created_managers: list[DatabaseManager] = []
+        original_db_manager = main_module.DatabaseManager
 
-        monkeypatch.setattr(
-            main_module,
-            "_bootstrap_with_resources",
-            lambda: (fake_app, fake_window, fake_db),
-        )
+        def _tracking_db_manager(target: Path | str) -> DatabaseManager:
+            manager = original_db_manager(target)
+            created_managers.append(manager)
+            return manager
+
+        def _crashing_exec() -> int:
+            raise RuntimeError("Event loop crash")
+
+        monkeypatch.setattr(main_module, "resolve_runtime_base_dir", lambda: tmp_path)
+        monkeypatch.setattr(main_module, "DatabaseManager", _tracking_db_manager)
+        monkeypatch.setattr(qapp, "exec", _crashing_exec)
 
         with pytest.raises(RuntimeError, match="Event loop crash"):
-            main_module.main()
+            main_module.main([])
 
-        fake_window.show.assert_called_once()
-        fake_db.close.assert_called_once()
+        assert len(created_managers) == 1
+        assert created_managers[0].open_connection_count == 0
+        assert created_managers[0].is_connected is False
 
-    def test_main_dispatches_audfprint_worker_without_bootstrap(
+    def test_main_dispatches_audfprint_worker_without_opening_db(
         self,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """main(['--audfprint-worker', '--version']) runs worker and never calls _bootstrap_with_resources()."""
-        bootstrap_mock = MagicMock()
-        monkeypatch.setattr(main_module, "_bootstrap_with_resources", bootstrap_mock)
+        """main(['--audfprint-worker', '--version']) runs worker without touching DatabaseManager."""
+        db_mock = MagicMock(side_effect=AssertionError("DatabaseManager must not be opened"))
+        monkeypatch.setattr(main_module, "DatabaseManager", db_mock)
 
         exit_code = main_module.main(["--audfprint-worker", "--version"])
 
         assert exit_code == 0
-        bootstrap_mock.assert_not_called()
+        db_mock.assert_not_called()
 
 
 class TestRuntimeBaseDirResolution:
@@ -150,12 +159,13 @@ class TestRuntimeBaseDirResolution:
         xdg_dir = tmp_path / "custom-xdg"
         monkeypatch.setattr(main_module.sys, "frozen", True, raising=False)
         monkeypatch.setattr(main_module.sys, "platform", "linux")
-        monkeypatch.setattr(main_module.sys, "executable", "/tmp/.mount_Aster123/usr/bin/Asterismo")
+        monkeypatch.setattr(
+            main_module.sys, "executable", "/tmp/.mount_Aster123/usr/bin/Asterismo"
+        )
         monkeypatch.setenv("APPIMAGE", "/home/user/Applications/Asterismo.AppImage")
         monkeypatch.setenv("XDG_DATA_HOME", str(xdg_dir))
 
-        resolved = main_module.resolve_runtime_base_dir()
-        assert resolved == (xdg_dir / main_module.APP_NAME).resolve()
+        assert main_module.resolve_runtime_base_dir() == (xdg_dir / main_module.APP_NAME).resolve()
 
     @pytest.mark.parametrize("xdg_value", [None, "", "   "])
     def test_frozen_linux_appimage_falls_back_to_home_local_share(
@@ -167,7 +177,9 @@ class TestRuntimeBaseDirResolution:
         fake_home = tmp_path / "home"
         monkeypatch.setattr(main_module.sys, "frozen", True, raising=False)
         monkeypatch.setattr(main_module.sys, "platform", "linux")
-        monkeypatch.setattr(main_module.sys, "executable", "/tmp/.mount_Aster123/usr/bin/Asterismo")
+        monkeypatch.setattr(
+            main_module.sys, "executable", "/tmp/.mount_Aster123/usr/bin/Asterismo"
+        )
         monkeypatch.setenv("APPIMAGE", "/home/user/Applications/Asterismo.AppImage")
         if xdg_value is None:
             monkeypatch.delenv("XDG_DATA_HOME", raising=False)
@@ -175,8 +187,8 @@ class TestRuntimeBaseDirResolution:
             monkeypatch.setenv("XDG_DATA_HOME", xdg_value)
         monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
 
-        resolved = main_module.resolve_runtime_base_dir()
-        assert resolved == (fake_home / ".local" / "share" / main_module.APP_NAME).resolve()
+        expected = (fake_home / ".local" / "share" / main_module.APP_NAME).resolve()
+        assert main_module.resolve_runtime_base_dir() == expected
 
     def test_frozen_windows_portable_uses_executable_parent_even_if_appimage_set(
         self,
@@ -190,8 +202,7 @@ class TestRuntimeBaseDirResolution:
         monkeypatch.setattr(main_module.sys, "executable", str(exe_path))
         monkeypatch.setenv("APPIMAGE", "/some/appimage")
 
-        resolved = main_module.resolve_runtime_base_dir()
-        assert resolved == exe_path.resolve().parent
+        assert main_module.resolve_runtime_base_dir() == exe_path.resolve().parent
 
     @pytest.mark.parametrize("appimage_value", [None, "", "   "])
     def test_frozen_non_appimage_linux_portable_uses_executable_parent(
@@ -210,8 +221,7 @@ class TestRuntimeBaseDirResolution:
         else:
             monkeypatch.setenv("APPIMAGE", appimage_value)
 
-        resolved = main_module.resolve_runtime_base_dir()
-        assert resolved == exe_path.resolve().parent
+        assert main_module.resolve_runtime_base_dir() == exe_path.resolve().parent
 
     def test_unfrozen_source_mode_resolves_repo_root_even_if_appimage_set(
         self,
@@ -220,9 +230,8 @@ class TestRuntimeBaseDirResolution:
         monkeypatch.setattr(main_module.sys, "frozen", False, raising=False)
         monkeypatch.setenv("APPIMAGE", "/home/user/Applications/Asterismo.AppImage")
 
-        resolved = main_module.resolve_runtime_base_dir()
         expected = Path(main_module.__file__).resolve().parent.parent
-        assert resolved == expected
+        assert main_module.resolve_runtime_base_dir() == expected
 
     def test_explicit_base_dir_skips_automatic_resolution(
         self,
@@ -233,11 +242,11 @@ class TestRuntimeBaseDirResolution:
         resolver_mock = MagicMock(side_effect=AssertionError("should not be called"))
         monkeypatch.setattr(main_module, "resolve_runtime_base_dir", resolver_mock)
 
-        app, window, db_manager = main_module._bootstrap_with_resources(base_dir=tmp_path)
+        app, window = main_module.bootstrap_application(base_dir=tmp_path)
         try:
             assert app is qapp
             assert window is not None
             resolver_mock.assert_not_called()
         finally:
             window.close()
-            db_manager.close()
+            app.aboutToQuit.emit()
