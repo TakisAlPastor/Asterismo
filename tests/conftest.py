@@ -3,8 +3,11 @@ from __future__ import annotations
 
 import os
 from typing import Iterator
-from PySide6.QtWidgets import QApplication
+
+from PySide6.QtCore import QCoreApplication, QEvent
+from PySide6.QtWidgets import QApplication, QWidget
 import pytest
+import shiboken6
 
 from src.core.config.constants import (
     DEP_KEY_FFMPEG,
@@ -49,6 +52,42 @@ def qapp() -> QApplication:
     if app is None:
         app = QApplication([])
     return app
+
+
+@pytest.fixture(autouse=True)
+def cleanup_qt_widgets() -> Iterator[None]:
+    """Destroy top-level QWidgets created during a test so QSS re-polishing stays O(1)."""
+    app_before = QApplication.instance()
+    existing: set[QWidget] = set()
+    if isinstance(app_before, QApplication):
+        existing = {w for w in app_before.topLevelWidgets() if shiboken6.isValid(w)}
+
+    yield
+
+    app_after = QApplication.instance()
+    if not isinstance(app_after, QApplication):
+        return
+
+    leaked = [
+        w
+        for w in app_after.topLevelWidgets()
+        if shiboken6.isValid(w) and w not in existing
+    ]
+    if not leaked:
+        return
+
+    for widget in leaked:
+        if not shiboken6.isValid(widget):
+            continue
+        shutdown = getattr(widget, "shutdown_worker", None)
+        if callable(shutdown):
+            shutdown()
+        widget.close()
+        if shiboken6.isValid(widget):
+            widget.deleteLater()
+
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    QCoreApplication.processEvents()
 
 
 @pytest.fixture

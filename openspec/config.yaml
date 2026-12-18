@@ -19,12 +19,14 @@ rules:
     - Address Qt worker/threading boundaries and PyInstaller packaging impact when applicable
   tasks:
     - Keep tasks small, ordered, and independently verifiable
-    - Pair implementation tasks with unit/integration tests following TDD
+    - Pair domain logic, parsing, persistence, and reproducible bug fixes with tests written first (TDD)
+    - For visual styling, layout, and packaging/CI config, do not add text-matching or snapshot-of-source tests; use proportional behavioral tests or a manual verification task
 
 operations:
   apply:
     guidance:
-      - Follow TDD (test-first) and keep edits strictly scoped to the active task
+      - Use test-first (TDD) for domain logic, persistence, and bug fixes; test UI through worker/lifecycle/state seams, not styling or private attributes
+      - Keep edits strictly scoped to the active task
       - Run pytest on relevant tests before marking a task complete, and the full suite before finishing
   archive:
     guidance:

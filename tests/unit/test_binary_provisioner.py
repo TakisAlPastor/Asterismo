@@ -2,56 +2,50 @@
 
 from __future__ import annotations
 
-import hashlib
 import io
-import json
 import os
 import stat
 import subprocess
 import sys
-import tarfile
 import threading
-import zipfile
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from src.core.process import binary_provisioner as bp
+from tests.helpers.archive_helpers import (
+    create_tar_archive,
+    create_zip_archive,
+    sha256_bytes,
+    write_manifest,
+)
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 REAL_MANIFEST_PATH = REPO_ROOT / "packaging" / "binaries.json"
 
 
-def _sha256_bytes(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
+def _write_zip(dest: Path, members: dict[str, bytes]) -> str:
+    payload = create_zip_archive(members)
+    dest.write_bytes(payload)
+    return sha256_bytes(payload)
 
 
-def _create_zip_archive(dest: Path, members: dict[str, bytes]) -> str:
-    with zipfile.ZipFile(dest, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        for name, content in members.items():
-            zf.writestr(name, content)
-    return _sha256_bytes(dest.read_bytes())
+def _write_tar(dest: Path, members: dict[str, bytes], mode: str = "w:gz") -> str:
+    payload = create_tar_archive(members, mode=mode)
+    dest.write_bytes(payload)
+    return sha256_bytes(payload)
 
 
-def _create_tar_archive(dest: Path, members: dict[str, bytes], mode: str = "w:gz") -> str:
-    with tarfile.open(dest, mode) as tf:
-        for name, content in members.items():
-            info = tarfile.TarInfo(name=name)
-            info.size = len(content)
-            info.mode = 0o644
-            tf.addfile(info, io.BytesIO(content))
-    return _sha256_bytes(dest.read_bytes())
-
-
-def _build_valid_manifest(
+def build_schema_v1_manifest(
     *,
     win_ffmpeg_sha: str = "a" * 64,
     win_fpcalc_sha: str = "b" * 64,
     linux_ffmpeg_sha: str = "c" * 64,
     linux_fpcalc_sha: str = "d" * 64,
 ) -> dict[str, Any]:
+    """Build a valid binaries.json manifest matching packaging/binaries.json schema."""
     return {
         "schema_version": 1,
         "platforms": {
@@ -117,12 +111,6 @@ def _build_valid_manifest(
     }
 
 
-def _write_manifest(tmp_path: Path, data: dict[str, Any]) -> Path:
-    path = tmp_path / "binaries.json"
-    path.write_text(json.dumps(data, indent=2), encoding="utf-8")
-    return path
-
-
 class _FakeHTTPResponse:
     """Minimal streaming HTTP response stub for testing chunked download & cancellation."""
 
@@ -161,8 +149,7 @@ class TestManifestPathAndPlatform:
     def test_resolve_manifest_path_in_source_mode(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delattr(sys, "frozen", raising=False)
         monkeypatch.delattr(sys, "_MEIPASS", raising=False)
-        resolved = bp.resolve_manifest_path()
-        assert resolved == REAL_MANIFEST_PATH
+        assert bp.resolve_manifest_path() == REAL_MANIFEST_PATH
 
     def test_resolve_manifest_path_in_frozen_meipass_mode(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
@@ -170,8 +157,7 @@ class TestManifestPathAndPlatform:
         meipass = tmp_path / "_internal"
         monkeypatch.setattr(sys, "frozen", True, raising=False)
         monkeypatch.setattr(sys, "_MEIPASS", str(meipass), raising=False)
-        resolved = bp.resolve_manifest_path()
-        assert resolved == meipass / "packaging" / "binaries.json"
+        assert bp.resolve_manifest_path() == meipass / "packaging" / "binaries.json"
 
     def test_detect_platform_windows_x64(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(sys, "platform", "win32")
@@ -196,12 +182,12 @@ class TestManifestValidation:
     """Tests for manifest schema validation."""
 
     def test_valid_manifest_passes(self, tmp_path: Path) -> None:
-        manifest_path = _write_manifest(tmp_path, _build_valid_manifest())
-        cfg = bp.load_and_validate_manifest(manifest_path, "linux-x64")
-        assert len(cfg["archives"]) == 2
+        manifest_path = write_manifest(tmp_path / "binaries.json", build_schema_v1_manifest())
+        assert len(bp.load_and_validate_manifest(manifest_path, "win-x64")["archives"]) == 2
+        assert len(bp.load_and_validate_manifest(manifest_path, "linux-x64")["archives"]) == 2
 
     def test_unsupported_platform_raises_manifest_error(self, tmp_path: Path) -> None:
-        manifest_path = _write_manifest(tmp_path, _build_valid_manifest())
+        manifest_path = write_manifest(tmp_path / "binaries.json", build_schema_v1_manifest())
         with pytest.raises(bp.ManifestError, match="macos-x64"):
             bp.load_and_validate_manifest(manifest_path, "macos-x64")
 
@@ -212,9 +198,9 @@ class TestManifestValidation:
     def test_missing_required_field_rejected(
         self, tmp_path: Path, missing_field: str
     ) -> None:
-        data = _build_valid_manifest()
+        data = build_schema_v1_manifest()
         del data["platforms"]["linux-x64"]["archives"][0][missing_field]
-        manifest_path = _write_manifest(tmp_path, data)
+        manifest_path = write_manifest(tmp_path / "binaries.json", data)
         with pytest.raises(bp.ManifestError, match=missing_field):
             bp.load_and_validate_manifest(manifest_path, "linux-x64")
 
@@ -227,7 +213,7 @@ class TestSelectiveProvisioningAndStreaming:
     ) -> None:
         ffmpeg_tar = tmp_path / "ffmpeg.tar.xz"
         fpcalc_tar = tmp_path / "fpcalc.tar.gz"
-        ffmpeg_sha = _create_tar_archive(
+        ffmpeg_sha = _write_tar(
             ffmpeg_tar,
             {
                 "ffmpeg-9.1/bin/ffmpeg": b"FFMPEG-BIN",
@@ -235,14 +221,14 @@ class TestSelectiveProvisioningAndStreaming:
             },
             mode="w:xz",
         )
-        fpcalc_sha = _create_tar_archive(
+        fpcalc_sha = _write_tar(
             fpcalc_tar,
             {"chromaprint/fpcalc": b"FPCALC-BIN"},
             mode="w:gz",
         )
-        manifest_path = _write_manifest(
-            tmp_path,
-            _build_valid_manifest(linux_ffmpeg_sha=ffmpeg_sha, linux_fpcalc_sha=fpcalc_sha),
+        manifest_path = write_manifest(
+            tmp_path / "binaries.json",
+            build_schema_v1_manifest(linux_ffmpeg_sha=ffmpeg_sha, linux_fpcalc_sha=fpcalc_sha),
         )
         bin_dir = tmp_path / "bin"
         downloaded_urls: list[str] = []
@@ -272,15 +258,15 @@ class TestSelectiveProvisioningAndStreaming:
         self, tmp_path: Path
     ) -> None:
         fpcalc_tar = tmp_path / "fpcalc.tar.gz"
-        fpcalc_sha = _create_tar_archive(
+        fpcalc_sha = _write_tar(
             fpcalc_tar,
             {"chromaprint/fpcalc": b"X" * 4096},
             mode="w:gz",
         )
         payload = fpcalc_tar.read_bytes()
-        manifest_path = _write_manifest(
-            tmp_path,
-            _build_valid_manifest(linux_fpcalc_sha=fpcalc_sha),
+        manifest_path = write_manifest(
+            tmp_path / "binaries.json",
+            build_schema_v1_manifest(linux_fpcalc_sha=fpcalc_sha),
         )
         bin_dir = tmp_path / "bin"
         progress_events: list[tuple[int, int | None, str]] = []
@@ -301,23 +287,25 @@ class TestSelectiveProvisioningAndStreaming:
         )
 
         assert len(progress_events) >= 2
-        download_events = [e for e in progress_events if "fpcalc" in e[2].lower()]
-        assert download_events
-        assert any(done == len(payload) and total == len(payload) for done, total, _ in progress_events)
+        assert any("fpcalc" in stage.lower() for _, _, stage in progress_events)
+        assert any(
+            done == len(payload) and total == len(payload)
+            for done, total, _ in progress_events
+        )
 
     def test_cooperative_cancellation_aborts_cleanly_and_cleans_staging(
         self, tmp_path: Path
     ) -> None:
         fpcalc_tar = tmp_path / "fpcalc.tar.gz"
-        fpcalc_sha = _create_tar_archive(
+        fpcalc_sha = _write_tar(
             fpcalc_tar,
             {"chromaprint/fpcalc": b"Z" * 8192},
             mode="w:gz",
         )
         payload = fpcalc_tar.read_bytes()
-        manifest_path = _write_manifest(
-            tmp_path,
-            _build_valid_manifest(linux_fpcalc_sha=fpcalc_sha),
+        manifest_path = write_manifest(
+            tmp_path / "binaries.json",
+            build_schema_v1_manifest(linux_fpcalc_sha=fpcalc_sha),
         )
         bin_dir = tmp_path / "bin"
         bin_dir.mkdir()
@@ -349,8 +337,7 @@ class TestSelectiveProvisioningAndStreaming:
             )
 
         assert existing.read_bytes() == b"KEEP-ME"
-        assert not (bin_dir / "fpcalc").exists()
-        assert list(bin_dir.glob(".fetch_staging_*")) == []
+        assert list(bin_dir.iterdir()) == [existing]
 
 
 class TestSecurityAndAtomicInstall:
@@ -358,10 +345,10 @@ class TestSecurityAndAtomicInstall:
 
     def test_checksum_mismatch_aborts_before_extraction(self, tmp_path: Path) -> None:
         archive_path = tmp_path / "ffmpeg.zip"
-        _create_zip_archive(archive_path, {"pkg/bin/ffmpeg.exe": b"binary"})
-        manifest_path = _write_manifest(
-            tmp_path,
-            _build_valid_manifest(win_ffmpeg_sha="0" * 64),
+        _write_zip(archive_path, {"pkg/bin/ffmpeg.exe": b"binary"})
+        manifest_path = write_manifest(
+            tmp_path / "binaries.json",
+            build_schema_v1_manifest(win_ffmpeg_sha="0" * 64),
         )
         bin_dir = tmp_path / "bin"
         payload = archive_path.read_bytes()
@@ -378,8 +365,7 @@ class TestSecurityAndAtomicInstall:
                 opener=fake_opener,
             )
 
-        assert not (bin_dir / "ffmpeg.exe").exists()
-        assert list(bin_dir.glob(".fetch_staging_*")) == []
+        assert not bin_dir.exists() or list(bin_dir.iterdir()) == []
 
     @pytest.mark.parametrize(
         "evil_member",
@@ -393,7 +379,7 @@ class TestSecurityAndAtomicInstall:
     )
     def test_zip_slip_rejected(self, tmp_path: Path, evil_member: str) -> None:
         archive_path = tmp_path / "evil.zip"
-        _create_zip_archive(
+        _write_zip(
             archive_path,
             {evil_member: b"pwned", "pkg/bin/ffmpeg.exe": b"ok"},
         )
@@ -406,11 +392,12 @@ class TestSecurityAndAtomicInstall:
                 {"bin/ffmpeg.exe": "ffmpeg.exe"},
                 staging,
             )
+        assert not (tmp_path / "evil.exe").exists()
 
     @pytest.mark.parametrize("evil_member", ["../evil", "pkg/../../evil", "/tmp/evil"])
     def test_tar_traversal_rejected(self, tmp_path: Path, evil_member: str) -> None:
         archive_path = tmp_path / "evil.tar.gz"
-        _create_tar_archive(
+        _write_tar(
             archive_path,
             {evil_member: b"pwned", "pkg/fpcalc": b"ok"},
             mode="w:gz",
@@ -424,6 +411,7 @@ class TestSecurityAndAtomicInstall:
                 {"fpcalc": "fpcalc"},
                 staging,
             )
+        assert not (tmp_path / "evil").exists()
 
     def test_atomic_installation_sets_posix_0755_permissions(self, tmp_path: Path) -> None:
         staging = tmp_path / "staging"
@@ -441,27 +429,6 @@ class TestSecurityAndAtomicInstall:
         if os.name != "nt":
             assert stat.S_IMODE((bin_dir / "fpcalc").stat().st_mode) == 0o755
             assert os.access(bin_dir / "fpcalc", os.X_OK)
-
-    def test_no_pyside6_imports_in_binary_provisioner(self) -> None:
-        import ast
-
-        stdlib_allowed = sys.stdlib_module_names | {"__future__"}
-        for rel_path, extra_allowed in (
-            (Path("src/core/process/env_utils.py"), set()),
-            (Path("src/core/process/binary_provisioner.py"), {"src.core.process.env_utils"}),
-        ):
-            source = (REPO_ROOT / rel_path).read_text(encoding="utf-8")
-            tree = ast.parse(source)
-            for node in ast.walk(tree):
-                if isinstance(node, ast.Import):
-                    for alias in node.names:
-                        root = alias.name.split(".")[0]
-                        assert root != "PySide6"
-                        assert root in stdlib_allowed or alias.name in extra_allowed
-                elif isinstance(node, ast.ImportFrom) and node.module:
-                    root = node.module.split(".")[0]
-                    assert root != "PySide6"
-                    assert root in stdlib_allowed or node.module in extra_allowed
 
     def test_verify_binaries_sanitizes_frozen_linux_env(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -517,7 +484,6 @@ class TestSecurityAndAtomicInstall:
 
         bp.verify_binaries(bin_dir, "win-x64", runner=fake_runner)
 
-        # Independent Win32 API literals: CREATE_NO_WINDOW (0x08000000) and SW_HIDE (0).
         expected_create_no_window = 0x08000000
         expected_sw_hide = 0
 

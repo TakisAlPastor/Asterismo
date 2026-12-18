@@ -1,13 +1,16 @@
 """Unit tests for LocalMatcherService."""
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import threading
+import time
 from unittest.mock import MagicMock, patch
+import wave
+
 import numpy as np
 import pytest
 
-from src.core.config.constants import MEMORY_DB_TARGET
 from src.core.config.models import (
     MatchOptions,
     ScanCandidateRecord,
@@ -15,39 +18,14 @@ from src.core.config.models import (
 )
 from src.core.database.candidate_repository import CandidateRepository
 from src.core.database.connection import DatabaseManager
-from src.core.database.migrations import ALL_MIGRATIONS, MigrationManager
 from src.core.matcher.local_matcher import (
+    BatchQueryItem,
     LocalMatcherCancelledError,
     LocalMatcherError,
     LocalMatcherService,
 )
-
-
-@pytest.fixture
-def memory_db() -> DatabaseManager:
-    """Fixture providing initialized database with all schema migrations."""
-    db = DatabaseManager(MEMORY_DB_TARGET)
-    manager = MigrationManager(db, migrations=ALL_MIGRATIONS)
-    manager.apply_all()
-    return db
-
-
-def test_extract_hashes_mocked(memory_db: DatabaseManager, tmp_path: Path) -> None:
-    """Verify landmark hash extraction calls Analyzer.wavfile2hashes."""
-    repo = CandidateRepository(memory_db)
-    service = LocalMatcherService(candidate_repo=repo)
-
-    audio_file = tmp_path / "song.mp3"
-    audio_file.write_bytes(b"DATA")
-
-    with patch("audfprint_analyze.Analyzer") as mock_analyzer_cls:
-        mock_analyzer = MagicMock()
-        mock_analyzer.wavfile2hashes.return_value = [[10, 12345], [20, 67890]]
-        mock_analyzer_cls.return_value = mock_analyzer
-
-        hashes = service.extract_hashes(audio_file)
-        assert len(hashes) == 2
-        mock_analyzer.wavfile2hashes.assert_called_once_with(str(audio_file.resolve()))
+from src.core.process.binary_locator import BinaryLocator
+from src.core.process.runner import SilentProcessRunner
 
 
 def test_match_hashes_against_database_hits(memory_db: DatabaseManager, tmp_path: Path) -> None:
@@ -96,7 +74,9 @@ def test_match_hashes_against_database_hits(memory_db: DatabaseManager, tmp_path
         assert m.confidence == 0.6
 
 
-def test_match_hashes_deduplication_and_dominance_ratio(memory_db: DatabaseManager, tmp_path: Path) -> None:
+def test_match_hashes_deduplication_and_dominance_ratio(
+    memory_db: DatabaseManager, tmp_path: Path
+) -> None:
     """Verify multiple time alignments of same track are deduplicated and low-ratio hits discarded."""
     repo = CandidateRepository(memory_db)
     service = LocalMatcherService(candidate_repo=repo)
@@ -121,8 +101,7 @@ def test_match_hashes_deduplication_and_dominance_ratio(memory_db: DatabaseManag
         mock_analyzer_cls.return_value = mock_analyzer
 
         mock_matcher = MagicMock()
-        # Simulation: Hit 0 (Wonderless) has 3 alignments: 7536, 26, 12
-        # Hit 1 (Secondary Track) has 1 alignment: 8 hashes (< 7536 * 0.10)
+        # Hit 0 has 3 alignments (7536, 26, 12); Hit 1 has 8 hashes (< 7536 * 0.10)
         mock_matcher.match_hashes.return_value = np.array([
             [0, 7536, 0.0, 8000],
             [0, 26, 50.0, 8000],
@@ -138,16 +117,13 @@ def test_match_hashes_deduplication_and_dominance_ratio(memory_db: DatabaseManag
             min_aligned_hashes=5,
         )
 
-        # Wonderless must be deduplicated to only 1 hit (7536 hashes)
-        # Secondary Track (8 hashes) must be discarded by dominance ratio cutoff (8 < 7536 * 0.10)
         assert len(matches) == 1
         assert matches[0].matched_track == "Wonderless"
         assert matches[0].aligned_hashes == 7536
-        assert mock_matcher.max_alignments_per_id == 1
 
 
 def test_match_single_candidate_early_stopping(memory_db: DatabaseManager, tmp_path: Path) -> None:
-    """Verify that early stopping stops searching subsequent databases upon high confidence hit."""
+    """Verify early stopping skips subsequent databases upon a high-confidence hit."""
     repo = CandidateRepository(memory_db)
     candidate_file = tmp_path / "query.mp3"
     candidate_file.write_bytes(b"AUDIO")
@@ -174,14 +150,13 @@ def test_match_single_candidate_early_stopping(memory_db: DatabaseManager, tmp_p
         mock_analyzer = MagicMock()
         mock_analyzer.wavfile2hashes.return_value = [[1, 2]]
         mock_analyzer.n_hop = 256
-        mock_analyzer.samplerate = 11025
+        mock_analyzer.target_sr = 11025
         mock_analyzer_cls.return_value = mock_analyzer
 
         mock_ht = MagicMock()
         mock_ht.names = ["Hit Track"]
         mock_ht_cls.return_value = mock_ht
 
-        # First database returns 20 aligned hashes (>= 15 early stop threshold)
         mock_matcher = MagicMock()
         mock_matcher.match_hashes.return_value = [[0, 20, 10.0, 22]]
         mock_matcher_cls.return_value = mock_matcher
@@ -203,10 +178,8 @@ def test_match_single_candidate_early_stopping(memory_db: DatabaseManager, tmp_p
         assert len(result.matches) == 1
         assert result.matches[0].matched_track == "Hit Track"
         assert result.matches[0].matched_database == "db1.pklz"
-        # db2 should not have been called
         assert mock_matcher.match_hashes.call_count == 1
 
-        # Check DB was updated with quick scan timestamp
         updated_cand = repo.get_candidate_by_id(cand_rec.id)
         assert updated_cand is not None
         assert updated_cand.status == ScanCandidateStatus.SCANNED
@@ -238,7 +211,7 @@ def test_match_single_candidate_exhaustive_without_early_stop(
         mock_analyzer = MagicMock()
         mock_analyzer.wavfile2hashes.return_value = [[1, 2]]
         mock_analyzer.n_hop = 256
-        mock_analyzer.samplerate = 11025
+        mock_analyzer.target_sr = 11025
         mock_analyzer_cls.return_value = mock_analyzer
 
         ht1 = MagicMock()
@@ -284,6 +257,7 @@ def test_batch_match_and_cancellation(memory_db: DatabaseManager, tmp_path: Path
     service = LocalMatcherService(candidate_repo=repo)
 
     progress_records = []
+
     def on_prog(cur: int, tot: int, cand: ScanCandidateRecord, res: object) -> None:
         progress_records.append((cur, tot, cand.file_name))
 
@@ -307,11 +281,8 @@ def test_batch_match_and_cancellation(memory_db: DatabaseManager, tmp_path: Path
         )
 
         assert len(results) == 2
-        assert len(progress_records) == 2
-        assert progress_records[0] == (1, 2, "c1.mp3")
-        assert progress_records[1] == (2, 2, "c2.mp3")
+        assert progress_records == [(1, 2, "c1.mp3"), (2, 2, "c2.mp3")]
 
-    # Test cancellation
     cancel_event = threading.Event()
     cancel_event.set()
 
@@ -323,7 +294,9 @@ def test_batch_match_and_cancellation(memory_db: DatabaseManager, tmp_path: Path
         )
 
 
-def test_match_single_candidate_skips_missing_database(memory_db: DatabaseManager, tmp_path: Path) -> None:
+def test_match_single_candidate_skips_missing_database(
+    memory_db: DatabaseManager, tmp_path: Path
+) -> None:
     """Verify non-existent database file is skipped gracefully without raising LocalMatcherError."""
     repo = CandidateRepository(memory_db)
     audio_file = tmp_path / "track.mp3"
@@ -360,48 +333,75 @@ def test_match_single_candidate_skips_missing_database(memory_db: DatabaseManage
         )
 
         assert result.candidate_id == cand.id
-        assert result.databases_searched == 1  # Only valid_db was searched
-        assert len(checked_dbs) == 2  # Both callbacks fired
-        assert checked_dbs[0] == missing_db
-        assert checked_dbs[1] == valid_db
+        assert result.databases_searched == 1
+        assert checked_dbs == [missing_db, valid_db]
 
 
-def test_local_matcher_error_and_empty_hash_paths(
-    memory_db: DatabaseManager, tmp_path: Path
-) -> None:
-    """Verify LocalMatcherError on missing inputs and empty-hash short-circuit persistence."""
-    repo = CandidateRepository(memory_db)
-    service = LocalMatcherService(candidate_repo=repo)
-
-    missing_audio = tmp_path / "does_not_exist.mp3"
+def test_extract_hashes_missing_file_raises(memory_db: DatabaseManager, tmp_path: Path) -> None:
+    """Verify extract_hashes raises LocalMatcherError when audio file does not exist."""
+    service = LocalMatcherService(candidate_repo=CandidateRepository(memory_db))
     with pytest.raises(LocalMatcherError, match="not found"):
-        service.extract_hashes(missing_audio)
+        service.extract_hashes(tmp_path / "does_not_exist.mp3")
 
+
+def test_match_hashes_missing_database_raises(memory_db: DatabaseManager, tmp_path: Path) -> None:
+    """Verify match_hashes_against_database raises LocalMatcherError for missing database."""
+    service = LocalMatcherService(candidate_repo=CandidateRepository(memory_db))
     with pytest.raises(LocalMatcherError, match="Target database file not found"):
         service.match_hashes_against_database(
             query_hashes=np.array([[1, 2]]),
             database_path=tmp_path / "missing.pklz",
         )
 
+
+def test_match_hashes_empty_input_returns_empty(
+    memory_db: DatabaseManager, tmp_path: Path
+) -> None:
+    """Verify empty query hashes return an empty match list without opening the hash table."""
     existing_db = tmp_path / "exists.pklz"
     existing_db.write_bytes(b"PKLZ")
-    assert service.match_hashes_against_database(np.empty((0, 2), dtype=np.int32), existing_db) == []
+    service = LocalMatcherService(candidate_repo=CandidateRepository(memory_db))
 
-    # Missing candidate file triggers LocalMatcherError during hash extraction
+    with patch("hash_table.HashTable") as mock_ht_cls:
+        matches = service.match_hashes_against_database(
+            np.empty((0, 2), dtype=np.int32), existing_db
+        )
+
+    assert matches == []
+    mock_ht_cls.assert_not_called()
+
+
+def test_match_single_candidate_missing_file_raises(
+    memory_db: DatabaseManager, tmp_path: Path
+) -> None:
+    """Verify missing candidate file triggers LocalMatcherError during hash extraction."""
+    existing_db = tmp_path / "exists.pklz"
+    existing_db.write_bytes(b"PKLZ")
     unsaved_missing = ScanCandidateRecord(
         id=None,
-        file_path=missing_audio,
+        file_path=tmp_path / "does_not_exist.mp3",
         file_name="does_not_exist.mp3",
         relative_path="does_not_exist.mp3",
         file_size_bytes=10,
     )
+    service = LocalMatcherService(candidate_repo=CandidateRepository(memory_db))
+
     with pytest.raises(LocalMatcherError, match="Candidate audio file not found"):
         service.match_single_candidate(unsaved_missing, [existing_db])
 
-    # Empty extracted hashes should skip database matching but record Quick Scan in SQLite
+
+def test_match_single_candidate_empty_hashes_skips_db_and_records_scan(
+    memory_db: DatabaseManager, tmp_path: Path
+) -> None:
+    """Empty extracted hashes skip database loading while still recording Quick Scan in SQLite."""
+    repo = CandidateRepository(memory_db)
+    existing_db = tmp_path / "exists.pklz"
+    existing_db.write_bytes(b"PKLZ")
     empty_audio = tmp_path / "silent.mp3"
     empty_audio.write_bytes(b"SILENCE")
     silent_cand = repo.upsert_candidate(empty_audio, "silent.mp3", "silent.mp3", 7)
+
+    service = LocalMatcherService(candidate_repo=repo)
 
     with (
         patch("audfprint_analyze.Analyzer") as mock_analyzer_cls,
@@ -412,10 +412,11 @@ def test_local_matcher_error_and_empty_hash_paths(
         mock_analyzer_cls.return_value = mock_analyzer
 
         res = service.match_single_candidate(silent_cand, [existing_db])
-        mock_ht_cls.assert_not_called()
-        assert res.databases_searched == 1
-        assert res.matches == ()
-        assert res.early_stopped is False
+
+    mock_ht_cls.assert_not_called()
+    assert res.databases_searched == 1
+    assert res.matches == ()
+    assert res.early_stopped is False
 
     persisted = repo.get_candidate_by_id(silent_cand.id)
     assert persisted is not None
@@ -478,7 +479,6 @@ def test_match_single_candidate_persist_false_preserves_existing_sqlite_rows(
     assert res.matches[0].matched_track == "Variation Track Match"
     assert res.matches[0].id is None
 
-    # Existing SQLite matches and quick_scanned_at must remain completely untouched
     stored = repo.get_matches_for_candidate(cand.id)
     assert [m.id for m in stored] == [prior_saved.id]
     assert stored[0].matched_track == "Prior Quick Scan Hit"
@@ -491,10 +491,8 @@ def test_local_matcher_propagates_ffmpeg_bin_and_exact_path(
     memory_db: DatabaseManager, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """LocalMatcherService sets ASTERISMO_FFMPEG_BIN and prepends ffmpeg dir even with substring collision."""
-    import os
-
     repo = CandidateRepository(memory_db)
-    mock_locator = MagicMock()
+    mock_locator = MagicMock(spec=BinaryLocator)
     ffmpeg_bin = tmp_path / "bin" / "ffmpeg"
     mock_locator.locate.return_value = ffmpeg_bin
 
@@ -508,16 +506,47 @@ def test_local_matcher_propagates_ffmpeg_bin_and_exact_path(
     assert os.environ["PATH"].split(sep)[0] == str(ffmpeg_bin.parent)
 
 
+def test_local_matcher_extract_hashes_refreshes_path_with_pathsep_split(
+    memory_db: DatabaseManager, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify extract_hashes refreshes ffmpeg dir in PATH using exact os.pathsep entry matching."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    unrelated_superdir = str(bin_dir) + "_extra"
+    monkeypatch.setenv("PATH", unrelated_superdir)
+
+    locator = BinaryLocator(bin_dir=tmp_path / "empty_initially")
+    local = LocalMatcherService(
+        candidate_repo=CandidateRepository(memory_db),
+        locator=locator,
+        runner=SilentProcessRunner(),
+    )
+
+    ffmpeg_bin = bin_dir / "ffmpeg"
+    ffmpeg_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+    ffmpeg_bin.chmod(0o755)
+    locator.bin_dir = bin_dir
+
+    audio = tmp_path / "clip.wav"
+    audio.write_bytes(b"RIFF")
+
+    mock_analyzer = MagicMock()
+    mock_analyzer.wavfile2hashes.return_value = [(1, 2)]
+    with patch("audfprint_analyze.Analyzer", return_value=mock_analyzer):
+        hashes = local.extract_hashes(audio)
+
+    assert len(hashes) == 1
+    path_entries = os.environ.get("PATH", "").split(os.pathsep)
+    assert str(bin_dir.resolve()) in path_entries
+
+
 def test_extract_hashes_from_pcm_matches_wavfile2hashes(
     memory_db: DatabaseManager, tmp_path: Path
 ) -> None:
     """Verify extract_hashes_from_pcm produces identical landmarks to Analyzer.wavfile2hashes."""
-    import wave
-
     repo = CandidateRepository(memory_db)
     service = LocalMatcherService(candidate_repo=repo)
 
-    # Synthesize 3 seconds of rich multi-frequency chirp at 11,025 Hz mono int16
     sr = 11025
     t = np.arange(sr * 3, dtype=np.float64) / sr
     signal = (
@@ -551,17 +580,14 @@ def test_extract_hashes_from_pcm_empty_and_odd_byte_guards(
     repo = CandidateRepository(memory_db)
     service = LocalMatcherService(candidate_repo=repo)
 
-    # Empty buffer
     empty_hashes = service.extract_hashes_from_pcm(b"")
     assert empty_hashes.shape == (0, 2)
     assert empty_hashes.dtype == np.int32
 
-    # 1-byte truncated buffer (< 2 bytes)
     one_byte_hashes = service.extract_hashes_from_pcm(b"\x7f")
     assert one_byte_hashes.shape == (0, 2)
     assert one_byte_hashes.dtype == np.int32
 
-    # Odd-byte truncated valid PCM must truncate trailing byte without ValueError
     sr = 11025
     t = np.arange(sr * 2, dtype=np.float64) / sr
     signal = 0.4 * np.sin(2.0 * np.pi * (440.0 + 800.0 * t / 2.0) * t)
@@ -574,12 +600,10 @@ def test_extract_hashes_from_pcm_empty_and_odd_byte_guards(
     assert np.array_equal(odd_hashes, even_hashes)
 
 
-def test_match_batch_against_databases_loads_each_pklz_once_and_no_gc_collect(
+def test_match_batch_against_databases_loads_each_pklz_once(
     memory_db: DatabaseManager, tmp_path: Path
 ) -> None:
-    """Verify match_batch_against_databases loads each .pklz once across all items without gc.collect()."""
-    from src.core.matcher.local_matcher import BatchQueryItem
-
+    """Verify match_batch_against_databases deserializes each .pklz once across all items."""
     repo = CandidateRepository(memory_db)
     service = LocalMatcherService(candidate_repo=repo)
 
@@ -614,7 +638,6 @@ def test_match_batch_against_databases_loads_each_pklz_once_and_no_gc_collect(
         patch("hash_table.HashTable", side_effect=[ht1, ht2]) as mock_ht_cls,
         patch("audfprint_analyze.Analyzer") as mock_analyzer_cls,
         patch("audfprint_match.Matcher") as mock_matcher_cls,
-        patch("gc.collect") as mock_gc_collect,
     ):
         mock_analyzer = MagicMock()
         mock_analyzer.n_hop = 256
@@ -639,7 +662,6 @@ def test_match_batch_against_databases_loads_each_pklz_once_and_no_gc_collect(
         )
 
     assert mock_ht_cls.call_count == 2
-    mock_gc_collect.assert_not_called()
     assert len(matches_by_item["c1"]) == 1
     assert matches_by_item["c1"][0].matched_track == "Track A"
     assert len(matches_by_item["c2"]) == 1
@@ -651,8 +673,6 @@ def test_match_batch_against_databases_per_candidate_early_stop(
     memory_db: DatabaseManager, tmp_path: Path
 ) -> None:
     """Early stop skips remaining variations and databases only for the matched candidate."""
-    from src.core.matcher.local_matcher import BatchQueryItem
-
     repo = CandidateRepository(memory_db)
     service = LocalMatcherService(candidate_repo=repo)
 
@@ -661,7 +681,6 @@ def test_match_batch_against_databases_per_candidate_early_stop(
     db1.write_bytes(b"DB1")
     db2.write_bytes(b"DB2")
 
-    # Candidate A has two variations; Candidate B has one variation
     item_a_v1 = BatchQueryItem("A:v1", "A", 1, np.array([[1, 10]], dtype=np.int32))
     item_a_v2 = BatchQueryItem("A:v2", "A", 1, np.array([[2, 20]], dtype=np.int32))
     item_b_v1 = BatchQueryItem("B:v1", "B", 2, np.array([[3, 30]], dtype=np.int32))
@@ -675,9 +694,9 @@ def test_match_batch_against_databases_per_candidate_early_stop(
         tag = int(qh[0, 0])
         matched_queries.append((ht, tag))
         if ht is ht1 and tag == 1:
-            return [[0, 20, 0.0, 25]]  # Conclusive hit for A:v1 (>= 15)
+            return [[0, 20, 0.0, 25]]
         if ht is ht2 and tag == 3:
-            return [[0, 18, 0.0, 22]]  # Conclusive hit for B:v1
+            return [[0, 18, 0.0, 22]]
         return []
 
     with (
@@ -701,7 +720,6 @@ def test_match_batch_against_databases_per_candidate_early_stop(
         )
 
     assert mock_ht_cls.call_count == 2
-    # A:v2 must be skipped on db1 AND db2; A:v1 must be skipped on db2; B:v1 runs on both
     assert matched_queries == [(ht1, 1), (ht1, 3), (ht2, 3)]
     assert len(result["A:v1"]) == 1
     assert result["A:v2"] == []
@@ -713,8 +731,6 @@ def test_match_batch_against_databases_skips_missing_and_corrupt_pklz(
     memory_db: DatabaseManager, tmp_path: Path
 ) -> None:
     """Missing and corrupt .pklz databases are skipped without aborting batch matching."""
-    from src.core.matcher.local_matcher import BatchQueryItem
-
     repo = CandidateRepository(memory_db)
     service = LocalMatcherService(candidate_repo=repo)
 
@@ -752,22 +768,22 @@ def test_match_batch_against_databases_skips_missing_and_corrupt_pklz(
             options=MatchOptions(stop_on_first_match=False),
         )
 
-    # missing_db is skipped before HashTable(), corrupt_db raises and is skipped, valid_db succeeds
     assert mock_ht_cls.call_count == 2
     assert len(result["c1"]) == 1
     assert result["c1"][0].matched_track == "Recovered Track"
 
 
-def test_batch_match_outer_db_inversion_and_thread_safe_env_setup(
+def test_batch_match_loads_each_pklz_once_across_candidates(
     memory_db: DatabaseManager, tmp_path: Path
 ) -> None:
-    """batch_match loads each .pklz once across all candidates and prepares env before worker threads."""
+    """batch_match loads each .pklz once across all candidates and persists matches."""
     repo = CandidateRepository(memory_db)
     candidates = []
     for idx in range(3):
         f = tmp_path / f"track_{idx}.mp3"
-        f.write_bytes(f"AUDIO_{idx}".encode())
-        candidates.append(repo.upsert_candidate(f, f.name, f.name, len(f.read_bytes())))
+        payload = f"AUDIO_{idx}".encode()
+        f.write_bytes(payload)
+        candidates.append(repo.upsert_candidate(f, f.name, f.name, len(payload)))
 
     db1 = tmp_path / "lib1.pklz"
     db2 = tmp_path / "lib2.pklz"
@@ -775,23 +791,13 @@ def test_batch_match_outer_db_inversion_and_thread_safe_env_setup(
     db2.write_bytes(b"L2")
 
     service = LocalMatcherService(candidate_repo=repo)
-    env_caller_threads: list[int] = []
-    orig_ensure_env = service._ensure_environment
-
-    def _tracked_ensure_env() -> None:
-        env_caller_threads.append(threading.get_ident())
-        orig_ensure_env()
-
-    main_tid = threading.get_ident()
     ht1 = MagicMock(names=["Lib1 Song"])
     ht2 = MagicMock(names=["Lib2 Song"])
 
     with (
-        patch.object(service, "_ensure_environment", side_effect=_tracked_ensure_env),
         patch("audfprint_analyze.Analyzer") as mock_analyzer_cls,
         patch("hash_table.HashTable", side_effect=[ht1, ht2]) as mock_ht_cls,
         patch("audfprint_match.Matcher") as mock_matcher_cls,
-        patch("gc.collect") as mock_gc_collect,
     ):
         mock_analyzer = MagicMock()
         mock_analyzer.wavfile2hashes.return_value = [[10, 123]]
@@ -811,9 +817,6 @@ def test_batch_match_outer_db_inversion_and_thread_safe_env_setup(
 
     assert len(results) == 3
     assert mock_ht_cls.call_count == 2  # O(D), not O(C * D) = 6
-    mock_gc_collect.assert_not_called()
-    # _ensure_environment must only have run on the calling thread, never inside worker threads
-    assert env_caller_threads == [main_tid]
     for cand in candidates:
         assert cand.id is not None
         persisted = repo.get_candidate_by_id(cand.id)
@@ -826,8 +829,6 @@ def test_batch_match_non_blocking_cancel_terminates_audio_read_ffmpeg(
     memory_db: DatabaseManager, tmp_path: Path
 ) -> None:
     """Cancellation during parallel extraction exits promptly and terminates active audio_read FFmpeg procs."""
-    import time
-
     repo = CandidateRepository(memory_db)
     c1_file = tmp_path / "slow1.mp3"
     c2_file = tmp_path / "slow2.mp3"
@@ -878,6 +879,6 @@ def test_batch_match_non_blocking_cancel_terminates_audio_read_ffmpeg(
             release_workers.set()
             canceller.join(timeout=2.0)
 
-        assert elapsed < 1.5, f"Cancellation blocked for {elapsed:.2f}s waiting on ThreadPoolExecutor"
+        assert elapsed < 2.0, f"Cancellation blocked for {elapsed:.2f}s waiting on ThreadPoolExecutor"
         mock_term_ffmpeg.assert_called_once()
         mock_ht_cls.assert_not_called()

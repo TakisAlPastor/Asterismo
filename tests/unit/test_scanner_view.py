@@ -4,20 +4,23 @@ from __future__ import annotations
 import asyncio
 import threading
 from pathlib import Path
-from unittest.mock import AsyncMock, create_autospec
+from unittest.mock import AsyncMock, create_autospec, patch
 
-import pytest
-from PySide6.QtCore import QEventLoop, QObject, Qt, QTimer, Slot
+from PySide6.QtCore import QObject, Qt, Slot
 from PySide6.QtWidgets import QApplication
 
 from src.core.config.constants import (
+    ENGINE_NAME_AUDFPRINT,
     ENGINE_NAME_AUDIOTAG,
     ENGINE_NAME_SHAZAM,
+    REPORT_FORMAT_CSV,
 )
 from src.core.config.models import (
     AppSettings,
+    PklzCatalogEntry,
     ScanCandidateRecord,
     ScanCandidateStatus,
+    ScanMatchRecord,
     ScanMode,
     SecretCredentials,
     WorkspacePaths,
@@ -26,9 +29,14 @@ from src.core.config.secrets_store import SecretsStore
 from src.core.database.candidate_repository import CandidateRepository
 from src.core.database.catalog_repository import CatalogRepository
 from src.core.database.settings_repository import SettingsRepository
+from src.core.fingerprinter.catalog_service import CatalogService
 from src.core.matcher.adapters.acoustid_adapter import AcoustIDAdapter
 from src.core.matcher.adapters.audiotag_adapter import AudioTagAdapter
-from src.core.matcher.candidate_reconciler import CandidateReconciler
+from src.core.matcher.candidate_reconciler import (
+    CandidateIngestionResult,
+    CandidateReconciler,
+    CandidateVerificationResult,
+)
 from src.core.matcher.local_matcher import LocalMatcherService
 from src.core.matcher.multi_matcher import (
     MultiEngineCandidateResult,
@@ -37,6 +45,7 @@ from src.core.matcher.multi_matcher import (
 from src.core.process.binary_locator import BinaryLocator
 from src.core.process.runner import SilentProcessRunner
 from src.ui.views.scanner_view import ScannerView
+from tests.helpers.qt_helpers import wait_for_signal, wait_for_thread_completion
 
 
 def _create_mock_repos(tmp_path: Path):
@@ -98,50 +107,42 @@ def test_scanner_view_start_scan_guards(qapp: QApplication, tmp_path: Path) -> N
         reconciler=reconciler,
         settings_repo=settings_repo,
     )
-    view.log_requested.connect(logs.append)
+    try:
+        view.log_requested.connect(logs.append)
 
-    # 1. No candidates selected
-    view._cand_table.item(0, 0).setCheckState(Qt.CheckState.Unchecked)
-    view.start_scan()
-    assert any("No candidate audio tracks selected" in m for m in logs)
-    assert view._worker_thread is None
+        # 1. No candidates selected
+        view._cand_table.item(0, 0).setCheckState(Qt.CheckState.Unchecked)
+        view.start_scan()
+        assert any("No candidate audio tracks selected" in m for m in logs)
+        assert view._worker_thread is None
 
-    # Check the candidate
-    view._cand_table.item(0, 0).setCheckState(Qt.CheckState.Checked)
+        view._cand_table.item(0, 0).setCheckState(Qt.CheckState.Checked)
 
-    # 2. Local engine enabled but no databases selected
-    logs.clear()
-    view.start_scan()
-    assert any(
-        "At least one target .pklz database must be selected" in m for m in logs
-    )
-    assert view._worker_thread is None
+        # 2. Local engine enabled but no databases selected
+        logs.clear()
+        view.start_scan()
+        assert any(
+            "At least one target .pklz database must be selected" in m for m in logs
+        )
+        assert view._worker_thread is None
 
-    # 3. Disable local engine -> only Shazam enabled -> scan allowed without target databases
-    logs.clear()
-    view._cb_engine_local.setChecked(False)
-    view.start_scan()
-    assert not any("database must be selected" in m for m in logs)
-    assert view._worker_thread is not None
+        # 3. Disable local engine -> only Shazam enabled -> scan allowed without target databases
+        logs.clear()
+        view._cb_engine_local.setChecked(False)
+        view.start_scan()
+        assert not any("database must be selected" in m for m in logs)
+        thread = view._worker_thread
+        assert thread is not None
 
-    # Wait deterministically via QEventLoop for worker thread completion and teardown
-    thread = view._worker_thread
-    assert thread is not None
-    if not thread.isFinished():
-        loop = QEventLoop()
-        timer = QTimer()
-        timer.setSingleShot(True)
-        timer.timeout.connect(loop.quit)
-        thread.finished.connect(loop.quit)
-        timer.start(3000)
-        loop.exec()
-        timer.stop()
-    qapp.sendPostedEvents()
-    qapp.processEvents()
+        if not thread.isFinished():
+            assert wait_for_signal(thread.finished, timeout_ms=3000) is True
+        qapp.sendPostedEvents()
+        qapp.processEvents()
 
-    assert view._worker_thread is None
-    assert view._btn_start_scan.isEnabled() is True
-    view.shutdown_worker(timeout_ms=2000)
+        assert view._worker_thread is None
+        assert view._btn_start_scan.isEnabled() is True
+    finally:
+        view.shutdown_worker(timeout_ms=2000)
 
 
 def test_scanner_view_variation_progress_does_not_cancel_worker(
@@ -164,7 +165,6 @@ def test_scanner_view_variation_progress_does_not_cancel_worker(
     gate = threading.Event()
 
     async def _gated_var_match(candidate, options, on_variation_started=None, **kwargs):
-        # Wait until main thread attaches its observer and releases the gate
         gate.wait(timeout=2.0)
         if on_variation_started is not None:
             on_variation_started("Speed Drift (+2.0%)")
@@ -188,47 +188,43 @@ def test_scanner_view_variation_progress_does_not_cancel_worker(
         reconciler=reconciler,
         settings_repo=settings_repo,
     )
-    view.log_requested.connect(logs.append)
-    view._cand_table.item(0, 0).setCheckState(Qt.CheckState.Checked)
-    view._cb_engine_local.setChecked(False)
-    view._cb_engine_shazam.setChecked(True)
+    try:
+        view.log_requested.connect(logs.append)
+        view._cand_table.item(0, 0).setCheckState(Qt.CheckState.Checked)
+        view._cb_engine_local.setChecked(False)
+        view._cb_engine_shazam.setChecked(True)
 
-    class _VariationUiObserver(QObject):
-        def __init__(self, target_view: ScannerView) -> None:
-            super().__init__()
-            self._target_view = target_view
-            self.labels: list[str] = []
+        class _VariationUiObserver(QObject):
+            def __init__(self, target_view: ScannerView) -> None:
+                super().__init__()
+                self._target_view = target_view
+                self.labels: list[str] = []
 
-        @Slot(str, str)
-        def on_var(self, _name: str, _lbl: str) -> None:
-            self.labels.append(self._target_view._status_label.text())
+            @Slot(str, str)
+            def on_var(self, _name: str, _lbl: str) -> None:
+                self.labels.append(self._target_view._status_label.text())
 
-    observer = _VariationUiObserver(view)
-    view.start_scan()
-    assert view._worker is not None
-    view._worker.variation_progress.connect(observer.on_var)
-    gate.set()
+        observer = _VariationUiObserver(view)
+        view.start_scan()
+        assert view._worker is not None
+        view._worker.variation_progress.connect(observer.on_var)
+        gate.set()
 
-    thread = view._worker_thread
-    assert thread is not None
-    if not thread.isFinished():
-        loop = QEventLoop()
-        timer = QTimer()
-        timer.setSingleShot(True)
-        timer.timeout.connect(loop.quit)
-        thread.finished.connect(loop.quit)
-        timer.start(3000)
-        loop.exec()
-        timer.stop()
-    qapp.sendPostedEvents()
-    qapp.processEvents()
+        thread = view._worker_thread
+        assert thread is not None
+        if not thread.isFinished():
+            assert wait_for_signal(thread.finished, timeout_ms=3000) is True
+        qapp.sendPostedEvents()
+        qapp.processEvents()
 
-    assert view._worker_thread is None
-    assert view._btn_start_scan.isEnabled()
-    assert any("Speed Drift (+2.0%)" in s for s in observer.labels), (
-        f"observed={observer.labels}, logs={logs}"
-    )
-    view.shutdown_worker(timeout_ms=2000)
+        assert view._worker_thread is None
+        assert view._btn_start_scan.isEnabled()
+        assert any("Speed Drift (+2.0%)" in s for s in observer.labels), (
+            f"observed={observer.labels}, logs={logs}"
+        )
+    finally:
+        gate.set()
+        view.shutdown_worker(timeout_ms=2000)
 
 
 def test_scanner_view_start_scan_omitted_when_long_without_cloud_permission_and_no_local(
@@ -262,29 +258,30 @@ def test_scanner_view_start_scan_omitted_when_long_without_cloud_permission_and_
         reconciler=reconciler,
         settings_repo=settings_repo,
     )
-    view.log_requested.connect(logs.append)
+    try:
+        view.log_requested.connect(logs.append)
+        view._cand_table.item(0, 0).setCheckState(Qt.CheckState.Checked)
 
-    view._cand_table.item(0, 0).setCheckState(Qt.CheckState.Checked)
+        view.set_scan_mode(ScanMode.LONG)
+        view._cb_allow_cloud_long_scan.setChecked(False)
+        view._cb_engine_local.setChecked(False)
+        view._cb_engine_shazam.setChecked(True)
 
-    view.set_scan_mode(ScanMode.LONG)
-    view._cb_allow_cloud_long_scan.setChecked(False)
-    view._cb_engine_local.setChecked(False)
-    view._cb_engine_shazam.setChecked(True)
+        view.start_scan()
 
-    view.start_scan()
-
-    assert view._worker_thread is None
-    assert any(
-        "Long Scan omitted: Cloud permutations permission is not enabled" in msg
-        for msg in logs
-    )
-    view.shutdown_worker(timeout_ms=2000)
+        assert view._worker_thread is None
+        assert any(
+            "Long Scan omitted: Cloud permutations permission is not enabled" in msg
+            for msg in logs
+        )
+    finally:
+        view.shutdown_worker(timeout_ms=2000)
 
 
-def test_scanner_view_propagates_shared_runner_locator_and_guards_autospec(
+def test_scanner_view_propagates_shared_runner_locator_and_disables_exhausted_adapter(
     qapp: QApplication, tmp_path: Path
 ) -> None:
-    """Verify ScannerView wires shared runner/locator to adapters & synthesizer and enforces strict autospec."""
+    """Verify ScannerView wires shared runner/locator to adapters & synthesizer and hides exhausted cloud engines."""
     cand_repo, cat_repo, autospec_local, reconciler, settings_repo = _create_mock_repos(tmp_path)
     cand_repo.list_candidates.return_value = []
     cat_repo.list_entries.return_value = []
@@ -309,34 +306,32 @@ def test_scanner_view_propagates_shared_runner_locator_and_guards_autospec(
         process_runner=shared_runner,
         binary_locator=shared_locator,
     )
+    try:
+        active = view._get_active_matcher_service()
+        assert isinstance(active, MultiEngineMatcherService)
+        assert shared_locator.bin_dir == injected_bin_dir
+        assert active.synthesizer.runner is shared_runner
+        assert active.synthesizer.locator is shared_locator
 
-    active = view._get_active_matcher_service()
-    assert isinstance(active, MultiEngineMatcherService)
-    assert shared_locator.bin_dir == injected_bin_dir
-    assert active.synthesizer.runner is shared_runner
-    assert active.synthesizer.locator is shared_locator
+        acoustid = next(a for a in active.cloud_adapters if isinstance(a, AcoustIDAdapter))
+        audiotag = next(a for a in active.cloud_adapters if isinstance(a, AudioTagAdapter))
+        assert acoustid._runner is shared_runner
+        assert acoustid._locator is shared_locator
+        assert audiotag._runner is shared_runner
+        assert audiotag._locator is shared_locator
 
-    acoustid = next(a for a in active.cloud_adapters if isinstance(a, AcoustIDAdapter))
-    audiotag = next(a for a in active.cloud_adapters if isinstance(a, AudioTagAdapter))
-    assert acoustid._runner is shared_runner
-    assert acoustid._locator is shared_locator
-    assert audiotag._runner is shared_runner
-    assert audiotag._locator is shared_locator
+        mock_audiotag = create_autospec(AudioTagAdapter, instance=True)
+        mock_audiotag.engine_name = ENGINE_NAME_AUDIOTAG
+        mock_audiotag.is_quota_exhausted = True
 
-    # Strict autospec guard: misspelled cloud adapter attribute fails immediately
-    mock_audiotag = create_autospec(AudioTagAdapter, instance=True)
-    mock_audiotag.engine_name = ENGINE_NAME_AUDIOTAG
-    mock_audiotag.is_quota_exhausted = True
-    with pytest.raises(AttributeError):
-        _ = mock_audiotag.quota_exhausted
+        mock_multi = create_autospec(MultiEngineMatcherService, instance=True)
+        mock_multi.cloud_adapters = (mock_audiotag,)
+        view._multi_matcher = mock_multi
+        view.refresh_credential_status()
+        assert ENGINE_NAME_AUDIOTAG not in view.get_enabled_engines()
+    finally:
+        view.shutdown_worker(timeout_ms=2000)
 
-    mock_multi = create_autospec(MultiEngineMatcherService, instance=True)
-    mock_multi.cloud_adapters = (mock_audiotag,)
-    view._multi_matcher = mock_multi
-    view.refresh_credential_status()
-    assert ENGINE_NAME_AUDIOTAG not in view.get_enabled_engines()
-
-    # Without explicit runner/locator, autospec LocalMatcherService child mocks must NOT be propagated
     view_fallback = ScannerView(
         candidate_repo=cand_repo,
         catalog_repo=cat_repo,
@@ -345,21 +340,21 @@ def test_scanner_view_propagates_shared_runner_locator_and_guards_autospec(
         settings_repo=settings_repo,
         secrets_store=mock_secrets,
     )
-    active_fb = view_fallback._get_active_matcher_service()
-    assert isinstance(active_fb, MultiEngineMatcherService)
-    assert isinstance(active_fb.synthesizer.runner, SilentProcessRunner)
-    assert isinstance(active_fb.synthesizer.locator, BinaryLocator)
-    assert active_fb.synthesizer.runner is not autospec_local.runner
-    assert active_fb.synthesizer.locator is not autospec_local.locator
+    try:
+        active_fb = view_fallback._get_active_matcher_service()
+        assert isinstance(active_fb, MultiEngineMatcherService)
+        assert isinstance(active_fb.synthesizer.runner, SilentProcessRunner)
+        assert isinstance(active_fb.synthesizer.locator, BinaryLocator)
+        assert active_fb.synthesizer.runner is not autospec_local.runner
+        assert active_fb.synthesizer.locator is not autospec_local.locator
+    finally:
+        view_fallback.shutdown_worker(timeout_ms=2000)
 
 
 def test_scanner_view_displays_bare_filename_for_windows_authored_track_on_posix(
     qapp: QApplication, tmp_path: Path
 ) -> None:
     """ScannerView extracts bare filename from Windows backslash paths when rendering matches."""
-    from src.core.config.constants import ENGINE_NAME_AUDFPRINT
-    from src.core.config.models import ScanMatchRecord
-
     cand_repo, cat_repo, matcher_service, reconciler, settings_repo = _create_mock_repos(tmp_path)
     cand = ScanCandidateRecord(
         id=7,
@@ -391,13 +386,15 @@ def test_scanner_view_displays_bare_filename_for_windows_authored_track_on_posix
         reconciler=reconciler,
         settings_repo=settings_repo,
     )
-    view._cand_table.selectRow(0)
-    qapp.processEvents()
+    try:
+        view._cand_table.selectRow(0)
+        qapp.processEvents()
 
-    assert view._matches_table.rowCount() == 1
-    assert view._matches_table.item(0, 1).text() == "win_track.mp3"
-    assert view._matches_table.item(0, 1).toolTip() == r"C:\Users\demo\Music\win_track.mp3"
-    view.shutdown_worker(timeout_ms=2000)
+        assert view._matches_table.rowCount() == 1
+        assert view._matches_table.item(0, 1).text() == "win_track.mp3"
+        assert view._matches_table.item(0, 1).toolTip() == r"C:\Users\demo\Music\win_track.mp3"
+    finally:
+        view.shutdown_worker(timeout_ms=2000)
 
 
 def test_scanner_view_filter_uses_single_group_by_count_and_candidate_completed_skips_disk_walk(
@@ -433,13 +430,11 @@ def test_scanner_view_filter_uses_single_group_by_count_and_candidate_completed_
         settings_repo=settings_repo,
     )
     try:
-        # Table populated from single GROUP BY count dict without per-row match queries
         assert view._cand_table.rowCount() == 2
         assert view._cand_table.item(0, 6).text() == "3"
         assert view._cand_table.item(1, 6).text() == "0"
         cand_repo.get_matches_for_candidate.assert_not_called()
 
-        # Filtering by text also performs zero SQLite queries
         cand_repo.get_match_counts_by_candidate.reset_mock()
         view._apply_candidate_filter("alpha")
         assert view._cand_table.rowCount() == 1
@@ -447,7 +442,6 @@ def test_scanner_view_filter_uses_single_group_by_count_and_candidate_completed_
         cand_repo.get_matches_for_candidate.assert_not_called()
         cand_repo.get_match_counts_by_candidate.assert_not_called()
 
-        # _on_candidate_completed refreshes from SQLite only without invoking reconciler
         reconciler.ingest_paths.reset_mock()
         reconciler.verify_existing_candidates.reset_mock()
         view._on_candidate_completed(object())
@@ -456,57 +450,6 @@ def test_scanner_view_filter_uses_single_group_by_count_and_candidate_completed_
         assert cand_repo.get_match_counts_by_candidate.called
     finally:
         view.shutdown_worker(timeout_ms=2000)
-
-
-def test_candidate_ingest_and_verify_workers_run_off_thread_and_cancel(
-    qapp: QApplication, tmp_path: Path
-) -> None:
-    """Verify CandidateIngestWorker and CandidateVerifyWorker delegate cleanly and support cancellation."""
-    from src.core.matcher.candidate_reconciler import (
-        CandidateIngestionResult,
-        CandidateVerificationResult,
-    )
-    from src.ui.workers.candidate_worker import (
-        CandidateIngestWorker,
-        CandidateVerifyWorker,
-    )
-
-    mock_reconciler = create_autospec(CandidateReconciler, instance=True)
-    ingest_res = CandidateIngestionResult(
-        discovered_files=2,
-        new_candidates=2,
-        updated_candidates=0,
-        total_candidates=2,
-        failed_paths=(),
-    )
-    mock_reconciler.ingest_paths.return_value = ingest_res
-
-    sample = tmp_path / "snippet.mp3"
-    sample.write_bytes(b"MP3")
-
-    worker = CandidateIngestWorker(reconciler=mock_reconciler, paths=(sample,))
-    completed: list[object] = []
-    finished: list[bool] = []
-    worker.ingestion_completed.connect(completed.append)
-    worker.finished.connect(lambda: finished.append(True))
-    worker.run()
-
-    mock_reconciler.ingest_paths.assert_called_once()
-    assert completed == [ingest_res]
-    assert finished == [True]
-
-    verify_res = CandidateVerificationResult(
-        checked_candidates=2,
-        missing_candidates=1,
-        restored_candidates=0,
-        total_candidates=2,
-    )
-    mock_reconciler.verify_existing_candidates.return_value = verify_res
-    v_worker = CandidateVerifyWorker(reconciler=mock_reconciler)
-    v_completed: list[object] = []
-    v_worker.verification_completed.connect(v_completed.append)
-    v_worker.run()
-    assert v_completed == [verify_res]
 
 
 def test_scanner_view_empty_dropzones_shortcuts_and_catalog_service_optional(
@@ -540,13 +483,6 @@ def test_scanner_view_smart_drop_single_type_mixed_prompt_and_queued_during_veri
     qapp: QApplication, tmp_path: Path
 ) -> None:
     """Smart drop auto-routes audio/.pklz, prompts on mixed folders, and queues drops during startup verify."""
-    from unittest.mock import patch
-    from src.core.fingerprinter.catalog_service import CatalogService
-    from src.core.matcher.candidate_reconciler import (
-        CandidateIngestionResult,
-        CandidateVerificationResult,
-    )
-
     cand_repo, cat_repo, matcher_service, reconciler, settings_repo = _create_mock_repos(tmp_path)
     existing = ScanCandidateRecord(
         id=1,
@@ -586,27 +522,28 @@ def test_scanner_view_smart_drop_single_type_mixed_prompt_and_queued_during_veri
         catalog_service=mock_catalog,
     )
     try:
-        # Candidate tooltip shows full resolved file_path
         assert view._cand_table.item(0, 2).toolTip() == str(existing.file_path)
 
-        # Drop audio while startup verification is still running -> queued, not discarded
         audio_file = tmp_path / "queued_drop.wav"
         audio_file.write_bytes(b"RIFF")
+        verify_thread = view._cand_thread
         view.handle_dropped_paths([audio_file])
         verify_gate.set()
 
-        # Wait for verify -> queued ingest to complete
-        for _ in range(40):
-            qapp.processEvents()
-            if reconciler.ingest_paths.called and view._cand_thread is None:
-                break
-            QTimer.singleShot(25, qapp.quit)
-            qapp.exec()
+        # Wait signal-driven for startup verify completion, then queued ingest completion
+        if verify_thread is not None and not verify_thread.isFinished():
+            assert wait_for_signal(verify_thread.finished, timeout_ms=3000) is True
+        qapp.sendPostedEvents()
+        qapp.processEvents()
+        if view._cand_thread is not None and not view._cand_thread.isFinished():
+            assert wait_for_signal(view._cand_thread.finished, timeout_ms=3000) is True
+        wait_for_thread_completion(view, ("_cand_thread",), timeout_ms=3000)
+        qapp.sendPostedEvents()
+        qapp.processEvents()
 
         reconciler.ingest_paths.assert_called_once()
         assert audio_file in reconciler.ingest_paths.call_args[0][0]
 
-        # Mixed folder triggers concise 3-way prompt
         mixed_dir = tmp_path / "mixed"
         mixed_dir.mkdir()
         (mixed_dir / "clip.mp3").write_bytes(b"MP3")
@@ -624,8 +561,6 @@ def test_scanner_view_reload_databases_preserves_check_state_and_auto_checks_new
     qapp: QApplication, tmp_path: Path
 ) -> None:
     """reload_databases preserves user uncheck state while auto-checking newly added paths."""
-    from src.core.config.models import PklzCatalogEntry
-
     cand_repo, cat_repo, matcher_service, reconciler, settings_repo = _create_mock_repos(tmp_path)
     cand_repo.list_candidates.return_value = []
 
@@ -648,7 +583,6 @@ def test_scanner_view_reload_databases_preserves_check_state_and_auto_checks_new
         view._db_availability_cache = {db1: True, db2: True, db_off: False}
         view.reload_databases()
 
-        # Uncheck db1 manually
         parent = view._db_tree.topLevelItem(0)
         assert parent is not None
         for idx in range(parent.childCount()):
@@ -656,7 +590,6 @@ def test_scanner_view_reload_databases_preserves_check_state_and_auto_checks_new
             if Path(child.data(0, Qt.ItemDataRole.UserRole)) == db1:
                 child.setCheckState(0, Qt.CheckState.Unchecked)
 
-        # Reload with newly added db2 -> db1 stays unchecked, db2 is auto-checked, db_off stays unchecked
         cat_repo.list_entries.return_value = [e1, e2, e_off]
         view.reload_databases(auto_check_paths={db2})
 
@@ -672,9 +605,6 @@ def test_scanner_view_export_modal_vs_non_modal_and_clear_actions(
     qapp: QApplication, tmp_path: Path
 ) -> None:
     """_prompt_and_export_report opens Save As dialog while export_report remains non-modal."""
-    from unittest.mock import patch
-    from src.core.config.constants import REPORT_FORMAT_CSV
-
     cand_repo, cat_repo, matcher_service, reconciler, settings_repo = _create_mock_repos(tmp_path)
     cand_repo.list_candidates.return_value = []
     cat_repo.list_entries.return_value = []
@@ -687,20 +617,17 @@ def test_scanner_view_export_modal_vs_non_modal_and_clear_actions(
         settings_repo=settings_repo,
     )
     try:
-        # Cancel Save As dialog -> returns None without writing
         with patch(
             "src.ui.views.scanner_view.QFileDialog.getSaveFileName",
             return_value=("", ""),
         ):
             assert view._prompt_and_export_report(REPORT_FORMAT_CSV) is None
 
-        # Programmatic non-modal export_report with explicit target_path writes directly
         target = tmp_path / "custom.report.v1.csv"
         out = view.export_report(REPORT_FORMAT_CSV, target_path=target)
         assert out == target
         assert target.is_file()
 
-        # Clear Scanned delegates to repository
         cand_repo.delete_scanned_candidates.return_value = 2
         view.clear_scanned_candidates()
         cand_repo.delete_scanned_candidates.assert_called_once()

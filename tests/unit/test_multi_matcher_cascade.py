@@ -1,12 +1,13 @@
-"""Unit tests for MultiEngineMatcherService and cascade orchestrator."""
+"""Unit tests for MultiEngineMatcherService single-candidate cascade orchestration."""
 from __future__ import annotations
 
 import asyncio
 import json
-import threading
 from pathlib import Path
+import threading
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import numpy as np
 import pytest
 
 from src.core.config.constants import (
@@ -40,6 +41,8 @@ from src.core.matcher.multi_matcher import (
     MultiEngineCandidateResult,
     MultiEngineMatcherService,
 )
+from src.core.process.binary_locator import BinaryLocator
+from src.core.process.runner import SilentProcessRunner
 from src.core.synthesizer import AudioVariation, VariationSynthesizerService
 
 
@@ -349,44 +352,6 @@ def test_cloud_error_and_quota_exhaustion_continue_cascade(
     asyncio.run(_run())
 
 
-def test_batch_match_callback_and_cancellation(
-    candidate_repo: CandidateRepository,
-    candidate_record: ScanCandidateRecord,
-) -> None:
-    """Batch orchestration invokes progress callback and respects cooperative cancellation."""
-    async def _run() -> None:
-        mock_shazam = _mock_adapter(ShazamAdapter, ENGINE_NAME_SHAZAM)
-
-        service = MultiEngineMatcherService(
-            candidate_repo=candidate_repo,
-            local_matcher=None,
-            cloud_adapters=(mock_shazam,),
-        )
-
-        options = MatchOptions(enabled_engines=(ENGINE_NAME_SHAZAM,))
-        callback_calls: list[tuple[int, int, int | None]] = []
-
-        results = await service.batch_match(
-            candidates=[candidate_record],
-            options=options,
-            progress_callback=lambda curr, tot, cand, _res: callback_calls.append((curr, tot, cand.id)),
-        )
-
-        assert len(results) == 1
-        assert callback_calls == [(1, 1, candidate_record.id)]
-
-        cancel_token = threading.Event()
-        cancel_token.set()
-        with pytest.raises(RecognitionEngineCancelledError):
-            await service.batch_match(
-                candidates=[candidate_record],
-                options=options,
-                cancel_token=cancel_token,
-            )
-
-    asyncio.run(_run())
-
-
 def test_multi_matcher_aclose_cascades(candidate_repo: CandidateRepository) -> None:
     """aclose delegates to all cloud adapters and ignores individual teardown errors."""
     async def _run() -> None:
@@ -416,8 +381,6 @@ def test_multi_matcher_long_scan_mode(
     tmp_path: Path,
 ) -> None:
     """ScanMode.LONG uses PCM synthesis + outer-DB matching when cloud Long Scan is disabled."""
-    import numpy as np
-
     assert candidate_record.id is not None
 
     async def _run() -> None:
@@ -542,7 +505,7 @@ def test_multi_matcher_long_scan_cloud_allowed_tags_variation(
         saved = candidate_repo.get_matches_for_candidate(candidate_record.id)
         assert len(saved) == 1
         details = json.loads(saved[0].details_json)
-        assert details["variation"] == "Pitch (+1.0 st)"
+        assert details[MATCH_METADATA_VARIATION_KEY] == "Pitch (+1.0 st)"
         assert details["raw_key"] == 1
 
     asyncio.run(_run())
@@ -609,8 +572,6 @@ def test_multi_matcher_both_mode_cascades_to_long_and_empty_variations(
     tmp_path: Path,
 ) -> None:
     """ScanMode.BOTH cascades into local PCM Long scan on miss and records timestamps even with zero variations."""
-    import numpy as np
-
     assert candidate_record.id is not None
 
     async def _run() -> None:
@@ -666,11 +627,12 @@ def test_multi_matcher_both_mode_cascades_to_long_and_empty_variations(
         mock_synth.iterate_ephemeral_variations.assert_not_called()
         assert len(result.matches) == 1
 
-        # Zero variations returned by synthesizer should still complete and mark long_scanned_at
         mock_synth.synthesize_variations_pcm_parallel.return_value = []
         second_file = tmp_path / "empty_var.mp3"
         second_file.write_bytes(b"MP3")
-        second_cand = candidate_repo.upsert_candidate(second_file, "empty_var.mp3", "empty_var.mp3", 3)
+        second_cand = candidate_repo.upsert_candidate(
+            second_file, "empty_var.mp3", "empty_var.mp3", 3
+        )
         assert second_cand.id is not None
 
         empty_res = await service.match_candidate(
@@ -730,25 +692,42 @@ def test_multi_matcher_cancels_mid_long_scan_variation(
     candidate_record: ScanCandidateRecord,
     tmp_path: Path,
 ) -> None:
-    """Cancellation token stops Long Scan before processing next variation."""
+    """Cancellation set during the first variation aborts before processing the second variation."""
     async def _run() -> None:
         mock_synth = MagicMock(spec=VariationSynthesizerService)
-        var_path = tmp_path / "var1.wav"
-        var_path.write_bytes(b"WAV")
+        var1_path = tmp_path / "var1.wav"
+        var2_path = tmp_path / "var2.wav"
+        var1_path.write_bytes(b"WAV1")
+        var2_path.write_bytes(b"WAV2")
         cancel_token = threading.Event()
-        cancel_token.set()
 
         mock_synth.iterate_ephemeral_variations.return_value = iter([
             AudioVariation(
                 candidate_path=candidate_record.file_path,
-                variation_path=var_path,
+                variation_path=var1_path,
+                variation_type="speed_drift",
+                parameter_value=2.0,
+                label="Speed Drift (+2.00%)",
+            ),
+            AudioVariation(
+                candidate_path=candidate_record.file_path,
+                variation_path=var2_path,
                 variation_type="speed_drift",
                 parameter_value=4.0,
                 label="Speed Drift (+4.00%)",
-            )
+            ),
         ])
 
         mock_shazam = _mock_adapter(ShazamAdapter, ENGINE_NAME_SHAZAM)
+
+        async def _identify_then_cancel(
+            _path: Path, cancel_token: threading.Event | None = None
+        ) -> tuple[CloudMatchResult, ...]:
+            assert cancel_token is not None
+            cancel_token.set()
+            return ()
+
+        mock_shazam.identify = AsyncMock(side_effect=_identify_then_cancel)
         service = MultiEngineMatcherService(
             candidate_repo=candidate_repo,
             local_matcher=None,
@@ -756,6 +735,7 @@ def test_multi_matcher_cancels_mid_long_scan_variation(
             synthesizer=mock_synth,
         )
 
+        variations_started: list[str] = []
         with pytest.raises(RecognitionEngineCancelledError):
             await service.match_candidate(
                 candidate_record,
@@ -765,7 +745,11 @@ def test_multi_matcher_cancels_mid_long_scan_variation(
                     enabled_engines=(ENGINE_NAME_SHAZAM,),
                 ),
                 cancel_token=cancel_token,
+                on_variation_started=variations_started.append,
             )
+
+        assert variations_started == ["Speed Drift (+2.00%)"]
+        mock_shazam.identify.assert_awaited_once()
 
     asyncio.run(_run())
 
@@ -779,7 +763,6 @@ def test_multi_matcher_preserves_local_and_cloud_matches_and_variation_tags_acro
     assert candidate_record.id is not None
 
     async def _run() -> None:
-        # Stale row from a previous scan MUST be purged once at start
         candidate_repo.add_match(
             candidate_id=candidate_record.id,
             matched_track="Stale Previous Scan Hit",
@@ -863,7 +846,7 @@ def test_multi_matcher_preserves_local_and_cloud_matches_and_variation_tags_acro
             patch.object(
                 local_matcher,
                 "extract_hashes_from_pcm",
-                return_value=__import__("numpy").array([[10, 1234], [20, 5678]], dtype="int32"),
+                return_value=np.array([[10, 1234], [20, 5678]], dtype=np.int32),
             ),
         ):
             mock_analyzer = MagicMock()
@@ -877,7 +860,6 @@ def test_multi_matcher_preserves_local_and_cloud_matches_and_variation_tags_acro
             mock_ht_cls.return_value = mock_ht
 
             mock_matcher = MagicMock()
-            # Pass 1 (Raw Audio): hit track 0; Pass 2 (Pitch +1.0st): miss; Pass 3 (Speed Drift +2.00%): hit track 1
             mock_matcher.match_hashes.side_effect = [
                 [[0, 8, 10.0, 20]],
                 [],
@@ -896,9 +878,12 @@ def test_multi_matcher_preserves_local_and_cloud_matches_and_variation_tags_acro
             "Drift Local Track",
             "Drift Shazam Track",
         }
-        # Raw pass hits must NOT carry a variation label; Long scan hits (both local and cloud) MUST carry it
-        assert MATCH_METADATA_VARIATION_KEY not in json.loads(by_track["Raw Local Track"].details_json)
-        assert MATCH_METADATA_VARIATION_KEY not in json.loads(by_track["Raw Shazam Track"].details_json)
+        assert MATCH_METADATA_VARIATION_KEY not in json.loads(
+            by_track["Raw Local Track"].details_json
+        )
+        assert MATCH_METADATA_VARIATION_KEY not in json.loads(
+            by_track["Raw Shazam Track"].details_json
+        )
         assert (
             json.loads(by_track["Drift Local Track"].details_json)[MATCH_METADATA_VARIATION_KEY]
             == "Speed Drift (+2.00%)"
@@ -911,19 +896,14 @@ def test_multi_matcher_preserves_local_and_cloud_matches_and_variation_tags_acro
     asyncio.run(_run())
 
 
-def test_multi_matcher_propagates_runner_locator_and_guards_autospec(
+def test_multi_matcher_propagates_runner_and_locator(
     candidate_repo: CandidateRepository,
     tmp_path: Path,
 ) -> None:
-    """Verify MultiEngineMatcherService injects runner/locator and ignores autospec child mocks."""
-    from unittest.mock import create_autospec
-    from src.core.process.binary_locator import BinaryLocator
-    from src.core.process.runner import SilentProcessRunner
-
+    """Verify MultiEngineMatcherService propagates explicit and LocalMatcherService runner/locator."""
     shared_runner = SilentProcessRunner()
     shared_locator = BinaryLocator(bin_dir=tmp_path / "custom_bin")
 
-    # 1. Explicit runner/locator propagate into default VariationSynthesizerService
     svc_explicit = MultiEngineMatcherService(
         candidate_repo=candidate_repo,
         runner=shared_runner,
@@ -932,74 +912,17 @@ def test_multi_matcher_propagates_runner_locator_and_guards_autospec(
     assert svc_explicit.synthesizer.runner is shared_runner
     assert svc_explicit.synthesizer.locator is shared_locator
 
-    # 2. Real LocalMatcherService runner/locator are reused when explicit args are omitted
     real_local = LocalMatcherService(
         candidate_repo=candidate_repo,
         locator=shared_locator,
         runner=shared_runner,
     )
-    assert real_local.runner is shared_runner
-    assert real_local.locator is shared_locator
-
     svc_from_local = MultiEngineMatcherService(
         candidate_repo=candidate_repo,
         local_matcher=real_local,
     )
     assert svc_from_local.synthesizer.runner is shared_runner
     assert svc_from_local.synthesizer.locator is shared_locator
-
-    # 3. Autospec LocalMatcherService child mocks must NOT be used as runner/locator fallbacks
-    autospec_local = create_autospec(LocalMatcherService, instance=True)
-    svc_from_autospec = MultiEngineMatcherService(
-        candidate_repo=candidate_repo,
-        local_matcher=autospec_local,
-    )
-    assert isinstance(svc_from_autospec.synthesizer.runner, SilentProcessRunner)
-    assert isinstance(svc_from_autospec.synthesizer.locator, BinaryLocator)
-    assert svc_from_autospec.synthesizer.runner is not autospec_local.runner
-    assert svc_from_autospec.synthesizer.locator is not autospec_local.locator
-
-
-def test_local_matcher_extract_hashes_refreshes_path_with_pathsep_split(
-    candidate_repo: CandidateRepository,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Verify LocalMatcherService.extract_hashes refreshes ffmpeg dir in PATH using split(os.pathsep)."""
-    import os
-    from src.core.process.binary_locator import BinaryLocator
-    from src.core.process.runner import SilentProcessRunner
-
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    # Path that contains str(bin_dir) as a substring but is NOT an exact PATH entry
-    unrelated_superdir = str(bin_dir) + "_extra"
-    monkeypatch.setenv("PATH", unrelated_superdir)
-
-    locator = BinaryLocator(bin_dir=tmp_path / "empty_initially")
-    local = LocalMatcherService(
-        candidate_repo=candidate_repo,
-        locator=locator,
-        runner=SilentProcessRunner(),
-    )
-
-    # Now update bin_dir and create executable ffmpeg after __init__
-    ffmpeg_bin = bin_dir / "ffmpeg"
-    ffmpeg_bin.write_text("#!/bin/sh\n", encoding="utf-8")
-    ffmpeg_bin.chmod(0o755)
-    locator.bin_dir = bin_dir
-
-    audio = tmp_path / "clip.wav"
-    audio.write_bytes(b"RIFF")
-
-    mock_analyzer = MagicMock()
-    mock_analyzer.wavfile2hashes.return_value = [(1, 2)]
-    with patch("audfprint_analyze.Analyzer", return_value=mock_analyzer):
-        hashes = local.extract_hashes(audio)
-
-    assert len(hashes) == 1
-    path_entries = os.environ.get("PATH", "").split(os.pathsep)
-    assert str(bin_dir.resolve()) in path_entries
 
 
 def test_single_candidate_long_scan_inverts_db_outer_with_pcm(
@@ -1008,8 +931,6 @@ def test_single_candidate_long_scan_inverts_db_outer_with_pcm(
     tmp_path: Path,
 ) -> None:
     """Single-candidate local-only Long Scan loads each .pklz once across all variations (O(D))."""
-    import numpy as np
-
     assert candidate_record.id is not None
 
     db1 = tmp_path / "db1.pklz"
@@ -1052,7 +973,6 @@ def test_single_candidate_long_scan_inverts_db_outer_with_pcm(
             mock_analyzer_cls.return_value = mock_analyzer
 
             mock_matcher = MagicMock()
-            # 3 variations against db1 (all miss), then 3 variations against db2 (2nd hits)
             mock_matcher.match_hashes.side_effect = [
                 [],
                 [],
@@ -1088,201 +1008,5 @@ def test_single_candidate_long_scan_inverts_db_outer_with_pcm(
         assert result.matches[0].matched_track == "Track DB2"
         details = json.loads(result.matches[0].details_json)
         assert details[MATCH_METADATA_VARIATION_KEY] == "Speed Drift (+4.17%)"
-
-    asyncio.run(_run())
-
-
-def test_batch_match_two_phase_both_mode_skips_quick_matched_and_emits_deterministic_callbacks(
-    candidate_repo: CandidateRepository,
-    tmp_path: Path,
-) -> None:
-    """Two-phase ScanMode.BOTH skips Long Scan for Quick-matched candidates and emits explicit callbacks."""
-    import numpy as np
-
-    f1 = tmp_path / "cand_a.mp3"
-    f2 = tmp_path / "cand_b.mp3"
-    f1.write_bytes(b"A")
-    f2.write_bytes(b"B")
-    cand_a = candidate_repo.upsert_candidate(f1, "cand_a.mp3", "cand_a.mp3", 1)
-    cand_b = candidate_repo.upsert_candidate(f2, "cand_b.mp3", "cand_b.mp3", 1)
-    assert cand_a.id is not None and cand_b.id is not None
-
-    # Seed stale matches on both candidates to confirm 0-hit / rescan clears them lazily
-    candidate_repo.add_match(
-        candidate_id=cand_a.id,
-        matched_track="Stale A",
-        matched_database="old.pklz",
-        engine=ENGINE_NAME_AUDFPRINT,
-        aligned_hashes=6,
-        confidence=0.2,
-    )
-    candidate_repo.add_match(
-        candidate_id=cand_b.id,
-        matched_track="Stale B",
-        matched_database="old.pklz",
-        engine=ENGINE_NAME_AUDFPRINT,
-        aligned_hashes=6,
-        confidence=0.2,
-    )
-
-    db1 = tmp_path / "lib1.pklz"
-    db1.write_bytes(b"DB1")
-
-    mock_local = MagicMock(spec=LocalMatcherService)
-    mock_local.extract_hashes_parallel.return_value = [
-        np.array([[1, 100]], dtype=np.int32),
-        np.array([[2, 200]], dtype=np.int32),
-    ]
-    mock_local.extract_hashes_from_pcm.return_value = np.array([[3, 300]], dtype=np.int32)
-
-    quick_hit_a = ScanMatchRecord(
-        candidate_id=cand_a.id,
-        matched_track="Quick Match A",
-        matched_database="lib1.pklz",
-        engine=ENGINE_NAME_AUDFPRINT,
-        aligned_hashes=22,
-        confidence=0.9,
-    )
-    long_hit_b = ScanMatchRecord(
-        candidate_id=cand_b.id,
-        matched_track="Long Match B",
-        matched_database="lib1.pklz",
-        engine=ENGINE_NAME_AUDFPRINT,
-        aligned_hashes=18,
-        confidence=0.85,
-    )
-
-    def _match_batch(query_items, target_databases, options=None, cancel_event=None, **kwargs):
-        # Phase A has 2 items ("0", "1"); Phase B has only cand_b's variation item
-        keys = [item.item_key for item in query_items]
-        if keys == ["0", "1"]:
-            return {"0": [quick_hit_a], "1": []}
-        return {keys[0]: [long_hit_b]}
-
-    mock_local.match_batch_against_databases.side_effect = _match_batch
-
-    mock_synth = MagicMock(spec=VariationSynthesizerService)
-    mock_synth.synthesize_variations_pcm_parallel.return_value = [
-        (b"\x01\x00" * 256, "Speed Drift (+4.17%)")
-    ]
-
-    service = MultiEngineMatcherService(
-        candidate_repo=candidate_repo,
-        local_matcher=mock_local,
-        cloud_adapters=(),
-        synthesizer=mock_synth,
-    )
-
-    engine_finished_events: list[tuple[str, str, str, int]] = []
-    variation_events: list[tuple[str, str]] = []
-    completed_order: list[str] = []
-
-    async def _run() -> None:
-        results = await service.batch_match(
-            candidates=[cand_a, cand_b],
-            options=MatchOptions(
-                target_databases=(db1,),
-                scan_mode=ScanMode.BOTH,
-                allow_cloud_long_scan=False,
-                stop_on_first_match=True,
-                early_stop_threshold=15,
-                enabled_engines=(ENGINE_NAME_AUDFPRINT,),
-            ),
-            on_engine_finished=lambda cand, eng, hits, var_label: engine_finished_events.append(
-                (cand.file_name, eng, var_label, len(hits))
-            ),
-            on_variation_started=lambda cand, var_label: variation_events.append(
-                (cand.file_name, var_label)
-            ),
-            on_candidate_completed=lambda res: completed_order.append(res.candidate_path.name),
-        )
-
-        # Returned list must preserve input order [cand_a, cand_b]
-        assert [r.candidate_path.name for r in results] == ["cand_a.mp3", "cand_b.mp3"]
-        # Phase A completed cand_a first, Phase B completed cand_b second
-        assert completed_order == ["cand_a.mp3", "cand_b.mp3"]
-        # Synthesizer must ONLY have been called for cand_b, never cand_a
-        mock_synth.synthesize_variations_pcm_parallel.assert_called_once()
-        synth_call_kwargs = mock_synth.synthesize_variations_pcm_parallel.call_args.kwargs
-        assert synth_call_kwargs["input_path"] == cand_b.file_path
-        assert variation_events == [("cand_b.mp3", "Speed Drift (+4.17%)")]
-        assert engine_finished_events == [
-            ("cand_a.mp3", ENGINE_NAME_AUDFPRINT, "Raw Audio", 1),
-            ("cand_b.mp3", ENGINE_NAME_AUDFPRINT, "Speed Drift (+4.17%)", 1),
-        ]
-
-        # Stale matches must be replaced by fresh ones
-        assert [m.matched_track for m in candidate_repo.get_matches_for_candidate(cand_a.id)] == [
-            "Quick Match A"
-        ]
-        assert [m.matched_track for m in candidate_repo.get_matches_for_candidate(cand_b.id)] == [
-            "Long Match B"
-        ]
-
-        persisted_a = candidate_repo.get_candidate_by_id(cand_a.id)
-        persisted_b = candidate_repo.get_candidate_by_id(cand_b.id)
-        assert persisted_a is not None and persisted_a.quick_scanned_at is not None
-        assert persisted_a.long_scanned_at is None
-        assert persisted_b is not None and persisted_b.quick_scanned_at is not None
-        assert persisted_b.long_scanned_at is not None
-
-    asyncio.run(_run())
-
-
-def test_batch_match_lazy_clear_preserves_unreached_candidate_matches_on_cancel(
-    candidate_repo: CandidateRepository,
-    tmp_path: Path,
-) -> None:
-    """Cancelling batch_match mid-cloud-cascade never wipes prior SQLite matches of unreached candidates."""
-    f1 = tmp_path / "first.mp3"
-    f2 = tmp_path / "second.mp3"
-    f1.write_bytes(b"1")
-    f2.write_bytes(b"2")
-    cand1 = candidate_repo.upsert_candidate(f1, "first.mp3", "first.mp3", 1)
-    cand2 = candidate_repo.upsert_candidate(f2, "second.mp3", "second.mp3", 1)
-    assert cand1.id is not None and cand2.id is not None
-
-    candidate_repo.add_match(
-        candidate_id=cand1.id,
-        matched_track="Old Hit 1",
-        matched_database="old.pklz",
-        engine=ENGINE_NAME_SHAZAM,
-        confidence=0.9,
-    )
-    candidate_repo.add_match(
-        candidate_id=cand2.id,
-        matched_track="Preserved Hit 2",
-        matched_database="old.pklz",
-        engine=ENGINE_NAME_SHAZAM,
-        confidence=0.9,
-    )
-
-    cancel_token = threading.Event()
-    mock_shazam = _mock_adapter(ShazamAdapter, ENGINE_NAME_SHAZAM)
-
-    async def _identify_then_cancel(_path, cancel_token=None):
-        cancel_token.set()
-        return ()
-
-    mock_shazam.identify = AsyncMock(side_effect=_identify_then_cancel)
-
-    service = MultiEngineMatcherService(
-        candidate_repo=candidate_repo,
-        local_matcher=None,
-        cloud_adapters=(mock_shazam,),
-    )
-
-    async def _run() -> None:
-        with pytest.raises(RecognitionEngineCancelledError):
-            await service.batch_match(
-                candidates=[cand1, cand2],
-                options=MatchOptions(enabled_engines=(ENGINE_NAME_SHAZAM,)),
-                cancel_token=cancel_token,
-            )
-
-        # cand1 entered execution (0-hit rescan cleared stale hit), cand2 was never reached (preserved!)
-        assert candidate_repo.get_matches_for_candidate(cand1.id) == []
-        preserved = candidate_repo.get_matches_for_candidate(cand2.id)
-        assert [m.matched_track for m in preserved] == ["Preserved Hit 2"]
 
     asyncio.run(_run())

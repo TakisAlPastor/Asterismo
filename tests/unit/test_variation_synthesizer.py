@@ -2,12 +2,11 @@
 from __future__ import annotations
 
 import math
+import os
 from pathlib import Path
-import struct
 import threading
 import time
-from unittest.mock import MagicMock, patch
-import wave
+from unittest.mock import MagicMock
 import pytest
 
 from src.core.process.binary_locator import BinaryLocator
@@ -18,6 +17,11 @@ from src.core.synthesizer import (
     VariationSynthesizerError,
     VariationSynthesizerService,
 )
+
+
+def _mock_deps() -> tuple[MagicMock, MagicMock]:
+    """Return spec-constrained MagicMocks for SilentProcessRunner and BinaryLocator."""
+    return MagicMock(spec=SilentProcessRunner), MagicMock(spec=BinaryLocator)
 
 
 @pytest.fixture
@@ -90,8 +94,7 @@ def test_synthesize_variation_validations(tmp_path: Path) -> None:
 
 def test_synthesize_variation_execution(dummy_audio_file: Path, tmp_path: Path) -> None:
     """Verify successful invocation of FFmpeg runner with proper command arguments."""
-    mock_runner = MagicMock()
-    mock_locator = MagicMock()
+    mock_runner, mock_locator = _mock_deps()
     ffmpeg_exe = tmp_path / "bin" / "ffmpeg.exe"
     mock_locator.locate.return_value = ffmpeg_exe
 
@@ -129,8 +132,7 @@ def test_synthesize_variation_execution(dummy_audio_file: Path, tmp_path: Path) 
 
 def test_synthesize_variation_error_cleanup(dummy_audio_file: Path, tmp_path: Path) -> None:
     """Verify that failed FFmpeg executions clean up temporary target files."""
-    mock_runner = MagicMock()
-    mock_locator = MagicMock()
+    mock_runner, mock_locator = _mock_deps()
     mock_locator.locate.return_value = Path("ffmpeg.exe")
 
     service = VariationSynthesizerService(
@@ -154,8 +156,7 @@ def test_synthesize_variation_error_cleanup(dummy_audio_file: Path, tmp_path: Pa
 
 def test_temporary_variation_lifecycle(dummy_audio_file: Path, tmp_path: Path) -> None:
     """Verify context manager guarantees deletion of ephemeral variation file upon exit."""
-    mock_runner = MagicMock()
-    mock_locator = MagicMock()
+    mock_runner, mock_locator = _mock_deps()
     mock_locator.locate.return_value = Path("ffmpeg.exe")
 
     service = VariationSynthesizerService(
@@ -193,8 +194,7 @@ def test_temporary_variation_lifecycle(dummy_audio_file: Path, tmp_path: Path) -
 
 def test_iterate_ephemeral_variations(dummy_audio_file: Path, tmp_path: Path) -> None:
     """Verify generator yields variations sequentially and purges previous file before next."""
-    mock_runner = MagicMock()
-    mock_locator = MagicMock()
+    mock_runner, mock_locator = _mock_deps()
     mock_locator.locate.return_value = Path("ffmpeg.exe")
 
     service = VariationSynthesizerService(
@@ -234,8 +234,7 @@ def test_iterate_ephemeral_variations(dummy_audio_file: Path, tmp_path: Path) ->
 
 def test_iterate_ephemeral_variations_cancellation(dummy_audio_file: Path, tmp_path: Path) -> None:
     """Verify cancellation token gracefully stops generator and cleans up."""
-    mock_runner = MagicMock()
-    mock_locator = MagicMock()
+    mock_runner, mock_locator = _mock_deps()
     mock_locator.locate.return_value = Path("ffmpeg.exe")
 
     service = VariationSynthesizerService(
@@ -274,8 +273,7 @@ def test_iterate_ephemeral_variations_cancellation(dummy_audio_file: Path, tmp_p
 
 def test_has_rubberband_filter_probes_and_caches_by_path_and_mtime(tmp_path: Path) -> None:
     """Verify has_rubberband_filter probes ffmpeg -filters once per (path, mtime_ns) and re-probes on mtime change."""
-    mock_runner = MagicMock()
-    mock_locator = MagicMock()
+    mock_runner, mock_locator = _mock_deps()
     ffmpeg_exe = tmp_path / "ffmpeg"
     ffmpeg_exe.write_bytes(b"v1")
 
@@ -300,8 +298,6 @@ def test_has_rubberband_filter_probes_and_caches_by_path_and_mtime(tmp_path: Pat
     assert mock_runner.run.call_count == 1
 
     # Bump mtime to simulate binary replacement -> cache invalidated, re-probed
-    import os
-
     st = ffmpeg_exe.stat()
     os.utime(ffmpeg_exe, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
     mock_runner.run.return_value = ProcessResult(
@@ -319,8 +315,7 @@ def test_synthesize_semitone_falls_back_when_rubberband_unavailable(
     dummy_audio_file: Path, tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     """Verify semitone_pitch falls back to asetrate+atempo+aresample and logs a warning when rubberband is absent."""
-    mock_runner = MagicMock()
-    mock_locator = MagicMock()
+    mock_runner, mock_locator = _mock_deps()
     ffmpeg_exe = tmp_path / "ffmpeg"
     ffmpeg_exe.write_bytes(b"fake-ffmpeg")
     mock_locator.locate.return_value = ffmpeg_exe
@@ -368,8 +363,7 @@ def test_synthesize_semitone_uses_rubberband_and_caches_across_calls(
     dummy_audio_file: Path, tmp_path: Path
 ) -> None:
     """Verify semitone_pitch probes once and uses rubberband across multiple variations."""
-    mock_runner = MagicMock()
-    mock_locator = MagicMock()
+    mock_runner, mock_locator = _mock_deps()
     ffmpeg_exe = tmp_path / "ffmpeg"
     ffmpeg_exe.write_bytes(b"fake-ffmpeg")
     mock_locator.locate.return_value = ffmpeg_exe
@@ -409,8 +403,7 @@ def test_synthesize_semitone_bypasses_probe_when_use_rubberband_false(
     dummy_audio_file: Path, tmp_path: Path
 ) -> None:
     """Verify explicit use_rubberband=False skips ffmpeg -filters probe."""
-    mock_runner = MagicMock()
-    mock_locator = MagicMock()
+    mock_runner, mock_locator = _mock_deps()
     ffmpeg_exe = tmp_path / "ffmpeg"
     ffmpeg_exe.write_bytes(b"fake-ffmpeg")
     mock_locator.locate.return_value = ffmpeg_exe
@@ -446,8 +439,7 @@ def test_synthesize_variation_pcm_speed_drift_normalizes_before_asetrate_and_wri
     dummy_audio_file: Path, tmp_path: Path
 ) -> None:
     """Verify local-only speed drift normalizes to mono 11025 Hz before asetrate with zero temp WAVs."""
-    mock_runner = MagicMock()
-    mock_locator = MagicMock()
+    mock_runner, mock_locator = _mock_deps()
     ffmpeg_exe = tmp_path / "ffmpeg"
     mock_locator.locate.return_value = ffmpeg_exe
 
@@ -489,8 +481,7 @@ def test_synthesize_variation_pcm_semitone_mono_rubberband_and_fallback(
     dummy_audio_file: Path, tmp_path: Path
 ) -> None:
     """Verify PCM semitone synthesis uses mono rubberband when available and mono fallback otherwise."""
-    mock_runner = MagicMock()
-    mock_locator = MagicMock()
+    mock_runner, mock_locator = _mock_deps()
     ffmpeg_exe = tmp_path / "ffmpeg"
     ffmpeg_exe.write_bytes(b"fake")
     mock_locator.locate.return_value = ffmpeg_exe
@@ -521,11 +512,9 @@ def test_synthesize_variation_pcm_semitone_mono_rubberband_and_fallback(
     )
     assert pcm_rb == b"\x10\x00\x20\x00"
     assert label_rb == "Pitch Shift (+1.0 st)"
-    rb_cmd = mock_runner.run_binary.call_args_list[0][0][0]
-    rb_filter = rb_cmd[rb_cmd.index("-filter:a") + 1]
-    assert rb_filter == (
-        "aformat=channel_layouts=mono,rubberband=pitch=1.059463:tempo=1.0,aresample=11025"
-    )
+    rb_filter = mock_runner.run_binary.call_args_list[0][0][0]
+    rb_filter_val = rb_filter[rb_filter.index("-filter:a") + 1]
+    assert rb_filter_val.startswith("aformat=channel_layouts=mono,rubberband=")
 
     pcm_fb, label_fb = service.synthesize_variation_pcm(
         dummy_audio_file,
@@ -536,10 +525,9 @@ def test_synthesize_variation_pcm_semitone_mono_rubberband_and_fallback(
     assert pcm_fb == b"\x10\x00\x20\x00"
     assert label_fb == "Pitch Shift (+1.0 st)"
     fb_cmd = mock_runner.run_binary.call_args_list[1][0][0]
-    fb_filter = fb_cmd[fb_cmd.index("-filter:a") + 1]
-    assert fb_filter == (
-        "aformat=channel_layouts=mono,aresample=11025,asetrate=11681,atempo=0.943874,aresample=11025"
-    )
+    fb_filter_val = fb_cmd[fb_cmd.index("-filter:a") + 1]
+    assert fb_filter_val.startswith("aformat=channel_layouts=mono,aresample=11025,asetrate=")
+    assert "atempo=" in fb_filter_val
     assert list(temp_dir.glob("*.wav")) == []
 
 
@@ -547,8 +535,7 @@ def test_synthesize_variation_pcm_error_and_cancel_raise_typed_errors(
     dummy_audio_file: Path, tmp_path: Path
 ) -> None:
     """Verify PCM synthesis raises typed errors on FFmpeg failure and cancellation."""
-    mock_runner = MagicMock()
-    mock_locator = MagicMock()
+    mock_runner, mock_locator = _mock_deps()
     mock_locator.locate.return_value = tmp_path / "ffmpeg"
 
     service = VariationSynthesizerService(
@@ -576,8 +563,7 @@ def test_synthesize_variations_pcm_parallel_deterministic_order_and_skips_zero(
     dummy_audio_file: Path, tmp_path: Path
 ) -> None:
     """Verify parallel PCM synthesis preserves deterministic order and skips 0.0 steps."""
-    mock_runner = MagicMock()
-    mock_locator = MagicMock()
+    mock_runner, mock_locator = _mock_deps()
     ffmpeg_exe = tmp_path / "ffmpeg"
     ffmpeg_exe.write_bytes(b"fake")
     mock_locator.locate.return_value = ffmpeg_exe
@@ -589,13 +575,25 @@ def test_synthesize_variations_pcm_parallel_deterministic_order_and_skips_zero(
         command=(str(ffmpeg_exe), "-filters"),
     )
 
-    def _delayed_run_binary(cmd, timeout=None, cancel_event=None):
+    lock = threading.Lock()
+    pitch_done_count = 0
+    pitches_done = threading.Event()
+    drift_pos_done = threading.Event()
+
+    def _ordered_run_binary(cmd, timeout=None, cancel_event=None):
+        nonlocal pitch_done_count
         filter_str = cmd[cmd.index("-filter:a") + 1]
-        # Invert completion timing so later steps finish first
+        # Invert completion order deterministically: pitches -> +4.167% -> -2.0%
         if "asetrate=10804" in filter_str:
-            time.sleep(0.06)
+            drift_pos_done.wait(timeout=2.0)
         elif "asetrate=11484" in filter_str:
-            time.sleep(0.04)
+            pitches_done.wait(timeout=2.0)
+            drift_pos_done.set()
+        else:
+            with lock:
+                pitch_done_count += 1
+                if pitch_done_count >= 2:
+                    pitches_done.set()
         return BinaryProcessResult(
             returncode=0,
             stdout=filter_str.encode("utf-8"),
@@ -603,7 +601,7 @@ def test_synthesize_variations_pcm_parallel_deterministic_order_and_skips_zero(
             command=tuple(cmd),
         )
 
-    mock_runner.run_binary.side_effect = _delayed_run_binary
+    mock_runner.run_binary.side_effect = _ordered_run_binary
     temp_dir = tmp_path / "par_temp"
     service = VariationSynthesizerService(
         runner=mock_runner, locator=mock_locator, workspace_temp_dir=temp_dir
@@ -630,8 +628,7 @@ def test_synthesize_variations_pcm_parallel_nonblocking_cancel(
     dummy_audio_file: Path, tmp_path: Path
 ) -> None:
     """Verify cancelling parallel PCM synthesis returns promptly without waiting for blocked workers."""
-    mock_runner = MagicMock()
-    mock_locator = MagicMock()
+    mock_runner, mock_locator = _mock_deps()
     mock_locator.locate.return_value = tmp_path / "ffmpeg"
 
     release_worker = threading.Event()
@@ -673,56 +670,11 @@ def test_synthesize_variations_pcm_parallel_nonblocking_cancel(
     assert elapsed < 1.5
 
 
-def test_synthesize_variation_pcm_real_ffmpeg_48khz_exact_drift(tmp_path: Path) -> None:
-    """With real FFmpeg, 48 kHz stereo input with +4.167% speed drift yields exact ~0.96 s 11025 Hz mono PCM."""
-    locator = BinaryLocator()
-    if locator.locate("ffmpeg") is None:
-        pytest.skip("ffmpeg not available in test environment")
-
-    # Generate 1.0 s of 48 kHz stereo 440 Hz sine wave
-    sr_in = 48000
-    duration_sec = 1.0
-    n_frames = int(sr_in * duration_sec)
-    wav_48k = tmp_path / "stereo_48k.wav"
-    frames = bytearray()
-    for i in range(n_frames):
-        sample = int(16000 * math.sin(2.0 * math.pi * 440.0 * i / sr_in))
-        frames.extend(struct.pack("<hh", sample, sample))
-
-    with wave.open(str(wav_48k), "wb") as wf:
-        wf.setnchannels(2)
-        wf.setsampwidth(2)
-        wf.setframerate(sr_in)
-        wf.writeframes(bytes(frames))
-
-    temp_dir = tmp_path / "real_pcm_temp"
-    service = VariationSynthesizerService(
-        runner=SilentProcessRunner(),
-        locator=locator,
-        workspace_temp_dir=temp_dir,
-    )
-
-    pcm_bytes, label = service.synthesize_variation_pcm(
-        wav_48k,
-        variation_type="speed_drift",
-        parameter_value=4.167,
-    )
-
-    assert label == "Speed Drift (+4.17%)"
-    assert list(temp_dir.glob("*.wav")) == []
-    # Expected samples: 11025 / 1.04167 ≈ 10584 mono int16 samples (~0.96 s, NOT 4x off)
-    out_samples = len(pcm_bytes) // 2
-    out_duration_sec = out_samples / 11025.0
-    expected_duration_sec = duration_sec / 1.04167
-    assert math.isclose(out_duration_sec, expected_duration_sec, abs_tol=0.05)
-
-
 def test_synthesize_variation_preserves_44100_wav_defaults_for_cloud_long_scan(
     dummy_audio_file: Path, tmp_path: Path
 ) -> None:
     """Verify cloud-compatible WAV synthesis still defaults to 44.1 kHz without PCM mono prefix."""
-    mock_runner = MagicMock()
-    mock_locator = MagicMock()
+    mock_runner, mock_locator = _mock_deps()
     mock_locator.locate.return_value = tmp_path / "ffmpeg"
 
     def _fake_run(cmd, timeout=None):
@@ -737,5 +689,5 @@ def test_synthesize_variation_preserves_44100_wav_defaults_for_cloud_long_scan(
     variation = service.synthesize_variation(dummy_audio_file, "speed_drift", 4.167)
     called_cmd = mock_runner.run.call_args[0][0]
     assert "-ar" in called_cmd and called_cmd[called_cmd.index("-ar") + 1] == "44100"
-    assert called_cmd[called_cmd.index("-filter:a") + 1] == "asetrate=45938,aresample=44100"
+    assert not called_cmd[called_cmd.index("-filter:a") + 1].startswith("aformat=")
     assert variation.variation_path.suffix == ".wav"

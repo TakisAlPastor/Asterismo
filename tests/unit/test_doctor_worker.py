@@ -3,35 +3,30 @@
 from __future__ import annotations
 
 import threading
+import urllib.error
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import create_autospec
 
 import pytest
-from PySide6.QtCore import QCoreApplication, QThread
+from PySide6.QtCore import QThread
+from PySide6.QtWidgets import QApplication
 
 from src.core.process.binary_provisioner import (
     ChecksumMismatchError,
     ProvisioningCancelledError,
 )
+from src.core.process.dependency_doctor import DependencyDoctorService
 from src.ui.workers.doctor_worker import DoctorWorker
 from src.ui.workers.lifecycle import shutdown_qthread
-
-
-@pytest.fixture(scope="module")
-def qt_app() -> QCoreApplication:
-    app = QCoreApplication.instance()
-    if app is None:
-        app = QCoreApplication([])
-    return app
 
 
 class TestDoctorWorkerVerifiedDownload:
     """Tests for DoctorWorker.run_verified_download()."""
 
     def test_run_verified_download_emits_progress_logs_and_completion(
-        self, qt_app: QCoreApplication, tmp_path: Path
+        self, qapp: QApplication, tmp_path: Path
     ) -> None:
-        doctor = MagicMock()
+        doctor = create_autospec(DependencyDoctorService, instance=True)
 
         def fake_provision(**kwargs):
             progress_cb = kwargs.get("progress_callback")
@@ -69,15 +64,16 @@ class TestDoctorWorkerVerifiedDownload:
         assert finished_flag == [True]
 
     def test_run_verified_download_propagates_cancel_event_and_handles_cancellation(
-        self, qt_app: QCoreApplication
+        self, qapp: QApplication
     ) -> None:
-        doctor = MagicMock()
+        doctor = create_autospec(DependencyDoctorService, instance=True)
         started = threading.Event()
+        cancel_observed: list[bool] = []
 
         def fake_provision(**kwargs):
             cancel_event: threading.Event = kwargs["cancel_event"]
             started.set()
-            assert cancel_event.wait(timeout=2.0), "cancel_event was not set"
+            cancel_observed.append(cancel_event.wait(timeout=2.0))
             raise ProvisioningCancelledError("cancelled")
 
         doctor.provision_verified_binaries.side_effect = fake_provision
@@ -97,21 +93,37 @@ class TestDoctorWorkerVerifiedDownload:
             worker.cancel()
         finally:
             stopped = shutdown_qthread(thread, worker, timeout_ms=2000)
-            qt_app.processEvents()
+            qapp.processEvents()
 
         assert stopped is True
+        assert cancel_observed == [True], "cancel_event was not set"
         assert not thread.isRunning()
         assert len(completed) == 1
         assert completed[0][0] is False
         assert "cancel" in completed[0][1].lower()
 
+    @pytest.mark.parametrize(
+        ("exc", "expected_fragment"),
+        [
+            (
+                ChecksumMismatchError("SHA-256 mismatch for ffmpeg.tar.xz"),
+                "SHA-256 mismatch",
+            ),
+            (
+                urllib.error.URLError("connection timed out"),
+                "connection timed out",
+            ),
+        ],
+        ids=["checksum_mismatch", "network_error"],
+    )
     def test_run_verified_download_reports_checksum_or_network_errors(
-        self, qt_app: QCoreApplication
+        self,
+        qapp: QApplication,
+        exc: Exception,
+        expected_fragment: str,
     ) -> None:
-        doctor = MagicMock()
-        doctor.provision_verified_binaries.side_effect = ChecksumMismatchError(
-            "SHA-256 mismatch for ffmpeg.tar.xz"
-        )
+        doctor = create_autospec(DependencyDoctorService, instance=True)
+        doctor.provision_verified_binaries.side_effect = exc
 
         worker = DoctorWorker(doctor)
         completed: list[tuple[bool, str]] = []
@@ -126,6 +138,6 @@ class TestDoctorWorkerVerifiedDownload:
 
         assert len(completed) == 1
         assert completed[0][0] is False
-        assert "SHA-256 mismatch" in completed[0][1]
-        assert any("SHA-256 mismatch" in line for line in logs)
+        assert expected_fragment in completed[0][1]
+        assert any(expected_fragment in line for line in logs)
         assert finished_flag == [True]

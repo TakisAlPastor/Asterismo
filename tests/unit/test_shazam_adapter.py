@@ -3,9 +3,9 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
-import sys
 import threading
 from unittest.mock import AsyncMock, MagicMock, patch
+
 import pytest
 
 from src.core.config.constants import ENGINE_NAME_SHAZAM
@@ -32,7 +32,6 @@ def test_shazam_adapter_implements_protocol() -> None:
     assert adapter.engine_name == ENGINE_NAME_SHAZAM
     assert adapter.is_available is True
 
-    # When no client is injected, adapter is still available
     default_adapter = ShazamAdapter()
     assert default_adapter.is_available is True
 
@@ -107,21 +106,30 @@ def test_shazam_adapter_cancelled(dummy_audio_file: Path) -> None:
 
 
 def test_shazam_adapter_pacing_delay(dummy_audio_file: Path) -> None:
-    """Verify pacing delay is triggered on rapid consecutive requests."""
+    """Verify pacing delay sleeps for the remaining interval on rapid consecutive requests."""
     async def _run() -> None:
         mock_shazam = MagicMock()
         mock_shazam.recognize = AsyncMock(return_value={"matches": []})
 
         adapter = ShazamAdapter(shazam_client=mock_shazam, pacing_delay=0.1)
 
-        with patch("asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
-            # First request sets last_request_time
+        # Call 1 reads 10.0 (no sleep) and records 10.0; Call 2 reads 10.04 (sleeps 0.06) and records 10.1.
+        with (
+            patch(
+                "src.core.matcher.adapters.shazam_adapter.time.monotonic",
+                side_effect=[10.0, 10.0, 10.04, 10.1],
+            ),
+            patch(
+                "src.core.matcher.adapters.shazam_adapter.asyncio.sleep",
+                new_callable=AsyncMock,
+            ) as mock_sleep,
+        ):
             await adapter.identify(dummy_audio_file)
-            mock_sleep.assert_not_called()
+            mock_sleep.assert_not_awaited()
 
-            # Second immediate request triggers sleep
             await adapter.identify(dummy_audio_file)
-            mock_sleep.assert_called_once()
+            mock_sleep.assert_awaited_once()
+            assert mock_sleep.call_args[0][0] == pytest.approx(0.06)
 
     asyncio.run(_run())
 
@@ -131,7 +139,8 @@ def test_shazam_adapter_client_error(dummy_audio_file: Path) -> None:
     async def _run() -> None:
         mock_shazam = MagicMock()
         mock_shazam.recognize = AsyncMock(
-            side_effect=RuntimeError("Connection reset"))
+            side_effect=RuntimeError("Connection reset")
+        )
 
         adapter = ShazamAdapter(shazam_client=mock_shazam, pacing_delay=0.0)
         with pytest.raises(RecognitionEngineError, match="Shazam request failed: Connection reset"):
@@ -151,11 +160,9 @@ def test_shazam_adapter_aclose_lifecycle(dummy_audio_file: Path) -> None:
         await adapter.aclose()
         mock_shazam.close.assert_awaited_once()
 
-        # Idempotency check: second close call should be a no-op
         await adapter.aclose()
         assert mock_shazam.close.await_count == 1
 
-        # Subsequent identify must lazily create a fresh client instead of reusing closed one
         fresh_client = MagicMock()
         fresh_client.recognize = AsyncMock(return_value={"matches": []})
         with patch("shazamio.Shazam", return_value=fresh_client) as mock_shazam_cls:
@@ -174,13 +181,13 @@ def test_shazam_adapter_aclose_handles_exception(dummy_audio_file: Path) -> None
     async def _run() -> None:
         mock_shazam = MagicMock()
         mock_shazam.close = AsyncMock(
-            side_effect=RuntimeError("Teardown failed"))
+            side_effect=RuntimeError("Teardown failed")
+        )
 
         adapter = ShazamAdapter(shazam_client=mock_shazam, pacing_delay=0.0)
         await adapter.aclose()
         mock_shazam.close.assert_awaited_once()
 
-        # Subsequent call should re-initialize cleanly rather than reusing the broken client
         fresh_client = MagicMock()
         fresh_client.recognize = AsyncMock(return_value={"matches": []})
         with patch("shazamio.Shazam", return_value=fresh_client) as mock_shazam_cls:

@@ -6,11 +6,9 @@ import threading
 from unittest.mock import MagicMock
 import pytest
 
-from src.core.config.constants import MEMORY_DB_TARGET
 from src.core.config.models import LibrarySourceType, LibrarySyncResult
 from src.core.database.catalog_repository import CatalogRepository
 from src.core.database.connection import DatabaseManager
-from src.core.database.migrations import ALL_MIGRATIONS, MigrationManager
 from src.core.fingerprinter.builder import (
     FingerprintBuilderError,
     FingerprintBuilderService,
@@ -24,13 +22,29 @@ from src.core.fingerprinter.catalog_service import (
 )
 
 
-@pytest.fixture
-def memory_db() -> DatabaseManager:
-    """Fixture providing initialized database with all schema migrations."""
-    db = DatabaseManager(MEMORY_DB_TARGET)
-    manager = MigrationManager(db, migrations=ALL_MIGRATIONS)
-    manager.apply_all()
-    return db
+def _make_stats(
+    file_path: Path,
+    *,
+    track_count: int = 3,
+    total_hashes: int = 120,
+    sha256_hash: str = "sha_stub",
+    track_names: tuple[str, ...] = ("Track A.mp3", "Track B.mp3"),
+) -> PklzInspectionStats:
+    return PklzInspectionStats(
+        file_path=file_path.resolve(),
+        track_count=track_count,
+        total_hashes=total_hashes,
+        stored_hashes=total_hashes,
+        dropped_hashes=0,
+        dropped_percent=0.0,
+        sample_rate=11025,
+        hashbits=20,
+        bucketsize=100,
+        maxtime=16384,
+        file_size_bytes=file_path.stat().st_size,
+        sha256_hash=sha256_hash,
+        track_names=track_names,
+    )
 
 
 def test_extract_prefix_and_batch() -> None:
@@ -78,34 +92,8 @@ def test_catalog_service_reconciliation_and_summary(memory_db: DatabaseManager, 
     db2.write_bytes(b"PKLZ2")
 
     mock_builder.inspect_pklz.side_effect = [
-        PklzInspectionStats(
-            file_path=db1.resolve(),
-            track_count=10,
-            total_hashes=500,
-            stored_hashes=500,
-            dropped_hashes=0,
-            dropped_percent=0.0,
-            sample_rate=11025,
-            hashbits=20,
-            bucketsize=100,
-            maxtime=16384,
-            file_size_bytes=len(b"PKLZ1"),
-            sha256_hash="hash1",
-        ),
-        PklzInspectionStats(
-            file_path=db2.resolve(),
-            track_count=20,
-            total_hashes=1200,
-            stored_hashes=1200,
-            dropped_hashes=0,
-            dropped_percent=0.0,
-            sample_rate=11025,
-            hashbits=20,
-            bucketsize=100,
-            maxtime=16384,
-            file_size_bytes=len(b"PKLZ2"),
-            sha256_hash="hash2",
-        ),
+        _make_stats(db1, track_count=10, total_hashes=500, sha256_hash="hash1", track_names=()),
+        _make_stats(db2, track_count=20, total_hashes=1200, sha256_hash="hash2", track_names=()),
     ]
 
     service = CatalogService(catalog_repo=repo, builder=mock_builder)
@@ -219,25 +207,6 @@ def test_catalog_service_global_orphan_pruning(memory_db: DatabaseManager, tmp_p
     assert remaining[0].file_path == file1.resolve()
 
 
-def test_catalog_repository_delete_by_paths(memory_db: DatabaseManager, tmp_path: Path) -> None:
-    """Verify batch deletion in CatalogRepository."""
-    repo = CatalogRepository(memory_db)
-    p1 = tmp_path / "f1.pklz"
-    p2 = tmp_path / "f2.pklz"
-    p3 = tmp_path / "f3.pklz"
-
-    repo.upsert_entry(file_path=p1, prefix_label="f1")
-    repo.upsert_entry(file_path=p2, prefix_label="f2")
-    repo.upsert_entry(file_path=p3, prefix_label="f3")
-    assert len(repo.list_entries()) == 3
-
-    deleted = repo.delete_by_paths([p1, p3])
-    assert deleted == 2
-    remaining = repo.list_entries()
-    assert len(remaining) == 1
-    assert remaining[0].file_path == p2.resolve()
-
-
 def test_catalog_service_track_names_cache_hit_skips_disk_unpickle(
     memory_db: DatabaseManager, tmp_path: Path
 ) -> None:
@@ -328,6 +297,27 @@ def test_catalog_service_track_names_cache_miss_loads_from_disk_and_backfills(
             "Song Beta.wav",
         ]
 
+    # Replacing the archive with a different size invalidates cache and reloads from disk
+    old_size = db_file.stat().st_size
+    updated_ht = bare_hash_table.HashTable(hashbits=6, depth=4, maxtime=1024)
+    updated_ht.store("Song Gamma Updated Extended Title.wav", [(1, 2), (3, 4), (5, 6)])
+    updated_ht.store("Song Delta Updated Extended Title.wav", [(7, 8), (9, 10)])
+    updated_ht.store("Song Epsilon Updated Extended Title.wav", [(11, 12)])
+    updated_ht.save(str(db_file))
+    new_size = db_file.stat().st_size
+    assert new_size != old_size
+
+    updated_names = [
+        "Song Gamma Updated Extended Title.wav",
+        "Song Delta Updated Extended Title.wav",
+        "Song Epsilon Updated Extended Title.wav",
+    ]
+    assert service.get_cached_database_track_names(db_file) is None
+    assert service.get_database_track_names(db_file) == updated_names
+    cached_after = repo.get_track_cache(db_file)
+    assert cached_after is not None
+    assert cached_after[1] == updated_names
+
 
 def test_reconcile_and_register_in_catalog_populate_track_cache(
     memory_db: DatabaseManager, tmp_path: Path
@@ -343,18 +333,10 @@ def test_reconcile_and_register_in_catalog_populate_track_cache(
     db1.write_bytes(b"PKLZ_REC")
 
     mock_builder = MagicMock(spec=FingerprintBuilderService)
-    mock_builder.inspect_pklz.return_value = PklzInspectionStats(
-        file_path=db1.resolve(),
+    mock_builder.inspect_pklz.return_value = _make_stats(
+        db1,
         track_count=2,
         total_hashes=50,
-        stored_hashes=50,
-        dropped_hashes=0,
-        dropped_percent=0.0,
-        sample_rate=11025,
-        hashbits=20,
-        bucketsize=100,
-        maxtime=16384,
-        file_size_bytes=db1.stat().st_size,
         sha256_hash="hash_rec",
         track_names=("Rec Track 1.mp3", "Rec Track 2.mp3"),
     )
@@ -374,18 +356,10 @@ def test_reconcile_and_register_in_catalog_populate_track_cache(
         locator=BinaryLocator(),
         catalog_repo=repo,
     )
-    built_stats = PklzInspectionStats(
-        file_path=db2.resolve(),
+    built_stats = _make_stats(
+        db2,
         track_count=2,
         total_hashes=80,
-        stored_hashes=80,
-        dropped_hashes=0,
-        dropped_percent=0.0,
-        sample_rate=11025,
-        hashbits=20,
-        bucketsize=100,
-        maxtime=16384,
-        file_size_bytes=db2.stat().st_size,
         sha256_hash="hash_built",
         track_names=("Built 1.flac", "Built 2.flac"),
     )
@@ -393,31 +367,6 @@ def test_reconcile_and_register_in_catalog_populate_track_cache(
     assert repo.get_track_cache(db2) == (
         db2.stat().st_size,
         ["Built 1.flac", "Built 2.flac"],
-    )
-
-
-def _make_stats(
-    file_path: Path,
-    *,
-    track_count: int = 3,
-    total_hashes: int = 120,
-    sha256_hash: str = "sha_stub",
-    track_names: tuple[str, ...] = ("Track A.mp3", "Track B.mp3"),
-) -> PklzInspectionStats:
-    return PklzInspectionStats(
-        file_path=file_path.resolve(),
-        track_count=track_count,
-        total_hashes=total_hashes,
-        stored_hashes=total_hashes,
-        dropped_hashes=0,
-        dropped_percent=0.0,
-        sample_rate=11025,
-        hashbits=20,
-        bucketsize=100,
-        maxtime=16384,
-        file_size_bytes=file_path.stat().st_size,
-        sha256_hash=sha256_hash,
-        track_names=track_names,
     )
 
 
