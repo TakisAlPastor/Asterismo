@@ -45,7 +45,10 @@ from src.core.matcher.multi_matcher import (
 from src.core.process.binary_locator import BinaryLocator
 from src.core.process.runner import SilentProcessRunner
 from src.ui.views.scanner_view import ScannerView
-from tests.helpers.qt_helpers import wait_for_signal, wait_for_thread_completion
+from tests.helpers.qt_helpers import (
+    wait_for_qthread_finished,
+    wait_for_thread_completion,
+)
 
 
 def _create_mock_repos(tmp_path: Path):
@@ -134,8 +137,7 @@ def test_scanner_view_start_scan_guards(qapp: QApplication, tmp_path: Path) -> N
         thread = view._worker_thread
         assert thread is not None
 
-        if not thread.isFinished():
-            assert wait_for_signal(thread.finished, timeout_ms=3000) is True
+        wait_for_qthread_finished(thread, timeout_ms=3000)
         qapp.sendPostedEvents()
         qapp.processEvents()
 
@@ -212,8 +214,7 @@ def test_scanner_view_variation_progress_does_not_cancel_worker(
 
         thread = view._worker_thread
         assert thread is not None
-        if not thread.isFinished():
-            assert wait_for_signal(thread.finished, timeout_ms=3000) is True
+        wait_for_qthread_finished(thread, timeout_ms=3000)
         qapp.sendPostedEvents()
         qapp.processEvents()
 
@@ -430,6 +431,12 @@ def test_scanner_view_filter_uses_single_group_by_count_and_candidate_completed_
         settings_repo=settings_repo,
     )
     try:
+        # The startup verification runs on a worker thread; let it finish so its late calls on
+        # the mocked reconciler cannot land after the mocks are reset below.
+        wait_for_thread_completion(view, ("_cand_thread",), timeout_ms=3000)
+        qapp.sendPostedEvents()
+        qapp.processEvents()
+
         assert view._cand_table.rowCount() == 2
         assert view._cand_table.item(0, 6).text() == "3"
         assert view._cand_table.item(1, 6).text() == "0"
@@ -531,12 +538,9 @@ def test_scanner_view_smart_drop_single_type_mixed_prompt_and_queued_during_veri
         verify_gate.set()
 
         # Wait signal-driven for startup verify completion, then queued ingest completion
-        if verify_thread is not None and not verify_thread.isFinished():
-            assert wait_for_signal(verify_thread.finished, timeout_ms=3000) is True
+        wait_for_qthread_finished(verify_thread, timeout_ms=3000)
         qapp.sendPostedEvents()
         qapp.processEvents()
-        if view._cand_thread is not None and not view._cand_thread.isFinished():
-            assert wait_for_signal(view._cand_thread.finished, timeout_ms=3000) is True
         wait_for_thread_completion(view, ("_cand_thread",), timeout_ms=3000)
         qapp.sendPostedEvents()
         qapp.processEvents()

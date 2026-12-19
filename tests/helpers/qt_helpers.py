@@ -62,6 +62,22 @@ def wait_for_signal(
     return fired
 
 
+def wait_for_qthread_finished(thread: QThread | None, timeout_ms: int = 5000) -> None:
+    """Pump Qt events until `thread` has finished, tolerating already-finished or deleted threads.
+
+    Unlike connecting to `QThread.finished` after an `isFinished()` check, this cannot miss a
+    signal emitted (or a thread deleted via deleteLater) between the check and the connection.
+    """
+    deadline = time.monotonic() + (timeout_ms / 1000.0)
+    while time.monotonic() < deadline:
+        if thread is None or not shiboken6.isValid(thread) or thread.isFinished():
+            QCoreApplication.processEvents()
+            return
+        QCoreApplication.processEvents()
+        time.sleep(0.005)
+    raise AssertionError(f"QThread did not finish within {timeout_ms}ms")
+
+
 def wait_for_thread_completion(
     owner: object,
     thread_attrs: tuple[str, ...] = ("_worker_thread",),

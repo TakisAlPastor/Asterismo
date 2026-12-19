@@ -145,7 +145,7 @@ def test_ingest_paths_handles_filesystem_root_relative_path(
     assert root_result.discovered_files == 1
     root_cand = repo.get_candidate_by_path(root_audio)
     assert root_cand is not None
-    expected_rel = root_audio.relative_to(fake_root).as_posix()
+    expected_rel = root_audio.relative_to(root_audio.anchor).as_posix()
     assert root_cand.relative_path == expected_rel
     assert not root_cand.relative_path.startswith("/")
 
