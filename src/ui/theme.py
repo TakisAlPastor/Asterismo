@@ -28,6 +28,8 @@ CARD_BORDER_RADIUS: int = 8
 BUTTON_BORDER_RADIUS: int = 6
 INPUT_BORDER_RADIUS: int = 6
 PILL_BORDER_RADIUS: int = 4
+PILL_PADDING_V: int = 2
+PILL_PADDING_H: int = 8
 
 FONT_SIZE_SMALL: int = 11
 FONT_SIZE_BODY: int = 13
@@ -396,7 +398,7 @@ def build_stylesheet(theme: ThemeMode) -> str:
         background-color: {pal.status_ok_bg};
         color: {pal.status_ok_text};
         border-radius: {PILL_BORDER_RADIUS}px;
-        padding: 2px 8px;
+        padding: {PILL_PADDING_V}px {PILL_PADDING_H}px;
         font-size: {FONT_SIZE_SMALL}px;
         font-weight: 600;
     }}
@@ -405,7 +407,7 @@ def build_stylesheet(theme: ThemeMode) -> str:
         background-color: {pal.status_missing_bg};
         color: {pal.status_missing_text};
         border-radius: {PILL_BORDER_RADIUS}px;
-        padding: 2px 8px;
+        padding: {PILL_PADDING_V}px {PILL_PADDING_H}px;
         font-size: {FONT_SIZE_SMALL}px;
         font-weight: 600;
     }}
@@ -414,7 +416,7 @@ def build_stylesheet(theme: ThemeMode) -> str:
         background-color: {pal.status_broken_bg};
         color: {pal.status_broken_text};
         border-radius: {PILL_BORDER_RADIUS}px;
-        padding: 2px 8px;
+        padding: {PILL_PADDING_V}px {PILL_PADDING_H}px;
         font-size: {FONT_SIZE_SMALL}px;
         font-weight: 600;
     }}
@@ -423,7 +425,7 @@ def build_stylesheet(theme: ThemeMode) -> str:
         background-color: {pal.bg_surface_alt};
         color: {pal.text_secondary};
         border-radius: {PILL_BORDER_RADIUS}px;
-        padding: 2px 8px;
+        padding: {PILL_PADDING_V}px {PILL_PADDING_H}px;
         font-size: {FONT_SIZE_SMALL}px;
         font-weight: 600;
     }}
@@ -432,7 +434,7 @@ def build_stylesheet(theme: ThemeMode) -> str:
         background-color: {pal.accent_subtle};
         color: {pal.border_focus};
         border-radius: {PILL_BORDER_RADIUS}px;
-        padding: 2px 8px;
+        padding: {PILL_PADDING_V}px {PILL_PADDING_H}px;
         font-size: {FONT_SIZE_SMALL}px;
         font-weight: 600;
     }}

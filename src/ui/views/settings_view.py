@@ -154,8 +154,12 @@ class SettingsView(QWidget):
         top_layout.addStretch(1)
 
         self._save_status_pill = QLabel("", topbar)
+        self._save_status_pill.setProperty("class", "pill-neutral")
+        self._save_status_pill.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._save_status_pill.setVisible(False)
-        top_layout.addWidget(self._save_status_pill)
+        top_layout.addWidget(
+            self._save_status_pill, alignment=Qt.AlignmentFlag.AlignVCenter
+        )
 
         self._reset_btn = QPushButton(ui_strings.SETTINGS_BTN_RESET, topbar)
         self._reset_btn.clicked.connect(self.reset_defaults)
@@ -349,8 +353,12 @@ class SettingsView(QWidget):
         webhook_action_row.addWidget(self._test_webhook_btn)
 
         self._webhook_feedback_pill = QLabel("", secrets_panel)
+        self._webhook_feedback_pill.setProperty("class", "pill-neutral")
+        self._webhook_feedback_pill.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._webhook_feedback_pill.setVisible(False)
-        webhook_action_row.addWidget(self._webhook_feedback_pill)
+        webhook_action_row.addWidget(
+            self._webhook_feedback_pill, alignment=Qt.AlignmentFlag.AlignVCenter
+        )
         webhook_action_row.addStretch(1)
 
         self._secrets_grid.addLayout(webhook_action_row, 3, 2, 1, 2)
@@ -415,7 +423,7 @@ class SettingsView(QWidget):
         status_pill = QLabel(ui_strings.SETTINGS_CREDENTIAL_NOT_SET, parent)
         status_pill.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._set_pill_class(status_pill, "pill-neutral")
-        grid.addWidget(status_pill, row, 1)
+        grid.addWidget(status_pill, row, 1, alignment=Qt.AlignmentFlag.AlignVCenter)
 
         edit = QLineEdit(parent)
         edit.setEchoMode(QLineEdit.EchoMode.Password)
@@ -450,6 +458,7 @@ class SettingsView(QWidget):
         label.setProperty("class", pill_class)
         label.style().unpolish(label)
         label.style().polish(label)
+        label.updateGeometry()
 
     def _connect_dirty_tracking_signals(self) -> None:
         """Connect change signals from all editable form controls to dirty-state evaluation."""
