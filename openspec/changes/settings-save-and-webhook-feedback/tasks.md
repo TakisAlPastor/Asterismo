@@ -9,8 +9,8 @@
 
 ## 1. Constants, Centralized Strings, and Secret-Safe Webhook Redaction *(Session 1 — Same chat as Group 2)*
 
-- [ ] 1.1 Add `SETTINGS_SAVED_FEEDBACK_DURATION_MS = 3500` to `src/core/config/constants.py` and centralize all new and existing hardcoded `SettingsView` labels, tooltips, buttons, feedback pill copy (`Unsaved changes`, `Settings saved`, `Save failed`, `Configured`, `Not set`, `Testing...`, `Webhook verified`, `Webhook failed`, empty-URL warning), and log templates in `src/ui/strings.py`; verify with `pytest tests/unit/test_config_and_secrets.py`.
-- [ ] 1.2 (TDD) Write failing unit tests in `tests/unit/test_discord_webhook.py` for `redact_webhook_url(...)` and secret-redacted `DiscordWebhookService` error messages (covering raw webhook URLs embedded in `httpx.RequestError`, HTTP 4xx/5xx error responses, and Discord webhook URL regex patterns), then implement `redact_webhook_url` and error sanitization in `src/core/notifications/discord_webhook.py` and verify `pytest tests/unit/test_discord_webhook.py` passes.
+- [x] 1.1 Add `SETTINGS_SAVED_FEEDBACK_DURATION_MS = 3500` to `src/core/config/constants.py` and centralize all new and existing hardcoded `SettingsView` labels, tooltips, buttons, feedback pill copy (`Unsaved changes`, `Settings saved`, `Save failed`, `Configured`, `Not set`, `Testing...`, `Webhook verified`, `Webhook failed`, empty-URL warning), and log templates in `src/ui/strings.py`; verify with `pytest tests/unit/test_config_and_secrets.py`.
+- [x] 1.2 (TDD) Write failing unit tests in `tests/unit/test_discord_webhook.py` for `redact_webhook_url(...)` and secret-redacted `DiscordWebhookService` error messages (covering raw webhook URLs embedded in `httpx.RequestError`, HTTP 4xx/5xx error responses, and Discord webhook URL regex patterns), then implement `redact_webhook_url` and error sanitization in `src/core/notifications/discord_webhook.py` and verify `pytest tests/unit/test_discord_webhook.py` passes.
 
 ## 2. Non-Blocking WebhookTestWorker with Cooperative Cancellation *(Session 1 — Continue in same chat as Group 1)*
 

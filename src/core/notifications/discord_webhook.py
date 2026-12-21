@@ -5,6 +5,7 @@ import asyncio
 from datetime import datetime, timezone
 import json
 import logging
+import re
 import time
 from typing import Any, Mapping
 
@@ -18,10 +19,27 @@ from src.core.config.constants import (
     DISCORD_MAX_RETRIES,
     DISCORD_MAX_RETRY_AFTER_SEC,
     DISCORD_MIN_DISPATCH_INTERVAL_SEC,
+    REDACTED_SECRET_PLACEHOLDER,
 )
 from src.core.config.models import ScanMatchRecord
 
 logger = logging.getLogger(__name__)
+
+_DISCORD_WEBHOOK_URL_PATTERN = re.compile(
+    r"https?://[^\s'\"<>)}\]]*discord(?:app)?\.com/api/webhooks/[^\s'\"<>)}\]]+",
+    re.IGNORECASE,
+)
+
+
+def redact_webhook_url(text: str, webhook_url: str = "") -> str:
+    """Scrub exact webhook URLs and Discord webhook URL patterns from diagnostic text."""
+    if not text:
+        return ""
+    sanitized = text
+    cleaned_url = webhook_url.strip()
+    if cleaned_url:
+        sanitized = sanitized.replace(cleaned_url, REDACTED_SECRET_PLACEHOLDER)
+    return _DISCORD_WEBHOOK_URL_PATTERN.sub(REDACTED_SECRET_PLACEHOLDER, sanitized)
 
 
 class DiscordWebhookError(Exception):
@@ -105,8 +123,9 @@ class DiscordWebhookService:
                         resp = await client.post(url, json=payload)
                     except httpx.RequestError as exc:
                         if attempts >= DISCORD_MAX_RETRIES:
+                            safe_error = redact_webhook_url(str(exc), url)
                             raise DiscordWebhookError(
-                                f"Discord webhook network failure after {attempts} attempts: {exc}"
+                                f"Discord webhook network failure after {attempts} attempts: {safe_error}"
                             ) from exc
                         await asyncio.sleep(1.0 * attempts)
                         continue
@@ -136,8 +155,9 @@ class DiscordWebhookService:
                         continue
 
                     if resp.is_error:
+                        safe_body = redact_webhook_url(resp.text, url)
                         raise DiscordWebhookError(
-                            f"Discord webhook returned error HTTP {resp.status_code}: {resp.text}"
+                            f"Discord webhook returned error HTTP {resp.status_code}: {safe_body}"
                         )
 
                     self._last_dispatch_time = time.monotonic()
@@ -217,7 +237,10 @@ class DiscordWebhookService:
             await self._post_with_retry(payload)
             return True
         except DiscordWebhookError as exc:
-            logger.warning("Failed to send Discord match alert: %s", exc)
+            logger.warning(
+                "Failed to send Discord match alert: %s",
+                redact_webhook_url(str(exc), self._webhook_url),
+            )
             return False
 
     async def send_test_notification(self, custom_url: str | None = None) -> tuple[bool, str]:

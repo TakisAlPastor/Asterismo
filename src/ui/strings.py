@@ -304,12 +304,40 @@ CATALOG_DROP_UNSUPPORTED_FMT = "Ignored {count} non-.pklz item(s) dropped onto D
 SETTINGS_TITLE = "Settings"
 SETTINGS_SECTION_GENERAL = "Appearance & Scan Defaults"
 SETTINGS_SECTION_PATHS = "Storage & Output Locations"
+SETTINGS_SECTION_LONG_SCAN = "Long Scan Acoustic Variations"
 SETTINGS_SECTION_SECRETS = "Cloud Recognition & Notifications"
 SETTINGS_SECTION_DIAGNOSTICS = "External Binaries"
+
+SETTINGS_LABEL_THEME = "Interface Theme"
+SETTINGS_LABEL_SCAN_MODE = "Default Scan Mode"
+SETTINGS_LABEL_MAX_DOWNLOADS = "Max Concurrent Downloads"
+SETTINGS_LABEL_FP_WORKERS = "Fingerprint Workers"
+
 SETTINGS_PATH_BUILTIN_DB = "Built-in Library (.pklz):"
 SETTINGS_PATH_ARCHIVE = "Harvested Audio Archive:"
 SETTINGS_PATH_OUTPUT = "Default Export Folder:"
 SETTINGS_PATH_LOGS = "Application Logs:"
+SETTINGS_DIALOG_SELECT_DIR = "Select Directory"
+
+SETTINGS_LONG_SCAN_DESC = (
+    "Configure pitch shifts (semitones) and coupled analog speed drift "
+    "percentages applied during Long Scan."
+)
+SETTINGS_LABEL_SEMITONES = "Semitone Shifts"
+SETTINGS_SEMITONES_PLACEHOLDER = "-2.0, -1.0, -0.5, 0.5, 1.0, 2.0"
+SETTINGS_SEMITONES_TOOLTIP = (
+    "Semitone offsets for independent pitch shifts (rubberband/atempo)."
+)
+SETTINGS_LABEL_SPEED_DRIFTS = "Speed Drift (%)"
+SETTINGS_SPEED_DRIFTS_PLACEHOLDER = "-4.0, -2.0, 2.0, 4.167"
+SETTINGS_SPEED_DRIFTS_TOOLTIP = (
+    "Coupled speed drift percentages (asetrate/aresample, e.g. -4.0, -2.0, 2.0, 4.167)."
+)
+
+SETTINGS_LABEL_ACOUSTID = "AcoustID API Key"
+SETTINGS_LABEL_AUDIOTAG = "AudioTag API Key"
+SETTINGS_LABEL_DISCORD_WEBHOOK = "Discord Webhook URL"
+
 SETTINGS_BTN_SAVE = "Save Settings"
 SETTINGS_BTN_RESET = "Reset to Defaults"
 SETTINGS_BTN_BROWSE = "Browse..."
@@ -317,7 +345,26 @@ SETTINGS_BTN_OPEN = "Open"
 SETTINGS_BTN_SHOW = "Show"
 SETTINGS_BTN_HIDE = "Hide"
 SETTINGS_BTN_TEST_WEBHOOK = "Test Webhook"
+SETTINGS_BTN_TESTING_WEBHOOK = "Testing..."
 SETTINGS_BTN_OPEN_DOCTOR = "Open Dependency Doctor"
+
+SETTINGS_STATUS_UNSAVED = "Unsaved changes"
+SETTINGS_STATUS_SAVED = "Settings saved"
+SETTINGS_STATUS_SAVE_FAILED = "Save failed"
+SETTINGS_CREDENTIAL_CONFIGURED = "Configured"
+SETTINGS_CREDENTIAL_NOT_SET = "Not set"
+SETTINGS_WEBHOOK_VERIFIED = "Webhook verified"
+SETTINGS_WEBHOOK_FAILED = "Webhook failed"
+SETTINGS_WEBHOOK_EMPTY_WARNING = "Enter a webhook URL first"
+
+SETTINGS_LOG_SAVED = "Application settings and secret credentials saved successfully."
+SETTINGS_LOG_SAVE_FAILED_FMT = "Failed to save settings: {error}"
+SETTINGS_LOG_WEBHOOK_EMPTY = "[!] Discord Webhook URL is empty."
+SETTINGS_LOG_WEBHOOK_SUCCESS_FMT = "[+] Discord Webhook Test: {message}"
+SETTINGS_LOG_WEBHOOK_FAILED_FMT = "[!] Discord Webhook Test Failed: {message}"
+SETTINGS_LOG_WEBHOOK_ERROR_FMT = "[!] Discord Webhook Test Error: {message}"
+SETTINGS_LOG_DOCTOR_UNAVAILABLE = "Dependency Doctor service is unavailable."
+
 SETTINGS_DIAG_DESCRIPTION = (
     "Inspect and download external binary dependencies "
     "(FFmpeg, FFprobe, Chromaprint fpcalc) with SHA-256 verification."
