@@ -42,12 +42,11 @@ See `proposal.md` for motivation and scope. Current codebase state shaping this 
 ### 3. Operate-Mode Layout & Visual Parity (`/impeccable` + `DESIGN.md`)
 - **Choice**:
   - **Topbar**: `[ Settings ] <stretch> [ _save_status_pill ] [ Reset to Defaults ] [ Save Settings (primary) ]`.
-  - **Cloud Recognition & Notifications (`sec_grid`)**: 4 aligned columns across rows 0–2:
+  - **Cloud Recognition & Notifications (`_secrets_grid`)**: 3 aligned columns (`setColumnStretch(2, 1)`) with flush right edges across rows 0–2:
     - Col 0: Field label (`AcoustID API Key`, `AudioTag API Key`, `Discord Webhook URL`)
     - Col 1: Persisted status pill (`Configured` / `Not set`), aligned vertically for rapid scanning
-    - Col 2 (`setColumnStretch(2, 1)`): Password-masked `QLineEdit` (uniform width across all 3 rows)
-    - Col 3: `Show` / `Hide` button (aligned vertically across all 3 rows)
-  - **Dedicated Webhook Test Row (Row 3, spanning Cols 2–3)**: horizontal row containing `[ Test Webhook ]`, `[ _webhook_feedback_pill ]`, and `<stretch>`. Keeps the URL input uncramped at minimum window width (`1120x740`), avoids nested bordered cards (Flat Separation Rule), and ensures disabled `Testing...` drops primary accent to neutral disabled styling (Accent Drop Rule).
+    - Col 2: Password-masked `QLineEdit` with an inline trailing SVG eye/eye-off visibility toggle action (`QLineEdit.ActionPosition.TrailingPosition`, retinted via `SettingsView.apply_theme()`); Row 2 pairs the Discord URL `QLineEdit` horizontally with `[ Test Webhook ]` on the right so all three rows align flush to the right edge.
+  - **Inline Webhook Feedback Row (Row 3, Col 2)**: `_webhook_feedback_pill` sits directly below the Discord URL field (collapsed to zero height when hidden), keeping the URL input uncramped at minimum window width (`1120x740`), avoiding nested bordered cards (Flat Separation Rule), and dropping primary accent to neutral disabled styling when `Testing...` is active (Accent Drop Rule).
   - Add `_set_pill_class(label: QLabel, pill_class: str)` calling `unpolish`/`polish` (matching `ScannerView._set_pill_class`) so dynamic class transitions repaint cleanly in both Light and Dark themes.
   - Move all new and existing hardcoded `SettingsView` labels, tooltips, buttons, and log templates to `src/ui/strings.py`.
 

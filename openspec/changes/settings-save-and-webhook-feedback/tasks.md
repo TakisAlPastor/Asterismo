@@ -28,7 +28,7 @@
 
 ## 5. Full Suite Verification and Light/Dark Visual Parity Check *(Session 2 — Same chat as Group 4, or lightweight new chat if context is heavy)*
 
-- [ ] 5.1 Run the full test suite (`pytest`) and verify all unit and integration tests pass with zero regressions.
+- [x] 5.1 Run the full test suite (`pytest`) and verify all unit and integration tests pass with zero regressions.
 - [ ] 5.2 Manual visual verification (`/impeccable` Light & Dark parity): launch Asterismo in both Dark and Light themes at minimum window size (`1120x740`), edit/revert/reset/save Settings (confirming topbar `Unsaved changes` -> `Settings saved` auto-clear after ~3.5s, `QStatusBar` confirmation, and immediate `ScannerView` credential badge sync), verify aligned `Configured` / `Not set` pills in Cloud Recognition & Notifications without nested cards or horizontal overflow, and run `Test Webhook` against empty, invalid, and valid URLs confirming non-blocking UI, neutral disabled `Testing...` button state, and secret-free tooltips and logs.
 
 ## Workflow follow-up

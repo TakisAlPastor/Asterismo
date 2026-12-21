@@ -7,7 +7,7 @@ from dataclasses import dataclass, replace
 import hashlib
 from pathlib import Path
 from PySide6.QtCore import Qt, QThread, QTimer, QUrl, Signal, Slot
-from PySide6.QtGui import QDesktopServices
+from PySide6.QtGui import QAction, QDesktopServices
 from PySide6.QtWidgets import (
     QComboBox,
     QFileDialog,
@@ -45,9 +45,12 @@ from src.core.notifications import DiscordWebhookService
 from src.core.notifications.discord_webhook import redact_webhook_url
 from src.core.process.dependency_doctor import DependencyDoctorService
 from src.ui import strings as ui_strings
+from src.ui.icons import get_icon
 from src.ui.theme import (
     LAYOUT_MARGIN_STD,
+    LAYOUT_SPACING_SMALL,
     LAYOUT_SPACING_STD,
+    get_palette,
 )
 from src.ui.workers import WebhookTestWorker
 from src.ui.workers.lifecycle import (
@@ -126,6 +129,8 @@ class SettingsView(QWidget):
         self._webhook_worker: WebhookTestWorker | None = None
         self._active_webhook_url: str = ""
         self._shutting_down: bool = False
+        self._active_theme: ThemeMode = ThemeMode.DARK
+        self._secret_visibility_controls: list[tuple[QLineEdit, QAction]] = []
 
         self._saved_feedback_timer = QTimer(self)
         self._saved_feedback_timer.setSingleShot(True)
@@ -335,33 +340,30 @@ class SettingsView(QWidget):
         self._audiotag_edit, self._audiotag_status_pill = self._create_secret_row(
             ui_strings.SETTINGS_LABEL_AUDIOTAG, 1, self._secrets_grid, secrets_panel
         )
-        self._discord_edit, self._discord_status_pill = self._create_secret_row(
-            ui_strings.SETTINGS_LABEL_DISCORD_WEBHOOK,
-            2,
-            self._secrets_grid,
-            secrets_panel,
-        )
-
-        webhook_action_row = QHBoxLayout()
-        webhook_action_row.setContentsMargins(0, 2, 0, 0)
-        webhook_action_row.setSpacing(LAYOUT_SPACING_STD)
 
         self._test_webhook_btn = QPushButton(
             ui_strings.SETTINGS_BTN_TEST_WEBHOOK, secrets_panel
         )
         self._test_webhook_btn.clicked.connect(self.test_discord_webhook)
-        webhook_action_row.addWidget(self._test_webhook_btn)
+
+        self._discord_edit, self._discord_status_pill = self._create_secret_row(
+            ui_strings.SETTINGS_LABEL_DISCORD_WEBHOOK,
+            2,
+            self._secrets_grid,
+            secrets_panel,
+            trailing_button=self._test_webhook_btn,
+        )
 
         self._webhook_feedback_pill = QLabel("", secrets_panel)
         self._webhook_feedback_pill.setProperty("class", "pill-neutral")
         self._webhook_feedback_pill.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._webhook_feedback_pill.setVisible(False)
-        webhook_action_row.addWidget(
-            self._webhook_feedback_pill, alignment=Qt.AlignmentFlag.AlignVCenter
+        self._secrets_grid.addWidget(
+            self._webhook_feedback_pill,
+            3,
+            2,
+            alignment=Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
         )
-        webhook_action_row.addStretch(1)
-
-        self._secrets_grid.addLayout(webhook_action_row, 3, 2, 1, 2)
 
         secrets_layout.addLayout(self._secrets_grid)
         container_layout.addWidget(secrets_panel)
@@ -416,7 +418,12 @@ class SettingsView(QWidget):
         return edit
 
     def _create_secret_row(
-        self, label_text: str, row: int, grid: QGridLayout, parent: QWidget
+        self,
+        label_text: str,
+        row: int,
+        grid: QGridLayout,
+        parent: QWidget,
+        trailing_button: QPushButton | None = None,
     ) -> tuple[QLineEdit, QLabel]:
         grid.addWidget(QLabel(label_text, parent), row, 0)
 
@@ -427,12 +434,39 @@ class SettingsView(QWidget):
 
         edit = QLineEdit(parent)
         edit.setEchoMode(QLineEdit.EchoMode.Password)
-        grid.addWidget(edit, row, 2)
 
-        toggle_btn = QPushButton(ui_strings.SETTINGS_BTN_SHOW, parent)
-        toggle_btn.clicked.connect(lambda: self._toggle_echo(edit, toggle_btn))
-        grid.addWidget(toggle_btn, row, 3)
+        pal = get_palette(self._active_theme)
+        toggle_action = edit.addAction(
+            get_icon("eye", pal.text_secondary, 15),
+            QLineEdit.ActionPosition.TrailingPosition,
+        )
+        toggle_action.setToolTip(ui_strings.SETTINGS_BTN_SHOW)
+        toggle_action.triggered.connect(
+            lambda _checked=False, e=edit, a=toggle_action: self._toggle_echo(e, a)
+        )
+        self._secret_visibility_controls.append((edit, toggle_action))
+
+        if trailing_button is not None:
+            row_layout = QHBoxLayout()
+            row_layout.setContentsMargins(0, 0, 0, 0)
+            row_layout.setSpacing(LAYOUT_SPACING_SMALL)
+            row_layout.addWidget(edit, stretch=1)
+            row_layout.addWidget(trailing_button)
+            grid.addLayout(row_layout, row, 2)
+        else:
+            grid.addWidget(edit, row, 2)
+
         return edit, status_pill
+
+    def apply_theme(self, theme: ThemeMode) -> None:
+        """Retint inline SVG visibility icons to match the active Light or Dark palette."""
+        self._active_theme = theme
+        pal = get_palette(theme)
+        for edit, action in self._secret_visibility_controls:
+            icon_name = (
+                "eye" if edit.echoMode() == QLineEdit.EchoMode.Password else "eye_off"
+            )
+            action.setIcon(get_icon(icon_name, pal.text_secondary, 15))
 
     def _refresh_credential_pills(self, secrets: SecretCredentials) -> None:
         """Update persisted per-credential status pills without exposing secret values."""
@@ -561,13 +595,16 @@ class SettingsView(QWidget):
             pass
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
 
-    def _toggle_echo(self, edit: QLineEdit, button: QPushButton) -> None:
+    def _toggle_echo(self, edit: QLineEdit, action: QAction) -> None:
+        pal = get_palette(self._active_theme)
         if edit.echoMode() == QLineEdit.EchoMode.Password:
             edit.setEchoMode(QLineEdit.EchoMode.Normal)
-            button.setText(ui_strings.SETTINGS_BTN_HIDE)
+            action.setIcon(get_icon("eye_off", pal.text_secondary, 15))
+            action.setToolTip(ui_strings.SETTINGS_BTN_HIDE)
         else:
             edit.setEchoMode(QLineEdit.EchoMode.Password)
-            button.setText(ui_strings.SETTINGS_BTN_SHOW)
+            action.setIcon(get_icon("eye", pal.text_secondary, 15))
+            action.setToolTip(ui_strings.SETTINGS_BTN_SHOW)
 
     @Slot()
     def test_discord_webhook(self) -> None:
@@ -730,6 +767,7 @@ class SettingsView(QWidget):
 
         self._saved_feedback_timer.stop()
         self._saved_snapshot = self._capture_form_snapshot()
+        self.apply_theme(settings.theme)
         self._refresh_credential_pills(secrets)
         self._save_status_pill.setVisible(False)
 

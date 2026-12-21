@@ -9,7 +9,7 @@ import time
 from unittest.mock import MagicMock, patch
 
 from PySide6.QtCore import QUrl
-from PySide6.QtWidgets import QApplication, QLabel, QPushButton
+from PySide6.QtWidgets import QApplication, QLabel, QLineEdit, QPushButton
 
 from src.core.config.constants import (
     REDACTED_SECRET_PLACEHOLDER,
@@ -443,42 +443,56 @@ def test_settings_view_credential_pills_update_only_on_save_not_while_typing(
     assert view._audiotag_status_pill.property("class") == "pill-neutral"
 
 
-def test_settings_view_credentials_grid_uses_aligned_four_column_layout_and_dedicated_test_row(
+def test_settings_view_credentials_grid_uses_inline_eye_actions_and_right_aligned_webhook_test(
     qapp: QApplication,
     memory_db: DatabaseManager,
     tmp_path: Path,
 ) -> None:
-    """Cloud Recognition & Notifications uses 4 aligned columns and a dedicated Row 3 for Test Webhook."""
+    """Cloud Recognition & Notifications uses inline eye toggle actions, Test Webhook beside Discord URL, and feedback pill below."""
     view, _, _ = _make_settings_view(memory_db, tmp_path)
 
     grid = view._secrets_grid
     assert grid.columnStretch(2) == 1
 
-    # Rows 0..2: Label (col 0) | Status Pill (col 1) | QLineEdit (col 2) | Show/Hide (col 3)
-    expected_rows = [
-        (view._acoustid_status_pill, view._acoustid_edit),
-        (view._audiotag_status_pill, view._audiotag_edit),
-        (view._discord_status_pill, view._discord_edit),
-    ]
-    for row_idx, (pill, edit) in enumerate(expected_rows):
+    # Rows 0..1: Label (col 0) | Status Pill (col 1) | QLineEdit with trailing eye action (col 2)
+    for row_idx, (pill, edit) in enumerate(
+        (
+            (view._acoustid_status_pill, view._acoustid_edit),
+            (view._audiotag_status_pill, view._audiotag_edit),
+        )
+    ):
         assert grid.itemAtPosition(row_idx, 1).widget() is pill
         assert grid.itemAtPosition(row_idx, 2).widget() is edit
-        toggle_btn = grid.itemAtPosition(row_idx, 3).widget()
-        assert isinstance(toggle_btn, QPushButton)
-        assert toggle_btn.text() == ui_strings.SETTINGS_BTN_SHOW
+        actions = edit.actions()
+        assert len(actions) == 1
+        assert actions[0].toolTip() == ui_strings.SETTINGS_BTN_SHOW
+        assert edit.echoMode() == QLineEdit.EchoMode.Password
+        actions[0].trigger()
+        assert edit.echoMode() == QLineEdit.EchoMode.Normal
+        assert actions[0].toolTip() == ui_strings.SETTINGS_BTN_HIDE
+        actions[0].trigger()
+        assert edit.echoMode() == QLineEdit.EchoMode.Password
 
-    # Row 3 spans cols 2-3 with Test Webhook button and inline feedback pill
-    row3_item = grid.itemAtPosition(3, 2)
-    assert row3_item is not None
-    row3_layout = row3_item.layout()
-    assert row3_layout is not None
-    row3_widgets = [
-        row3_layout.itemAt(i).widget()
-        for i in range(row3_layout.count())
-        if row3_layout.itemAt(i).widget() is not None
+    # Row 2: Discord pill in col 1; [Discord QLineEdit with trailing eye | Test Webhook] in col 2
+    assert grid.itemAtPosition(2, 1).widget() is view._discord_status_pill
+    discord_row_item = grid.itemAtPosition(2, 2)
+    assert discord_row_item is not None
+    discord_row_layout = discord_row_item.layout()
+    assert discord_row_layout is not None
+    row2_widgets = [
+        discord_row_layout.itemAt(i).widget()
+        for i in range(discord_row_layout.count())
+        if discord_row_layout.itemAt(i).widget() is not None
     ]
-    assert view._test_webhook_btn in row3_widgets
-    assert view._webhook_feedback_pill in row3_widgets
+    assert row2_widgets == [view._discord_edit, view._test_webhook_btn]
+    assert len(view._discord_edit.actions()) == 1
+
+    # Row 3: Inline webhook feedback pill directly below Discord input
+    assert grid.itemAtPosition(3, 2).widget() is view._webhook_feedback_pill
+
+    # Theme switching retints inline visibility icons without error
+    view.apply_theme(ThemeMode.LIGHT)
+    view.apply_theme(ThemeMode.DARK)
 
 
 def test_settings_view_empty_webhook_shows_inline_warning_without_spawning_thread(

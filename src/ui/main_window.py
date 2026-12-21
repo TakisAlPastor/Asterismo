@@ -566,6 +566,7 @@ class MainWindow(QMainWindow):
             self._scanner_view.apply_theme(settings.theme)
             self._scanner_view.reload_databases()
             self._scanner_view.refresh_credential_status()
+        self._settings_view.apply_theme(settings.theme)
         self.refresh_missing_binary_banner()
         self._status_bar.showMessage(ui_strings.SHELL_STATUS_SETTINGS_SAVED, 3000)
 
