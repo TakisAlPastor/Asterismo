@@ -1,10 +1,10 @@
-# Spec Delta
+# realtime-catalog-streaming Specification
 
 ## Purpose
 
 Streams newly indexed, updated, or compiled `.pklz` catalog entries live into the Database Catalog and Multi-Engine Scanner interfaces with throttled UI coalescing, cross-view propagation, and visible indexing progress.
 
-## ADDED Requirements
+## Requirements
 
 ### Requirement: Incremental Per-Entry Catalog Streaming Callbacks
 Catalog indexing and batch fingerprint compilation MUST support optional callbacks (defaulting to disabled) invoked immediately after each newly indexed, updated, or compiled `.pklz` entry is persisted to SQLite and its source metadata is recorded.
