@@ -479,17 +479,29 @@ class MainWindow(QMainWindow):
                 self._scanner_view.catalog_updated.connect(
                     self._catalog_view.refresh_catalog
                 )
+                self._catalog_view.catalog_entry_indexed.connect(
+                    self._scanner_view.on_external_catalog_entry_indexed
+                )
+                self._scanner_view.catalog_entry_indexed.connect(
+                    self._catalog_view.on_external_catalog_entry_indexed
+                )
             if self._harvester_view is not None:
                 self._harvester_view.catalog_updated.connect(
                     self._catalog_view.refresh_catalog
                 )
-                if self._scanner_view is not None:
-                    self._harvester_view.catalog_updated.connect(
-                        self._scanner_view.reload_databases
-                    )
+                self._harvester_view.catalog_entry_indexed.connect(
+                    self._catalog_view.on_external_catalog_entry_indexed
+                )
 
         if self._scanner_view is not None:
             self._scanner_view.log_requested.connect(self._log_console.append_log)
+            if self._harvester_view is not None:
+                self._harvester_view.catalog_updated.connect(
+                    self._scanner_view.reload_databases
+                )
+                self._harvester_view.catalog_entry_indexed.connect(
+                    self._scanner_view.on_external_catalog_entry_indexed
+                )
 
         if self._harvester_view is not None:
             self._harvester_view.log_requested.connect(self._log_console.append_log)

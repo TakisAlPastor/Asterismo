@@ -6,6 +6,7 @@ from unittest.mock import MagicMock
 
 from PySide6.QtWidgets import QApplication
 
+from src.core.config.models import PklzCatalogEntry
 from src.core.harvester.service import (
     HarvesterCallbacks,
     HarvesterService,
@@ -134,3 +135,75 @@ def test_harvester_worker_unknown_mode_emits_error_and_finished(
     assert len(errors) == 1
     assert "Unknown harvester worker mode" in errors[0]
     assert finished == [True]
+
+
+def test_harvester_worker_forwards_catalog_entry_added_in_queue_and_disk_modes(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    """HarvesterWorker.catalog_entry_added forwards on_catalog_entry_added in queue and disk modes."""
+    entry_queue = PklzCatalogEntry(
+        file_path=tmp_path / "queue-1.pklz",
+        file_name="queue-1.pklz",
+        prefix_label="queue",
+        batch_index=1,
+        track_count=2,
+        total_hashes=100,
+        file_size_bytes=512,
+        sha256_hash="a" * 64,
+    )
+    entry_disk = PklzCatalogEntry(
+        file_path=tmp_path / "disk-1.pklz",
+        file_name="disk-1.pklz",
+        prefix_label="disk",
+        batch_index=1,
+        track_count=3,
+        total_hashes=200,
+        file_size_bytes=1024,
+        sha256_hash="b" * 64,
+    )
+
+    mock_service = MagicMock(spec=HarvesterService)
+    summary = HarvestRunSummary(
+        tasks_completed=1,
+        tasks_skipped=0,
+        tasks_failed=0,
+        pklz_files_created=(entry_queue.file_path,),
+        was_stopped=False,
+    )
+
+    def _run_queue(callbacks: HarvesterCallbacks) -> HarvestRunSummary:
+        assert callbacks.on_catalog_entry_added is not None
+        callbacks.on_catalog_entry_added(entry_queue)
+        return summary
+
+    mock_service.run_queue.side_effect = _run_queue
+
+    queue_worker = HarvesterWorker(service=mock_service, mode="queue")
+    queue_entries: list[PklzCatalogEntry] = []
+    queue_worker.catalog_entry_added.connect(queue_entries.append)
+    queue_worker.run()
+    assert queue_entries == [entry_queue]
+
+    # Disk mode
+    folder = tmp_path / "audio_src"
+    folder.mkdir()
+
+    def _run_disk(**kwargs: object) -> list[object]:
+        callbacks = kwargs["callbacks"]
+        assert isinstance(callbacks, HarvesterCallbacks)
+        assert callbacks.on_catalog_entry_added is not None
+        callbacks.on_catalog_entry_added(entry_disk)
+        return []
+
+    mock_service.run_local_disk_folder.side_effect = _run_disk
+
+    disk_worker = HarvesterWorker(
+        service=mock_service,
+        mode="disk",
+        disk_folder=folder,
+        disk_prefix="disk",
+    )
+    disk_entries: list[PklzCatalogEntry] = []
+    disk_worker.catalog_entry_added.connect(disk_entries.append)
+    disk_worker.run()
+    assert disk_entries == [entry_disk]

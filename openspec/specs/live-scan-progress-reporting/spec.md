@@ -40,7 +40,7 @@ Identification scans MUST compute total work units upfront across active stages 
 - **THEN** progress calculation SHALL avoid division-by-zero errors and complete cleanly at 100%.
 
 ### Requirement: Active-Scan Topbar Phase Status and Idle Restraint
-During an active identification scan, the Scanner SHALL display a concise live status strip indicating the current phase, active database, engine, or variation, and a tabular monospace counter and percentage using centralized UI strings, while hiding the status strip and progress bar whenever the Scanner is idle.
+During an active identification scan (or an active catalog sync mutation when no identification scan is running), the Scanner SHALL display a concise live status strip indicating the current phase, active database, engine, or variation, and a tabular monospace counter and percentage using centralized UI strings, while hiding the status strip and progress bar whenever both identification scanning and catalog sync mutations are idle.
 
 #### Scenario: Active scan surfaces phase label and tabular counter and percentage
 - **GIVEN** a user starts an identification scan in the Scanner
@@ -53,7 +53,7 @@ During an active identification scan, the Scanner SHALL display a concise live s
 - **THEN** the visible status text SHALL update to include the active variation label without cancelling or interrupting the scan.
 
 #### Scenario: Idle, completed, cancelled, and failed states keep chrome uncluttered
-- **GIVEN** a scan completes, is cancelled by the user, or terminates with an error
+- **GIVEN** a scan completes, is cancelled by the user, or terminates with an error with no active catalog sync mutation running
 - **WHEN** scan teardown completes
 - **THEN** both the active-scan status strip and the slim progress bar SHALL hide so idle Scanner chrome remains uncluttered, while final outcome details remain recorded in the activity log.
 
@@ -66,6 +66,11 @@ During an active identification scan, the Scanner SHALL display a concise live s
 - **GIVEN** any active-scan phase label, counter format, percentage format, or cancellation status
 - **WHEN** rendered in the Scanner interface
 - **THEN** all user-facing strings SHALL originate from the centralized UI strings layer.
+
+#### Scenario: Active identification scan takes precedence over concurrent catalog sync on the shared status strip
+- **GIVEN** an active identification scan running concurrently with a `.pklz` catalog sync mutation in `ScannerView` on Windows, Linux, or macOS
+- **WHEN** catalog sync emits progress or finishes while the scan is active, OR the scan finishes while the catalog sync mutation is still active
+- **THEN** the identification scan SHALL retain ownership of the status strip and slim progress bar while running without being overwritten or prematurely hidden by catalog sync, and if the scan tears down while catalog sync is still active, the status strip and slim progress bar SHALL remain visible displaying the active catalog sync progress until catalog sync also finishes.
 
 ### Requirement: Borderless Slim Progress Bar Rendering Across Themes and DPI Scales
 The Scanner's slim progress indicator SHALL use a dedicated borderless 4px visual variant with full Light and Dark palette parity so the fill remains crisp and unclipped across Windows, Linux, and macOS DPI scales without altering standard-height progress bars in other views.

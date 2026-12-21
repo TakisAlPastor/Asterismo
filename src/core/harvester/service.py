@@ -29,6 +29,7 @@ from src.core.config.models import (
     HarvestSourceType,
     HarvestTask,
     HarvestTaskStatus,
+    PklzCatalogEntry,
 )
 from src.core.database.catalog_repository import CatalogRepository
 from src.core.database.harvest_repository import (
@@ -67,6 +68,7 @@ class HarvesterCallbacks:
     on_progress: Callable[[int, int, str], None] | None = None
     on_task_updated: Callable[[int], None] | None = None
     on_backoff: Callable[[float, str], None] | None = None
+    on_catalog_entry_added: Callable[[PklzCatalogEntry], None] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -110,6 +112,17 @@ class HarvesterService:
         self._lock = threading.Lock()
         self._backoff_lock = threading.Lock()
         self._backoff_until = 0.0
+
+    @staticmethod
+    def _make_catalog_entry_forwarder(
+        on_catalog_entry_added: Callable[[PklzCatalogEntry], None],
+    ) -> Callable[[FingerprintBatchResult], None]:
+        """Bridge FingerprintBatchResult callbacks to on_catalog_entry_added when a catalog entry exists."""
+        def _forward(batch_result: FingerprintBatchResult) -> None:
+            if batch_result.catalog_entry is not None:
+                on_catalog_entry_added(batch_result.catalog_entry)
+
+        return _forward
 
     def _default_ytdlp_factory(
         self,
@@ -431,6 +444,11 @@ class HarvesterService:
                         if cb.on_status:
                             cb.on_status(
                                 f"Compiling .pklz fingerprint database for {effective_prefix}...")
+                        on_batch_built = (
+                            self._make_catalog_entry_forwarder(cb.on_catalog_entry_added)
+                            if cb.on_catalog_entry_added is not None
+                            else None
+                        )
                         batch_results = self._builder.build_batches(
                             audio_files=split_summary.resulting_files,
                             output_dir=settings.paths.db_dir,
@@ -443,6 +461,7 @@ class HarvesterService:
                             )
                             if cb.on_progress
                             else None,
+                            on_batch_built=on_batch_built,
                         )
 
                         for b_res in batch_results:
@@ -573,6 +592,11 @@ class HarvesterService:
                 cb.on_status(
                     f"Compiling .pklz fingerprint database for {effective_prefix}...")
 
+            on_batch_built = (
+                self._make_catalog_entry_forwarder(cb.on_catalog_entry_added)
+                if cb.on_catalog_entry_added is not None
+                else None
+            )
             batch_results = self._builder.build_batches(
                 audio_files=split_summary.resulting_files,
                 output_dir=settings.paths.db_dir,
@@ -585,6 +609,7 @@ class HarvesterService:
                 )
                 if cb.on_progress
                 else None,
+                on_batch_built=on_batch_built,
             )
 
             if cb.on_log:

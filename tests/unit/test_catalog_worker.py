@@ -499,3 +499,93 @@ def test_catalog_track_loader_worker_emits_error_on_failure(
     assert loaded == []
     assert errors == [(8, "corrupt archive")]
     assert finished == [True]
+
+
+def test_catalog_sync_worker_emits_entry_indexed_for_new_and_updated_only(
+    qapp: QApplication,
+    tmp_path: Path,
+    catalog_stack: tuple[CatalogRepository, CatalogService, Path],
+) -> None:
+    """CatalogSyncWorker.entry_indexed emits per new/updated entry across mutation modes and stays silent on skips/probes."""
+    _repo, service, builtin_dir = catalog_stack
+
+    # 1. ADD_FILES emits for newly added files, silent when re-added unchanged
+    f1 = tmp_path / "solo_a-1.pklz"
+    f2 = tmp_path / "solo_b-1.pklz"
+    f1.write_bytes(b"PKLZ_A")
+    f2.write_bytes(b"PKLZ_B")
+
+    add_entries: list[PklzCatalogEntry] = []
+    add_worker = CatalogSyncWorker(
+        catalog_service=service,
+        mode=CatalogSyncMode.ADD_FILES,
+        builtin_db_dir=builtin_dir,
+        paths=[f1, f2],
+    )
+    add_worker.entry_indexed.connect(add_entries.append)
+    run_worker_in_qthread(add_worker)
+    qapp.processEvents()
+    assert [e.file_path for e in add_entries] == [f1.resolve(), f2.resolve()]
+
+    unchanged_entries: list[PklzCatalogEntry] = []
+    add_again_worker = CatalogSyncWorker(
+        catalog_service=service,
+        mode=CatalogSyncMode.ADD_FILES,
+        builtin_db_dir=builtin_dir,
+        paths=[f1, f2],
+    )
+    add_again_worker.entry_indexed.connect(unchanged_entries.append)
+    run_worker_in_qthread(add_again_worker)
+    qapp.processEvents()
+    assert unchanged_entries == []
+
+    # 2. LINK_FOLDER emits only for newly discovered files
+    ext_dir = tmp_path / "ext_pack"
+    ext_dir.mkdir()
+    ext_existing = ext_dir / "existing-1.pklz"
+    ext_new = ext_dir / "new_pack-1.pklz"
+    ext_existing.write_bytes(b"EXT_OLD")
+    ext_new.write_bytes(b"EXT_NEW")
+    service.add_pklz_files([ext_existing])
+
+    link_entries: list[PklzCatalogEntry] = []
+    link_worker = CatalogSyncWorker(
+        catalog_service=service,
+        mode=CatalogSyncMode.LINK_FOLDER,
+        builtin_db_dir=builtin_dir,
+        folder=ext_dir,
+    )
+    link_worker.entry_indexed.connect(link_entries.append)
+    run_worker_in_qthread(link_worker)
+    qapp.processEvents()
+    assert [e.file_path for e in link_entries] == [ext_new.resolve()]
+
+    # 3. SYNC_ALL emits for resized and newly added files only
+    ext_new.write_bytes(b"EXT_NEW_RESIZED_PAYLOAD")
+    builtin_new = builtin_dir / "builtin_fresh-1.pklz"
+    builtin_new.write_bytes(b"BUILTIN_FRESH")
+
+    sync_entries: list[PklzCatalogEntry] = []
+    sync_worker = CatalogSyncWorker(
+        catalog_service=service,
+        mode=CatalogSyncMode.SYNC_ALL,
+        builtin_db_dir=builtin_dir,
+    )
+    sync_worker.entry_indexed.connect(sync_entries.append)
+    run_worker_in_qthread(sync_worker)
+    qapp.processEvents()
+    assert {e.file_path for e in sync_entries} == {
+        ext_new.resolve(),
+        builtin_new.resolve(),
+    }
+
+    # 4. PROBE_AVAILABILITY never emits entry_indexed
+    probe_entries: list[PklzCatalogEntry] = []
+    probe_worker = CatalogSyncWorker(
+        catalog_service=service,
+        mode=CatalogSyncMode.PROBE_AVAILABILITY,
+    )
+    probe_worker.entry_indexed.connect(probe_entries.append)
+    run_worker_in_qthread(probe_worker)
+    qapp.processEvents()
+    assert probe_entries == []

@@ -21,10 +21,15 @@ from src.core.config.models import (
     AppSettings,
     DependencyState,
     DependencyStatus,
+    PklzCatalogEntry,
     WorkspacePaths,
 )
 from src.core.database.settings_repository import SettingsRepository
-from src.core.harvester.service import HarvesterService, HarvestRunSummary
+from src.core.harvester.service import (
+    HarvesterCallbacks,
+    HarvesterService,
+    HarvestRunSummary,
+)
 from src.core.process.binary_locator import BinaryLocator
 from src.core.process.dependency_doctor import DependencyDoctorService
 from src.core.process.runner import ProcessResult, SilentProcessRunner
@@ -313,3 +318,148 @@ def test_dependency_doctor_modal_diagnostics_reports_concrete_states(
         assert doctor_view._last_results[DEP_KEY_FPCALC].state is DependencyState.MISSING
     finally:
         dialog.close()
+
+
+@pytest.mark.parametrize("mode", ["queue", "disk"])
+def test_harvester_view_forwards_catalog_entry_indexed_in_queue_and_disk_modes(
+    qapp: QApplication,
+    tmp_path: Path,
+    mode: str,
+) -> None:
+    """Verify HarvesterView forwards HarvesterWorker.catalog_entry_added to catalog_entry_indexed."""
+    entry = PklzCatalogEntry(
+        id=1,
+        file_path=tmp_path / "harvested_batch_001.pklz",
+        file_name="harvested_batch_001.pklz",
+        prefix_label="harvested",
+        batch_index=1,
+        track_count=4,
+        total_hashes=120,
+        file_size_bytes=2048,
+        sha256_hash="abc123",
+    )
+
+    def _run_queue(*_args: object, callbacks: HarvesterCallbacks | None = None) -> HarvestRunSummary:
+        if callbacks is not None and callbacks.on_catalog_entry_added is not None:
+            callbacks.on_catalog_entry_added(entry)
+        return HarvestRunSummary(
+            tasks_completed=1,
+            tasks_skipped=0,
+            tasks_failed=0,
+            pklz_files_created=(entry.file_path,),
+            was_stopped=False,
+        )
+
+    def _run_disk(
+        *_args: object,
+        callbacks: HarvesterCallbacks | None = None,
+        **_kwargs: object,
+    ) -> list[object]:
+        if callbacks is not None and callbacks.on_catalog_entry_added is not None:
+            callbacks.on_catalog_entry_added(entry)
+        return []
+
+    mock_service = MagicMock(spec=HarvesterService)
+    mock_service.list_queue.return_value = []
+    mock_service.run_queue.side_effect = _run_queue
+    mock_service.run_local_disk_folder.side_effect = _run_disk
+
+    mock_settings_repo = MagicMock(spec=SettingsRepository)
+    mock_settings_repo.load.return_value = AppSettings(
+        paths=WorkspacePaths.default(tmp_path)
+    )
+
+    view = HarvesterView(harvester_service=mock_service, settings_repo=mock_settings_repo)
+    received: list[PklzCatalogEntry] = []
+    view.catalog_entry_indexed.connect(received.append)
+
+    try:
+        if mode == "queue":
+            view.start_queue_harvest()
+        else:
+            view._disk_folder_edit.setText(str(tmp_path))
+            view._disk_prefix_edit.setText("harvested")
+            view.start_disk_build()
+
+        wait_for_thread_completion(view)
+        qapp.sendPostedEvents()
+        qapp.processEvents()
+
+        assert received == [entry]
+    finally:
+        view.shutdown_worker()
+
+
+def test_harvester_view_shutdown_worker_disconnects_catalog_entry_indexed(
+    qapp: QApplication,
+    tmp_path: Path,
+) -> None:
+    """Verify HarvesterView.shutdown_worker disconnects worker.catalog_entry_added before teardown finishes."""
+    started = threading.Event()
+    release = threading.Event()
+    late_entry = PklzCatalogEntry(
+        id=2,
+        file_path=tmp_path / "late_batch.pklz",
+        file_name="late_batch.pklz",
+        prefix_label="late",
+        batch_index=1,
+        track_count=1,
+        total_hashes=10,
+        file_size_bytes=128,
+        sha256_hash="late",
+    )
+
+    def _gated_run(
+        *_args: object,
+        callbacks: HarvesterCallbacks | None = None,
+    ) -> HarvestRunSummary:
+        started.set()
+        release.wait(timeout=2.0)
+        # Emit after shutdown_worker has disconnected signals but while worker is still exiting.
+        if callbacks is not None and callbacks.on_catalog_entry_added is not None:
+            callbacks.on_catalog_entry_added(late_entry)
+        return HarvestRunSummary(
+            tasks_completed=0,
+            tasks_skipped=0,
+            tasks_failed=0,
+            pklz_files_created=(),
+            was_stopped=True,
+        )
+
+    mock_service = MagicMock(spec=HarvesterService)
+    mock_service.list_queue.return_value = []
+    mock_service.run_queue.side_effect = _gated_run
+
+    mock_settings_repo = MagicMock(spec=SettingsRepository)
+    mock_settings_repo.load.return_value = AppSettings(
+        paths=WorkspacePaths.default(tmp_path)
+    )
+
+    view = HarvesterView(harvester_service=mock_service, settings_repo=mock_settings_repo)
+    received: list[object] = []
+    view.catalog_entry_indexed.connect(received.append)
+
+    try:
+        view.start_queue_harvest()
+        assert started.wait(timeout=2.0)
+        thread = view._worker_thread
+        assert thread is not None
+
+        original_wait = thread.wait
+
+        def _release_during_wait(timeout_ms: int = -1) -> bool:
+            release.set()
+            return original_wait(timeout_ms)
+
+        with patch.object(thread, "wait", side_effect=_release_during_wait):
+            assert view.shutdown_worker() is True
+
+        qapp.sendPostedEvents()
+        qapp.processEvents()
+
+        assert received == []
+        assert view._worker is None
+        assert view._worker_thread is None
+    finally:
+        release.set()
+        view.shutdown_worker()

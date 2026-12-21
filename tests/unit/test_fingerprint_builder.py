@@ -18,6 +18,7 @@ from src.core.database.catalog_repository import CatalogRepository
 from src.core.database.connection import DatabaseManager
 from src.core.fingerprinter.audfprint_runtime import ensure_audfprint_importable
 from src.core.fingerprinter.builder import (
+    FingerprintBatchResult,
     FingerprintBuilderCancelledError,
     FingerprintBuilderError,
     FingerprintBuilderService,
@@ -941,3 +942,102 @@ def test_build_batch_subprocess_preserves_two_tuple_return(tmp_path: Path) -> No
 
     assert isinstance(ret, tuple) and len(ret) == 2
     assert ret == (out_pklz, [])
+
+
+def test_build_batches_invokes_on_batch_built_incrementally_after_catalog_registration(
+    memory_db: DatabaseManager, tmp_path: Path
+) -> None:
+    """build_batches invokes on_batch_built right after each batch is cataloged and respects cancellation."""
+    catalog_repo = CatalogRepository(memory_db)
+    mock_locator = MagicMock(spec=BinaryLocator)
+    mock_locator.locate.return_value = None
+    service = FingerprintBuilderService(
+        runner=MagicMock(spec=SilentProcessRunner),
+        locator=mock_locator,
+        catalog_repo=catalog_repo,
+    )
+
+    output_dir = tmp_path / "databases"
+    output_dir.mkdir()
+    a1 = tmp_path / "01_first.wav"
+    a2 = tmp_path / "02_second.wav"
+    a1.write_bytes(b"RIFF1")
+    a2.write_bytes(b"RIFF2")
+
+    def _make_mock_ht() -> MagicMock:
+        ht = MagicMock()
+        ht.names = ["track.wav"]
+        ht.counts = [42]
+        ht.depth = 100
+        ht.params = {"samplerate": 11025}
+        ht.hashbits = 20
+        ht.maxtimebits = 14
+        ht.save.side_effect = lambda p: Path(p).write_bytes(b"PKLZ")
+        return ht
+
+    observed: list[tuple[int, int, Path]] = []
+
+    def _on_batch_built(batch_result: FingerprintBatchResult) -> None:
+        assert batch_result.catalog_entry is not None
+        assert catalog_repo.get_by_path(batch_result.pklz_path) is not None
+        observed.append(
+            (batch_result.batch_index, len(catalog_repo.list_entries()), batch_result.pklz_path)
+        )
+
+    with (
+        patch("audfprint_analyze.Analyzer") as mock_analyzer_cls,
+        patch("hash_table.HashTable", side_effect=lambda **kw: _make_mock_ht()),
+    ):
+        mock_analyzer = MagicMock()
+        mock_analyzer.ingest.return_value = (12.0, 42)
+        mock_analyzer_cls.return_value = mock_analyzer
+
+        results = service.build_batches(
+            audio_files=[a1, a2],
+            output_dir=output_dir,
+            archive_prefix="multi",
+            batch_size=1,
+            worker_count=1,
+            on_batch_built=_on_batch_built,
+        )
+
+    assert len(results) == 2
+    assert len(observed) == 2
+    # Batch 1 callback fired before batch 2 was registered
+    assert observed[0][0] == 1
+    assert observed[0][1] == 1
+    assert observed[1][0] == 2
+    assert observed[1][1] == 2
+
+    # Cancellation triggered inside on_batch_built halts subsequent batches while preserving batch 1
+    cancel_ev = threading.Event()
+    cancelled_batches: list[int] = []
+
+    def _cancel_on_first(batch_result: FingerprintBatchResult) -> None:
+        cancelled_batches.append(batch_result.batch_index)
+        cancel_ev.set()
+
+    output_dir_cancel = tmp_path / "databases_cancel"
+    output_dir_cancel.mkdir()
+    with (
+        patch("audfprint_analyze.Analyzer") as mock_analyzer_cls,
+        patch("hash_table.HashTable", side_effect=lambda **kw: _make_mock_ht()),
+    ):
+        mock_analyzer = MagicMock()
+        mock_analyzer.ingest.return_value = (12.0, 42)
+        mock_analyzer_cls.return_value = mock_analyzer
+
+        with pytest.raises(FingerprintBuilderCancelledError):
+            service.build_batches(
+                audio_files=[a1, a2],
+                output_dir=output_dir_cancel,
+                archive_prefix="cancel_multi",
+                batch_size=1,
+                worker_count=1,
+                cancel_event=cancel_ev,
+                on_batch_built=_cancel_on_first,
+            )
+
+    assert cancelled_batches == [1]
+    assert catalog_repo.get_by_path(output_dir_cancel / "cancel_multi-1.pklz") is not None
+    assert catalog_repo.get_by_path(output_dir_cancel / "cancel_multi-2.pklz") is None

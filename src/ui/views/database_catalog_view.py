@@ -4,7 +4,7 @@ from __future__ import annotations
 import logging
 from pathlib import Path
 import time
-from PySide6.QtCore import QPoint, Qt, QThread, QUrl, Signal, Slot
+from PySide6.QtCore import QPoint, Qt, QThread, QTimer, QUrl, Signal, Slot
 from PySide6.QtGui import (
     QColor,
     QDesktopServices,
@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
     QMenu,
     QProgressBar,
     QPushButton,
+    QSizePolicy,
     QSplitter,
     QStackedWidget,
     QTreeWidget,
@@ -33,7 +34,10 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from src.core.config.constants import WORKER_SHUTDOWN_TIMEOUT_MS
+from src.core.config.constants import (
+    CATALOG_LIVE_REFRESH_INTERVAL_MS,
+    WORKER_SHUTDOWN_TIMEOUT_MS,
+)
 from src.core.config.models import (
     LibrarySourceRecord,
     LibrarySourceType,
@@ -44,6 +48,7 @@ from src.core.config.models import (
 from src.core.database.settings_repository import SettingsRepository
 from src.core.fingerprinter.catalog_service import CatalogService, CatalogServiceError
 from src.core.matcher.drop_classifier import classify_dropped_paths
+from src.core.process.env_utils import extract_crossplatform_filename
 from src.ui import icons
 from src.ui import strings as ui_strings
 from src.ui.theme import (
@@ -51,6 +56,7 @@ from src.ui.theme import (
     LAYOUT_MARGIN_STD,
     LAYOUT_SPACING_SMALL,
     LAYOUT_SPACING_STD,
+    SLIM_PROGRESS_HEIGHT,
     get_palette,
 )
 from src.ui.workers.catalog_worker import (
@@ -94,6 +100,7 @@ class DatabaseCatalogView(QWidget):
     """View managing linked .pklz sources, offline-safe metadata, and track introspection."""
 
     catalog_updated = Signal()
+    catalog_entry_indexed = Signal(object)  # PklzCatalogEntry
     log_requested = Signal(str)
 
     def __init__(
@@ -124,6 +131,12 @@ class DatabaseCatalogView(QWidget):
         self._entries: list[PklzCatalogEntry] = []
         self._availability_cache: dict[Path, bool] = {}
 
+        self._live_refresh_timer = QTimer(self)
+        self._live_refresh_timer.setSingleShot(True)
+        self._live_refresh_timer.setInterval(CATALOG_LIVE_REFRESH_INTERVAL_MS)
+        self._live_refresh_timer.timeout.connect(self._flush_live_refresh)
+        self._live_refresh_dirty: bool = False
+
         self.setAcceptDrops(True)
         self._init_ui()
         self.apply_theme(self._theme)
@@ -139,13 +152,16 @@ class DatabaseCatalogView(QWidget):
         root_layout.setContentsMargins(0, 0, 0, 0)
         root_layout.setSpacing(0)
 
-        # 1. Top Action Bar (56px consistent header)
+        # 1. Top Action Bar (56px consistent header) & collapsible status strip
         self._init_header(root_layout)
+        self._init_status_strip(root_layout)
 
-        # Slim progress bar directly beneath topbar
+        # Slim borderless progress rail directly beneath the status strip
         self._progress_bar = QProgressBar(self)
+        self._progress_bar.setProperty("class", "slim-progress")
+        self._progress_bar.setRange(0, 100)
         self._progress_bar.setVisible(False)
-        self._progress_bar.setFixedHeight(4)
+        self._progress_bar.setFixedHeight(SLIM_PROGRESS_HEIGHT)
         self._progress_bar.setTextVisible(False)
         root_layout.addWidget(self._progress_bar)
 
@@ -265,9 +281,6 @@ class DatabaseCatalogView(QWidget):
         title = QLabel(ui_strings.CATALOG_TITLE, topbar)
         title.setProperty("class", "title")
         top_layout.addWidget(title)
-
-        self._status_label = QLabel("Catalog ready", topbar)
-        self._status_label.setVisible(False)
         top_layout.addStretch(1)
 
         self._add_files_btn = QPushButton(ui_strings.CATALOG_BTN_ADD_PKLZ, topbar)
@@ -293,6 +306,42 @@ class DatabaseCatalogView(QWidget):
         top_layout.addWidget(self._sync_btn)
 
         parent_layout.addWidget(topbar)
+
+    def _init_status_strip(self, parent_layout: QVBoxLayout) -> None:
+        """Build the collapsible indexing/copying status strip paired with the slim progress rail."""
+        self._status_bar = QFrame(self)
+        self._status_bar.setProperty("class", "scan-status-bar")
+        self._status_bar.setVisible(False)
+
+        strip_layout = QHBoxLayout(self._status_bar)
+        strip_layout.setContentsMargins(LAYOUT_MARGIN_STD, 5, LAYOUT_MARGIN_STD, 5)
+        strip_layout.setSpacing(LAYOUT_SPACING_STD)
+
+        self._status_label = QLabel(ui_strings.CATALOG_STATUS_READY, self._status_bar)
+        self._status_label.setProperty("class", "muted")
+        self._status_label.setMinimumWidth(0)
+        self._status_label.setWordWrap(False)
+        self._status_label.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred
+        )
+        strip_layout.addWidget(self._status_label, 1)
+
+        self._progress_metric_label = QLabel("", self._status_bar)
+        self._progress_metric_label.setProperty("class", "mono")
+        self._progress_metric_label.setAlignment(
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+        )
+        self._progress_metric_label.setSizePolicy(
+            QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Preferred
+        )
+        strip_layout.addWidget(self._progress_metric_label, 0)
+
+        parent_layout.addWidget(self._status_bar)
+
+    def _set_status_text(self, text: str) -> None:
+        """Update status strip label text and full-text tooltip together."""
+        self._status_label.setText(text)
+        self._status_label.setToolTip(text)
 
     def _init_summary_cards(self, parent_layout: QVBoxLayout) -> None:
         strip = QFrame(self)
@@ -467,21 +516,50 @@ class DatabaseCatalogView(QWidget):
 
         return chip
 
+    def schedule_live_refresh(self) -> None:
+        """Coalesce rapid incremental catalog updates via a fixed-window single-shot timer."""
+        if self._shutting_down:
+            return
+        self._live_refresh_dirty = True
+        if not self._live_refresh_timer.isActive():
+            self._live_refresh_timer.start()
+
+    @Slot()
+    def _flush_live_refresh(self) -> None:
+        """Execute a pending coalesced catalog refresh."""
+        if self._shutting_down or not self._live_refresh_dirty:
+            return
+        self._live_refresh_dirty = False
+        self.refresh_catalog()
+
+    @Slot(object)
+    def on_external_catalog_entry_indexed(self, entry: PklzCatalogEntry) -> None:
+        """Receive an incremental catalog entry from a sibling view without re-emitting."""
+        if self._shutting_down:
+            return
+        self._availability_cache[entry.file_path] = True
+        self.schedule_live_refresh()
+
     @Slot()
     def refresh_catalog(self, probe_availability: bool = False) -> None:
         """Query catalog SQLite repository and reload source chips, tree, and counters."""
+        self._live_refresh_timer.stop()
+        self._live_refresh_dirty = False
+
         self._entries = self._service.list_catalog()
-        summary = self._service.get_catalog_summary()
+        total_databases = len(self._entries)
+        total_tracks = sum(entry.track_count for entry in self._entries)
+        total_size_bytes = sum(entry.file_size_bytes for entry in self._entries)
 
         offline_count = sum(
             1
             for entry in self._entries
             if not self._availability_cache.get(entry.file_path, True)
         )
-        self._card_databases[1].setText(f"{summary['total_databases']:,}")
-        self._card_tracks[1].setText(f"{summary['total_tracks']:,}")
+        self._card_databases[1].setText(f"{total_databases:,}")
+        self._card_tracks[1].setText(f"{total_tracks:,}")
         self._card_offline[1].setText(f"{offline_count:,}")
-        self._card_size[1].setText(_format_size(summary["total_size_bytes"]))
+        self._card_size[1].setText(_format_size(total_size_bytes))
 
         self._rebuild_source_chips()
         self._archive_stack.setCurrentIndex(1 if self._entries else 0)
@@ -502,8 +580,12 @@ class DatabaseCatalogView(QWidget):
             if selected_items
             else None
         )
+        vbar = self._tree_widget.verticalScrollBar()
+        prev_scroll = vbar.value() if vbar is not None else 0
+        was_sorting = self._tree_widget.isSortingEnabled()
 
         self._tree_widget.blockSignals(True)
+        self._tree_widget.setSortingEnabled(False)
         self._tree_widget.clear()
         restored_item: QTreeWidgetItem | None = None
 
@@ -544,8 +626,11 @@ class DatabaseCatalogView(QWidget):
             if prev_selected_path is not None and raw_path == prev_selected_path:
                 restored_item = item
 
+        self._tree_widget.setSortingEnabled(was_sorting)
         if restored_item is not None:
             self._tree_widget.setCurrentItem(restored_item)
+        if vbar is not None:
+            vbar.setValue(min(prev_scroll, vbar.maximum()))
         self._tree_widget.blockSignals(False)
 
         if prev_selected_path is not None and restored_item is None:
@@ -778,8 +863,8 @@ class DatabaseCatalogView(QWidget):
         finally:
             self._service.release_mutation()
 
-        msg = f"Cleaned {pruned} missing database record(s)."
-        self._status_label.setText(msg)
+        msg = ui_strings.CATALOG_CLEANED_MISSING_FMT.format(count=pruned)
+        self._set_status_text(msg)
         self.log_requested.emit(f"[OK] {msg}")
         self.refresh_catalog(probe_availability=True)
         self.catalog_updated.emit()
@@ -898,6 +983,9 @@ class DatabaseCatalogView(QWidget):
         is_mutation = mode != CatalogSyncMode.PROBE_AVAILABILITY
         if is_mutation:
             self._set_mutation_controls_enabled(False)
+            self._status_bar.setVisible(True)
+            self._progress_metric_label.setText("")
+            self._progress_bar.setRange(0, 100)
             self._progress_bar.setVisible(True)
             self._progress_bar.setValue(0)
 
@@ -914,7 +1002,8 @@ class DatabaseCatalogView(QWidget):
 
         self._sync_thread.started.connect(self._sync_worker.run)
         self._sync_worker.progress_updated.connect(self._on_sync_progress)
-        self._sync_worker.status_changed.connect(self._status_label.setText)
+        self._sync_worker.status_changed.connect(self._on_sync_status_changed)
+        self._sync_worker.entry_indexed.connect(self._on_sync_entry_indexed)
         self._sync_worker.sync_completed.connect(self._on_sync_completed)
         self._sync_worker.availability_probed.connect(self._on_availability_probed)
         self._sync_worker.error_occurred.connect(self._on_sync_error)
@@ -924,11 +1013,37 @@ class DatabaseCatalogView(QWidget):
 
         self._sync_thread.start()
 
+    @Slot(object)
+    def _on_sync_entry_indexed(self, entry: PklzCatalogEntry) -> None:
+        if self._shutting_down:
+            return
+        self._availability_cache[entry.file_path] = True
+        self.schedule_live_refresh()
+        self.catalog_entry_indexed.emit(entry)
+
+    @Slot(str)
+    def _on_sync_status_changed(self, text: str) -> None:
+        if self._shutting_down:
+            return
+        self._set_status_text(text)
+
     @Slot(int, int, str)
     def _on_sync_progress(self, current: int, total: int, filename: str) -> None:
+        if self._shutting_down:
+            return
         if total > 0:
-            self._progress_bar.setValue(int((current / total) * 100))
-            self._status_label.setText(f"Indexing ({current}/{total}): {filename}")
+            pct = max(0, min(100, int((current / total) * 100)))
+            bare_name = extract_crossplatform_filename(filename) or filename
+            self._progress_bar.setRange(0, 100)
+            self._progress_bar.setValue(pct)
+            self._set_status_text(
+                ui_strings.CATALOG_INDEXING_ITEM_FMT.format(filename=bare_name)
+            )
+            self._progress_metric_label.setText(
+                ui_strings.CATALOG_PROGRESS_METRIC_FMT.format(
+                    current=current, total=total, percent=pct
+                )
+            )
 
     @Slot(object)
     def _on_availability_probed(self, availability: dict[Path, bool]) -> None:
@@ -976,7 +1091,7 @@ class DatabaseCatalogView(QWidget):
             skipped=result.skipped_unchanged,
             offline=result.offline_entries,
         )
-        self._status_label.setText(msg)
+        self._set_status_text(msg)
         self.log_requested.emit(f"[OK] {msg}")
         self.refresh_catalog()
         self.catalog_updated.emit()
@@ -994,6 +1109,9 @@ class DatabaseCatalogView(QWidget):
         finalize_finished_qthread(thread, worker=worker)
         del worker
 
+        if not self._shutting_down and self._live_refresh_dirty:
+            self._flush_live_refresh()
+
         if not self._shutting_down and self._pending_sync_ops:
             next_mode, next_paths, next_folder = self._pending_sync_ops.pop(0)
             self._start_sync_worker(next_mode, paths=next_paths, folder=next_folder)
@@ -1001,7 +1119,14 @@ class DatabaseCatalogView(QWidget):
 
         if not is_thread_running(self._copy_thread):
             self._set_mutation_controls_enabled(True)
-            self._progress_bar.setVisible(False)
+            self._hide_status_strip()
+
+    def _hide_status_strip(self) -> None:
+        """Collapse the status strip and slim progress rail when all mutations are idle."""
+        self._status_bar.setVisible(False)
+        self._progress_bar.setVisible(False)
+        self._progress_metric_label.setText("")
+        self._set_status_text(ui_strings.CATALOG_STATUS_READY)
 
     def start_copy_to_builtin(self, source_path: Path) -> None:
         """Copy an external .pklz archive into the built-in library off the main thread."""
@@ -1011,6 +1136,11 @@ class DatabaseCatalogView(QWidget):
             return
 
         self._set_mutation_controls_enabled(False)
+        self._status_bar.setVisible(True)
+        self._progress_metric_label.setText("")
+        self._set_status_text(
+            ui_strings.CATALOG_COPYING_FMT.format(name=source_path.name)
+        )
         self._progress_bar.setVisible(True)
         self._progress_bar.setRange(0, 0)
 
@@ -1024,7 +1154,7 @@ class DatabaseCatalogView(QWidget):
         self._copy_worker.moveToThread(self._copy_thread)
 
         self._copy_thread.started.connect(self._copy_worker.run)
-        self._copy_worker.status_changed.connect(self._status_label.setText)
+        self._copy_worker.status_changed.connect(self._on_sync_status_changed)
         self._copy_worker.copy_completed.connect(self._on_copy_completed)
         self._copy_worker.error_occurred.connect(self._on_copy_error)
         self._copy_worker.finished.connect(self._copy_thread.quit)
@@ -1039,7 +1169,7 @@ class DatabaseCatalogView(QWidget):
             return
         self._availability_cache[entry.file_path] = True
         msg = ui_strings.CATALOG_COPY_COMPLETE_FMT.format(name=entry.file_name)
-        self._status_label.setText(msg)
+        self._set_status_text(msg)
         self.log_requested.emit(f"[OK] {msg}")
         self.refresh_catalog()
         self.catalog_updated.emit()
@@ -1060,7 +1190,7 @@ class DatabaseCatalogView(QWidget):
         self._progress_bar.setRange(0, 100)
         if not is_thread_running(self._sync_thread):
             self._set_mutation_controls_enabled(True)
-            self._progress_bar.setVisible(False)
+            self._hide_status_strip()
 
     def _set_mutation_controls_enabled(self, enabled: bool) -> None:
         self._sync_btn.setEnabled(enabled)
@@ -1075,6 +1205,8 @@ class DatabaseCatalogView(QWidget):
     def request_cancel(self) -> None:
         """Request cooperative cancellation of active sync, copy, and track workers."""
         self._shutting_down = True
+        self._live_refresh_timer.stop()
+        self._live_refresh_dirty = False
         self._pending_sync_ops.clear()
         self._pending_track_request = None
         if self._sync_worker is not None and is_thread_running(self._sync_thread):
@@ -1096,7 +1228,8 @@ class DatabaseCatalogView(QWidget):
             if sync_worker is not None:
                 for sig, slot in (
                     (sync_worker.progress_updated, self._on_sync_progress),
-                    (sync_worker.status_changed, self._status_label.setText),
+                    (sync_worker.status_changed, self._on_sync_status_changed),
+                    (sync_worker.entry_indexed, self._on_sync_entry_indexed),
                     (sync_worker.sync_completed, self._on_sync_completed),
                     (sync_worker.availability_probed, self._on_availability_probed),
                     (sync_worker.error_occurred, self._on_sync_error),
@@ -1127,7 +1260,7 @@ class DatabaseCatalogView(QWidget):
         def _disconnect_copy() -> None:
             if copy_worker is not None:
                 for sig, slot in (
-                    (copy_worker.status_changed, self._status_label.setText),
+                    (copy_worker.status_changed, self._on_sync_status_changed),
                     (copy_worker.copy_completed, self._on_copy_completed),
                     (copy_worker.error_occurred, self._on_copy_error),
                 ):

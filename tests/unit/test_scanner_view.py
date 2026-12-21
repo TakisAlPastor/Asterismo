@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+import time
 from pathlib import Path
 from unittest.mock import AsyncMock, create_autospec, patch
 
@@ -30,7 +31,9 @@ from src.core.config.models import (
 from src.core.config.secrets_store import SecretsStore
 from src.core.database.candidate_repository import CandidateRepository
 from src.core.database.catalog_repository import CatalogRepository
+from src.core.database.connection import DatabaseManager
 from src.core.database.settings_repository import SettingsRepository
+from src.core.fingerprinter.builder import FingerprintBuilderService, PklzInspectionStats
 from src.core.fingerprinter.catalog_service import CatalogService
 from src.core.matcher.adapters.base import RecognitionEngineCancelledError
 from src.core.matcher.adapters.acoustid_adapter import AcoustIDAdapter
@@ -837,4 +840,533 @@ def test_scanner_view_cancel_updates_status_and_shutdown_hides_progress_strip(
         assert view._btn_start_scan.isEnabled() is True
         assert view._btn_cancel_scan.isEnabled() is False
     finally:
+        view.shutdown_worker(timeout_ms=2000)
+
+
+def _build_real_catalog_service(
+    memory_db: DatabaseManager, tmp_path: Path
+) -> tuple[CatalogService, CatalogRepository, SettingsRepository]:
+    """Create a real CatalogService backed by memory_db with a fast mocked inspect_pklz."""
+    cat_repo = CatalogRepository(memory_db)
+    workspace_dir = tmp_path / "workspace"
+    settings_repo = SettingsRepository(memory_db, workspace_dir)
+    settings = AppSettings(paths=WorkspacePaths.default(workspace_dir))
+    settings.paths.ensure_directories()
+    settings_repo.save(settings)
+
+    mock_builder = create_autospec(FingerprintBuilderService, instance=True)
+
+    def _fake_inspect(path: Path, compute_sha256: bool = True) -> PklzInspectionStats:
+        size = path.stat().st_size if path.is_file() else 64
+        return PklzInspectionStats(
+            file_path=path,
+            track_count=3,
+            total_hashes=300,
+            stored_hashes=300,
+            dropped_hashes=0,
+            dropped_percent=0.0,
+            sample_rate=11025,
+            hashbits=20,
+            bucketsize=100,
+            maxtime=16384,
+            file_size_bytes=size,
+            sha256_hash=f"sha-{path.stem}-{size}",
+            track_names=(f"{path.stem}_t1", f"{path.stem}_t2", f"{path.stem}_t3"),
+        )
+
+    mock_builder.inspect_pklz.side_effect = _fake_inspect
+    service = CatalogService(catalog_repo=cat_repo, builder=mock_builder)
+    return service, cat_repo, settings_repo
+
+
+def test_scanner_view_coalesces_live_link_folder_and_auto_checks_new_while_preserving_unchecked(
+    qapp: QApplication,
+    memory_db: DatabaseManager,
+    tmp_path: Path,
+) -> None:
+    """LINK_FOLDER streams live .pklz entries via fixed-window coalescing, auto-checks new, keeps existing unchecked, and flushes on completion."""
+    cand_repo, _, matcher_service, reconciler, _ = _create_mock_repos(tmp_path)
+    cand_repo.list_candidates.return_value = []
+    service, cat_repo, settings_repo = _build_real_catalog_service(memory_db, tmp_path)
+
+    existing_file = tmp_path / "existing_db.pklz"
+    existing_file.write_bytes(b"EXIST")
+    service.add_pklz_files([existing_file])
+
+    folder = tmp_path / "linked_burst"
+    folder.mkdir()
+    new_files: list[Path] = []
+    for idx in range(1, 7):
+        p = folder / f"pack_{idx:02d}.pklz"
+        p.write_bytes(b"PKLZ" * idx)
+        new_files.append(p)
+
+    mid_sync_reached = threading.Event()
+    release_rest = threading.Event()
+    orig_inspect = service._builder.inspect_pklz.side_effect
+
+    def _gated_inspect(path: Path, compute_sha256: bool = True) -> PklzInspectionStats:
+        if path.name == "pack_04.pklz":
+            mid_sync_reached.set()
+            release_rest.wait(timeout=3.0)
+        return orig_inspect(path, compute_sha256=compute_sha256)
+
+    service._builder.inspect_pklz.side_effect = _gated_inspect
+
+    view = ScannerView(
+        candidate_repo=cand_repo,
+        catalog_repo=cat_repo,
+        matcher_service=matcher_service,
+        reconciler=reconciler,
+        settings_repo=settings_repo,
+        catalog_service=service,
+    )
+    try:
+        wait_for_thread_completion(view, ("_catalog_thread",), timeout_ms=3000)
+        view._live_refresh_timer.setInterval(40)
+
+        # Uncheck existing_db.pklz before linking new folder
+        parent = view._db_tree.topLevelItem(0)
+        assert parent is not None
+        parent.child(0).setCheckState(0, Qt.CheckState.Unchecked)
+        assert existing_file.resolve() not in set(view.get_selected_database_paths())
+
+        emitted_entries: list[PklzCatalogEntry] = []
+        view.catalog_entry_indexed.connect(emitted_entries.append)
+
+        list_calls = 0
+        orig_list_entries = cat_repo.list_entries
+
+        def _counting_list_entries() -> list[PklzCatalogEntry]:
+            nonlocal list_calls
+            list_calls += 1
+            return orig_list_entries()
+
+        with patch.object(cat_repo, "list_entries", side_effect=_counting_list_entries):
+            with patch(
+                "src.ui.views.scanner_view.QFileDialog.getExistingDirectory",
+                return_value=str(folder),
+            ):
+                view.on_link_pklz_folder()
+
+            assert mid_sync_reached.wait(timeout=2.0)
+
+            deadline = time.monotonic() + 0.35
+            while time.monotonic() < deadline and len(view.get_selected_database_paths()) < 3:
+                qapp.sendPostedEvents()
+                qapp.processEvents()
+                time.sleep(0.01)
+
+            mid_selected = set(view.get_selected_database_paths())
+            assert len(mid_selected) >= 3
+            assert existing_file.resolve() not in mid_selected
+            assert len(emitted_entries) >= 3
+            assert list_calls < len(emitted_entries) or list_calls <= 2
+
+            release_rest.set()
+            wait_for_thread_completion(view, ("_catalog_thread",), timeout_ms=3000)
+
+            assert not view._live_refresh_timer.isActive()
+            final_selected = set(view.get_selected_database_paths())
+            assert existing_file.resolve() not in final_selected
+            for nf in new_files:
+                assert nf.resolve() in final_selected
+            assert len(emitted_entries) == 6
+
+            calls_after_completion = list_calls
+            end_wait = time.monotonic() + 0.1
+            while time.monotonic() < end_wait:
+                qapp.processEvents()
+                time.sleep(0.01)
+            assert list_calls == calls_after_completion
+    finally:
+        release_rest.set()
+        view.shutdown_worker(timeout_ms=2000)
+
+
+def test_scanner_view_live_add_files_sync_all_scroll_and_external_entry_updates(
+    qapp: QApplication,
+    memory_db: DatabaseManager,
+    tmp_path: Path,
+) -> None:
+    """ADD_FILES auto-checks new entries, SYNC_ALL preserves unchecked states and scroll offset, and external entries update cache without re-emitting."""
+    cand_repo, _, matcher_service, reconciler, _ = _create_mock_repos(tmp_path)
+    cand_repo.list_candidates.return_value = []
+    service, cat_repo, settings_repo = _build_real_catalog_service(memory_db, tmp_path)
+
+    initial_files: list[Path] = []
+    for idx in range(1, 21):
+        p = tmp_path / f"set_{idx:02d}.pklz"
+        p.write_bytes(b"INIT")
+        initial_files.append(p)
+    service.add_pklz_files(initial_files)
+
+    view = ScannerView(
+        candidate_repo=cand_repo,
+        catalog_repo=cat_repo,
+        matcher_service=matcher_service,
+        reconciler=reconciler,
+        settings_repo=settings_repo,
+        catalog_service=service,
+    )
+    view.resize(900, 360)
+    view.show()
+    try:
+        wait_for_thread_completion(view, ("_catalog_thread",), timeout_ms=3000)
+        view._live_refresh_timer.setInterval(30)
+
+        # Uncheck set_01.pklz and mark set_02.pklz offline in cache
+        unchecked_path = initial_files[0].resolve()
+        offline_path = initial_files[1].resolve()
+        view._db_availability_cache[offline_path] = False
+        view.reload_databases()
+
+        for i in range(view._db_tree.topLevelItemCount()):
+            parent = view._db_tree.topLevelItem(i)
+            for j in range(parent.childCount()):
+                child = parent.child(j)
+                if Path(child.data(0, Qt.ItemDataRole.UserRole)) == unchecked_path:
+                    child.setCheckState(0, Qt.CheckState.Unchecked)
+
+        vbar = view._db_tree.verticalScrollBar()
+        vbar.setValue(max(1, vbar.maximum() // 2))
+        qapp.processEvents()
+        saved_scroll = vbar.value()
+
+        # 1. SYNC_ALL re-indexes resized unchecked file -> must stay unchecked & keep scroll
+        initial_files[0].write_bytes(b"INIT_RESIZED_FOR_SYNC_ALL")
+        view.start_catalog_sync()
+        wait_for_thread_completion(view, ("_catalog_thread",), timeout_ms=3000)
+
+        assert unchecked_path not in set(view.get_selected_database_paths())
+        if saved_scroll > 0:
+            assert vbar.value() == saved_scroll
+
+        # 2. ADD_FILES adds a brand-new .pklz -> auto-checks new file, preserves unchecked & scroll
+        added_file = tmp_path / "brand_new.pklz"
+        added_file.write_bytes(b"BRANDNEW")
+        with patch(
+            "src.ui.views.scanner_view.QFileDialog.getOpenFileNames",
+            return_value=([str(added_file)], "PKLZ (*.pklz)"),
+        ):
+            view.on_add_pklz_files()
+        wait_for_thread_completion(view, ("_catalog_thread",), timeout_ms=3000)
+
+        selected_after_add = set(view.get_selected_database_paths())
+        assert added_file.resolve() in selected_after_add
+        assert unchecked_path not in selected_after_add
+        if saved_scroll > 0:
+            assert vbar.value() == saved_scroll
+
+        # 3. External entry notification marks offline entry online without Path.is_file or re-emit
+        offline_entry = next(
+            e for e in cat_repo.list_entries() if e.file_path == offline_path
+        )
+        re_emitted: list[object] = []
+        view.catalog_entry_indexed.connect(re_emitted.append)
+
+        with patch.object(
+            Path, "is_file", side_effect=AssertionError("is_file called on UI thread")
+        ):
+            view.on_external_catalog_entry_indexed(offline_entry)
+            deadline = time.monotonic() + 0.3
+            while time.monotonic() < deadline and view._live_refresh_timer.isActive():
+                qapp.processEvents()
+                time.sleep(0.01)
+            qapp.processEvents()
+
+        assert re_emitted == []
+        assert view._db_availability_cache[offline_path] is True
+    finally:
+        view.close()
+        view.shutdown_worker(timeout_ms=2000)
+
+
+def test_scanner_view_shutdown_stops_coalescing_timer_and_disconnects_catalog_signals(
+    qapp: QApplication,
+    tmp_path: Path,
+) -> None:
+    """shutdown_worker stops coalescing timers, clears pending auto-checks, and prevents late reloads."""
+    cand_repo, cat_repo, matcher_service, reconciler, settings_repo = _create_mock_repos(tmp_path)
+    cand_repo.list_candidates.return_value = []
+    cat_repo.list_entries.return_value = []
+
+    mock_catalog = create_autospec(CatalogService, instance=True)
+    mock_catalog.probe_availability.return_value = {}
+
+    view = ScannerView(
+        candidate_repo=cand_repo,
+        catalog_repo=cat_repo,
+        matcher_service=matcher_service,
+        reconciler=reconciler,
+        settings_repo=settings_repo,
+        catalog_service=mock_catalog,
+    )
+    try:
+        wait_for_thread_completion(view, ("_catalog_thread",), timeout_ms=3000)
+        view._live_refresh_timer.setInterval(30)
+        cat_repo.list_entries.reset_mock()
+
+        view._pending_auto_check_paths.add(tmp_path / "pending.pklz")
+        view.schedule_live_refresh()
+        assert view._live_refresh_timer.isActive()
+
+        assert view.shutdown_worker(timeout_ms=2000) is True
+        assert not view._live_refresh_timer.isActive()
+        assert len(view._pending_auto_check_paths) == 0
+
+        end_wait = time.monotonic() + 0.1
+        while time.monotonic() < end_wait:
+            qapp.processEvents()
+            time.sleep(0.01)
+
+        assert cat_repo.list_entries.call_count == 0
+    finally:
+        view.shutdown_worker(timeout_ms=2000)
+
+
+def test_scanner_view_catalog_sync_progress_strip_lifecycle_and_silent_probe(
+    qapp: QApplication,
+    memory_db: DatabaseManager,
+    tmp_path: Path,
+) -> None:
+    """Catalog sync mutations show _scan_status_bar and slim _progress_bar with bare filename/tooltip/metric and hide on teardown; PROBE_AVAILABILITY stays silent."""
+    cand_repo, _, matcher_service, reconciler, _ = _create_mock_repos(tmp_path)
+    cand_repo.list_candidates.return_value = []
+    service, cat_repo, settings_repo = _build_real_catalog_service(memory_db, tmp_path)
+
+    long_name = "extremely_long_italo_disco_1985_vault_archive_volume_09.pklz"
+    long_file = tmp_path / long_name
+    long_file.write_bytes(b"PKLZLONG")
+
+    started = threading.Event()
+    release = threading.Event()
+    orig_inspect = service._builder.inspect_pklz.side_effect
+
+    def _gated_inspect(path: Path, compute_sha256: bool = True) -> PklzInspectionStats:
+        started.set()
+        release.wait(timeout=3.0)
+        return orig_inspect(path, compute_sha256=compute_sha256)
+
+    service._builder.inspect_pklz.side_effect = _gated_inspect
+
+    view = ScannerView(
+        candidate_repo=cand_repo,
+        catalog_repo=cat_repo,
+        matcher_service=matcher_service,
+        reconciler=reconciler,
+        settings_repo=settings_repo,
+        catalog_service=service,
+    )
+    try:
+        wait_for_thread_completion(view, ("_catalog_thread",), timeout_ms=3000)
+
+        # Idle state: hidden strip & progress bar
+        assert view._scan_status_bar.isHidden() is True
+        assert view._progress_bar.isHidden() is True
+
+        # Read-only availability probe keeps strip & progress bar silent/hidden
+        view.reload_databases(probe_availability=True)
+        assert view._scan_status_bar.isHidden() is True
+        assert view._progress_bar.isHidden() is True
+        wait_for_thread_completion(view, ("_catalog_thread",), timeout_ms=3000)
+        assert view._scan_status_bar.isHidden() is True
+        assert view._progress_bar.isHidden() is True
+
+        # Active ADD_FILES mutation shows strip & progress bar with bare filename, tooltip, and tabular counter
+        with patch(
+            "src.ui.views.scanner_view.QFileDialog.getOpenFileNames",
+            return_value=([str(long_file)], "PKLZ (*.pklz)"),
+        ):
+            view.on_add_pklz_files()
+
+        assert started.wait(timeout=2.0)
+        qapp.sendPostedEvents()
+        qapp.processEvents()
+
+        assert view._scan_status_bar.isHidden() is False
+        assert view._progress_bar.isHidden() is False
+
+        # Drive progress slot with a full path to verify bare filename, full tooltip, and tabular counter
+        view._on_catalog_sync_progress(2, 5, str(long_file))
+        expected_status = ui_strings.CATALOG_INDEXING_ITEM_FMT.format(filename=long_name)
+        expected_metric = ui_strings.CATALOG_PROGRESS_METRIC_FMT.format(
+            current=2, total=5, percent=40
+        )
+        assert view._status_label.text() == expected_status
+        assert view._status_label.toolTip() == expected_status
+        assert view._progress_metric_label.text() == expected_metric
+        assert view._progress_bar.value() == 40
+
+        release.set()
+        wait_for_thread_completion(view, ("_catalog_thread",), timeout_ms=3000)
+
+        # Teardown hides strip & progress bar when idle
+        assert view._scan_status_bar.isHidden() is True
+        assert view._progress_bar.isHidden() is True
+        assert view._progress_metric_label.text() == ""
+    finally:
+        release.set()
+        view.shutdown_worker(timeout_ms=2000)
+
+
+def test_scanner_view_active_scan_precedence_over_concurrent_catalog_sync(
+    qapp: QApplication,
+    memory_db: DatabaseManager,
+    tmp_path: Path,
+) -> None:
+    """Identification scan retains strip ownership over concurrent catalog sync, and scan teardown restores active catalog sync progress."""
+    cand_repo, _, _, reconciler, _ = _create_mock_repos(tmp_path)
+    cand = ScanCandidateRecord(
+        id=1,
+        file_path=tmp_path / "mystery_clip.mp3",
+        file_name="mystery_clip.mp3",
+        relative_path="mystery_clip.mp3",
+        file_size_bytes=1024,
+        status=ScanCandidateStatus.PENDING,
+    )
+    cand_repo.list_candidates.return_value = [cand]
+
+    service, cat_repo, settings_repo = _build_real_catalog_service(memory_db, tmp_path)
+
+    # Mock identification scan that pauses until scan_release is set
+    mock_multi = create_autospec(MultiEngineMatcherService, instance=True)
+    mock_multi.aclose = AsyncMock()
+    scan_started = threading.Event()
+    scan_release = threading.Event()
+
+    async def _gated_scan(candidate, options, on_step_progress=None, **kwargs):
+        if on_step_progress is not None:
+            on_step_progress(
+                ScanProgressUpdate(
+                    phase=ScanPhase.EXTRACTING,
+                    completed_steps=1,
+                    total_steps=2,
+                    phase_current=1,
+                    phase_total=1,
+                    detail_label=candidate.file_name,
+                    candidate_name=candidate.file_name,
+                )
+            )
+        scan_started.set()
+        while not scan_release.is_set():
+            await asyncio.sleep(0.01)
+        return MultiEngineCandidateResult(
+            candidate_path=candidate.file_path,
+            candidate_id=candidate.id,
+            matches=(),
+            engines_queried=(ENGINE_NAME_SHAZAM,),
+            elapsed_seconds=0.05,
+        )
+
+    mock_multi.match_candidate = AsyncMock(side_effect=_gated_scan)
+
+    # Prepare two catalog sync files: one finishes while scan runs, one stays active past scan teardown
+    quick_pklz = tmp_path / "quick_concurrent.pklz"
+    quick_pklz.write_bytes(b"QUICK")
+    slow_pklz = tmp_path / "slow_after_scan.pklz"
+    slow_pklz.write_bytes(b"SLOW")
+
+    slow_started = threading.Event()
+    slow_release = threading.Event()
+    orig_inspect = service._builder.inspect_pklz.side_effect
+
+    def _gated_inspect(path: Path, compute_sha256: bool = True) -> PklzInspectionStats:
+        if path.name == slow_pklz.name:
+            slow_started.set()
+            slow_release.wait(timeout=3.0)
+        return orig_inspect(path, compute_sha256=compute_sha256)
+
+    service._builder.inspect_pklz.side_effect = _gated_inspect
+
+    view = ScannerView(
+        candidate_repo=cand_repo,
+        catalog_repo=cat_repo,
+        matcher_service=mock_multi,
+        reconciler=reconciler,
+        settings_repo=settings_repo,
+        catalog_service=service,
+    )
+    try:
+        wait_for_thread_completion(view, ("_catalog_thread",), timeout_ms=3000)
+
+        view._cand_table.item(0, 0).setCheckState(Qt.CheckState.Checked)
+        view._cb_engine_local.setChecked(False)
+        view._cb_engine_shazam.setChecked(True)
+
+        # 1. Start identification scan
+        view.start_scan()
+        assert scan_started.wait(timeout=2.0)
+        qapp.sendPostedEvents()
+        qapp.processEvents()
+
+        scan_status_before = view._status_label.text()
+        scan_metric_before = view._progress_metric_label.text()
+        scan_value_before = view._progress_bar.value()
+        assert "mystery_clip.mp3" in scan_status_before
+        assert view._scan_status_bar.isHidden() is False
+        assert view._progress_bar.isHidden() is False
+
+        # 2. Run a quick catalog sync to completion WHILE scan is still running:
+        #    must NOT overwrite visible scan status OR hide strip on catalog teardown
+        with patch(
+            "src.ui.views.scanner_view.QFileDialog.getOpenFileNames",
+            return_value=([str(quick_pklz)], "PKLZ (*.pklz)"),
+        ):
+            view.on_add_pklz_files()
+        wait_for_thread_completion(view, ("_catalog_thread",), timeout_ms=3000)
+
+        assert view._scan_status_bar.isHidden() is False
+        assert view._progress_bar.isHidden() is False
+        assert view._status_label.text() == scan_status_before
+        assert view._progress_metric_label.text() == scan_metric_before
+        assert view._progress_bar.value() == scan_value_before
+
+        # 3. Start a slow catalog sync while scan is running, emit catalog progress, then finish scan:
+        #    scan teardown must keep strip/bar visible and restore the cached catalog sync snapshot
+        with patch(
+            "src.ui.views.scanner_view.QFileDialog.getOpenFileNames",
+            return_value=([str(slow_pklz)], "PKLZ (*.pklz)"),
+        ):
+            view.on_add_pklz_files()
+        assert slow_started.wait(timeout=2.0)
+        qapp.sendPostedEvents()
+        qapp.processEvents()
+
+        view._on_catalog_sync_progress(1, 2, str(slow_pklz))
+        # Scan still owns the strip while running
+        assert view._status_label.text() == scan_status_before
+        assert view._progress_bar.value() == scan_value_before
+
+        # Now let scan finish while slow catalog sync is still active
+        scan_release.set()
+        scan_thread = view._worker_thread
+        assert scan_thread is not None
+        wait_for_qthread_finished(scan_thread, timeout_ms=3000)
+        qapp.sendPostedEvents()
+        qapp.processEvents()
+
+        expected_cat_status = ui_strings.CATALOG_INDEXING_ITEM_FMT.format(
+            filename=slow_pklz.name
+        )
+        expected_cat_metric = ui_strings.CATALOG_PROGRESS_METRIC_FMT.format(
+            current=1, total=2, percent=50
+        )
+        assert view._worker_thread is None
+        assert view._scan_status_bar.isHidden() is False
+        assert view._progress_bar.isHidden() is False
+        assert view._status_label.text() == expected_cat_status
+        assert view._status_label.toolTip() == expected_cat_status
+        assert view._progress_metric_label.text() == expected_cat_metric
+        assert view._progress_bar.value() == 50
+
+        # Finally release slow catalog sync -> strip & bar hide cleanly when both are idle
+        slow_release.set()
+        wait_for_thread_completion(view, ("_catalog_thread",), timeout_ms=3000)
+        assert view._scan_status_bar.isHidden() is True
+        assert view._progress_bar.isHidden() is True
+        assert view._progress_metric_label.text() == ""
+    finally:
+        scan_release.set()
+        slow_release.set()
         view.shutdown_worker(timeout_ms=2000)

@@ -135,6 +135,7 @@ class CatalogService:
         force_reindex: bool = False,
         cancel_event: threading.Event | None = None,
         progress_callback: Callable[[int, int, str], None] | None = None,
+        on_entry_indexed: Callable[[PklzCatalogEntry], None] | None = None,
     ) -> LibrarySyncResult:
         """Link and index standalone .pklz files in place without copying data."""
         if cancel_event is not None and cancel_event.is_set():
@@ -175,7 +176,7 @@ class CatalogService:
             enclosing_folder = self._find_enclosing_folder(resolved_file, folder_sources)
 
             try:
-                indexed = self._index_single_pklz(
+                entry = self._index_single_pklz(
                     resolved_file,
                     root_dir=enclosing_folder,
                     force_reindex=force_reindex,
@@ -185,8 +186,10 @@ class CatalogService:
                         resolved_file, LibrarySourceType.FILE, is_builtin=False
                     )
                 added_paths.append(resolved_file)
-                if indexed:
+                if entry is not None:
                     new_or_updated += 1
+                    if on_entry_indexed is not None:
+                        on_entry_indexed(entry)
                 else:
                     skipped_unchanged += 1
             except (FingerprintBuilderError, OSError) as exc:
@@ -211,6 +214,7 @@ class CatalogService:
         force_reindex: bool = False,
         cancel_event: threading.Event | None = None,
         progress_callback: Callable[[int, int, str], None] | None = None,
+        on_entry_indexed: Callable[[PklzCatalogEntry], None] | None = None,
     ) -> LibrarySyncResult:
         """Register an external folder as a linked library source and index its .pklz files."""
         if not folder.is_dir():
@@ -240,14 +244,16 @@ class CatalogService:
                 progress_callback(idx + 1, total_files, resolved_file.name)
 
             try:
-                indexed = self._index_single_pklz(
+                entry = self._index_single_pklz(
                     resolved_file,
                     root_dir=resolved_folder,
                     force_reindex=force_reindex,
                 )
                 added_paths.append(resolved_file)
-                if indexed:
+                if entry is not None:
                     new_or_updated += 1
+                    if on_entry_indexed is not None:
+                        on_entry_indexed(entry)
                 else:
                     skipped_unchanged += 1
             except (FingerprintBuilderError, OSError) as exc:
@@ -308,6 +314,7 @@ class CatalogService:
         force_reindex: bool = False,
         cancel_event: threading.Event | None = None,
         progress_callback: Callable[[int, int, str], None] | None = None,
+        on_entry_indexed: Callable[[PklzCatalogEntry], None] | None = None,
     ) -> LibrarySyncResult:
         """Synchronize all registered library sources while preserving offline entries."""
         if cancel_event is not None and cancel_event.is_set():
@@ -361,14 +368,16 @@ class CatalogService:
                 progress_callback(idx + 1, total_files, resolved_file.name)
 
             try:
-                indexed = self._index_single_pklz(
+                entry = self._index_single_pklz(
                     resolved_file,
                     root_dir=root_dir,
                     force_reindex=force_reindex,
                 )
-                if indexed:
+                if entry is not None:
                     new_or_updated += 1
                     added_paths.append(resolved_file)
+                    if on_entry_indexed is not None:
+                        on_entry_indexed(entry)
                 else:
                     skipped_unchanged += 1
             except (FingerprintBuilderError, OSError) as exc:
@@ -486,6 +495,7 @@ class CatalogService:
         force_reindex: bool = False,
         cancel_event: threading.Event | None = None,
         progress_callback: Callable[[int, int, str], None] | None = None,
+        on_entry_indexed: Callable[[PklzCatalogEntry], None] | None = None,
     ) -> ReconciliationResult:
         """Scan root_dir recursively for .pklz databases, extract metadata, and synchronize the catalog."""
         if not root_dir.is_dir():
@@ -509,13 +519,15 @@ class CatalogService:
                 progress_callback(idx + 1, total_files, resolved_file.name)
 
             try:
-                indexed = self._index_single_pklz(
+                entry = self._index_single_pklz(
                     resolved_file,
                     root_dir=resolved_root,
                     force_reindex=force_reindex,
                 )
-                if indexed:
+                if entry is not None:
                     new_or_updated += 1
+                    if on_entry_indexed is not None:
+                        on_entry_indexed(entry)
             except (FingerprintBuilderError, OSError) as exc:
                 logger.warning(
                     "Failed to inspect %s during reconciliation: %s",
@@ -686,14 +698,14 @@ class CatalogService:
         resolved_file: Path,
         root_dir: Path | None,
         force_reindex: bool = False,
-    ) -> bool:
-        """Inspect and upsert a single .pklz file. Returns True if newly indexed/updated, False if skipped."""
+    ) -> PklzCatalogEntry | None:
+        """Inspect and upsert a single .pklz file. Returns the persisted entry, or None if skipped."""
         curr_size = resolved_file.stat().st_size
         existing = self._repo.get_by_path(resolved_file)
 
         # Fast path: skip re-reading pickle when already indexed with identical byte size
         if not force_reindex and existing is not None and existing.file_size_bytes == curr_size:
-            return False
+            return None
 
         stats = self._builder.inspect_pklz(resolved_file, compute_sha256=True)
         prefix, batch_idx = extract_prefix_and_batch(resolved_file, root_dir)
@@ -709,7 +721,7 @@ class CatalogService:
         )
         if stats.track_names:
             self._repo.upsert_track_cache(entry.id, stats.track_names)
-        return True
+        return entry
 
     def _build_sync_result(
         self,

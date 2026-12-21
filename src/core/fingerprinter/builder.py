@@ -818,6 +818,7 @@ class FingerprintBuilderService:
         density: float = AUDFPRINT_DEFAULT_DENSITY,
         cancel_event: threading.Event | None = None,
         progress_callback: Callable[[int, int, str], None] | None = None,
+        on_batch_built: Callable[[FingerprintBatchResult], None] | None = None,
     ) -> list[FingerprintBatchResult]:
         """Compile a collection of audio tracks into batched .pklz databases and catalog them."""
         batches = partition_into_batches(audio_files, batch_size=batch_size)
@@ -893,16 +894,17 @@ class FingerprintBuilderService:
                 catalog_entry = self.register_in_catalog(
                     stats, prefix_label=archive_prefix, batch_index=batch_idx)
 
-                results.append(
-                    FingerprintBatchResult(
-                        batch_index=batch_idx,
-                        pklz_path=final_path,
-                        stats=stats,
-                        catalog_entry=catalog_entry,
-                        unreadable_files=tuple(unreadable),
-                        elapsed_seconds=elapsed,
-                    )
+                batch_result = FingerprintBatchResult(
+                    batch_index=batch_idx,
+                    pklz_path=final_path,
+                    stats=stats,
+                    catalog_entry=catalog_entry,
+                    unreadable_files=tuple(unreadable),
+                    elapsed_seconds=elapsed,
                 )
+                results.append(batch_result)
+                if on_batch_built is not None:
+                    on_batch_built(batch_result)
 
             return results
         finally:

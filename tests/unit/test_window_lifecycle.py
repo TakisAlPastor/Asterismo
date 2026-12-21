@@ -25,6 +25,7 @@ from src.core.database.candidate_repository import CandidateRepository
 from src.core.database.catalog_repository import CatalogRepository
 from src.core.database.settings_repository import SettingsRepository
 from src.core.fingerprinter.catalog_service import CatalogService
+from src.core.harvester.service import HarvesterService
 from src.core.matcher.candidate_reconciler import (
     CandidateReconciler,
     CandidateVerificationResult,
@@ -39,8 +40,11 @@ from src.ui.views.scanner_view import ScannerView
 
 def _build_cross_wired_window(
     tmp_path: Path,
+    *,
+    include_catalog: bool = True,
+    include_harvester: bool = False,
 ) -> tuple[MainWindow, MagicMock, MagicMock, ScannerView]:
-    """Construct a MainWindow with autospec catalog/scanner backends for wiring tests."""
+    """Construct a MainWindow with autospec catalog/scanner/harvester backends for wiring tests."""
     settings_repo = create_autospec(SettingsRepository, instance=True)
     settings_repo.load.return_value = AppSettings(
         paths=WorkspacePaths.default(tmp_path)
@@ -50,12 +54,18 @@ def _build_cross_wired_window(
 
     catalog_service = create_autospec(CatalogService, instance=True)
     catalog_service.list_catalog.return_value = []
+    catalog_service.list_sources.return_value = []
     catalog_service.get_catalog_summary.return_value = {
         "total_databases": 0,
         "total_tracks": 0,
         "total_hashes": 0,
         "total_size_bytes": 0,
     }
+
+    harvester_service = None
+    if include_harvester:
+        harvester_service = create_autospec(HarvesterService, instance=True)
+        harvester_service.list_queue.return_value = []
 
     candidate_repo = create_autospec(CandidateRepository, instance=True)
     candidate_repo.list_candidates.return_value = []
@@ -79,7 +89,8 @@ def _build_cross_wired_window(
         secrets_store=secrets_store,
         doctor_service=create_autospec(DependencyDoctorService, instance=True),
         process_runner=create_autospec(SilentProcessRunner, instance=True),
-        catalog_service=catalog_service,
+        harvester_service=harvester_service,
+        catalog_service=catalog_service if include_catalog else None,
         scanner_view=real_scanner_view,
     )
     return window, catalog_service, catalog_repo, real_scanner_view
@@ -451,3 +462,118 @@ def test_main_window_close_shuts_down_multi_worker_catalog_and_scanner_views_bou
         close_entered.set()
         track_release.set()
         verify_release.set()
+
+
+def _wait_until(qapp: QApplication, predicate: object, timeout_s: float = 1.5) -> bool:
+    """Pump Qt events until `predicate()` returns True or `timeout_s` elapses."""
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        qapp.processEvents()
+        if callable(predicate) and predicate():
+            return True
+        time.sleep(0.01)
+    qapp.processEvents()
+    return bool(callable(predicate) and predicate())
+
+
+def _make_entry(tmp_path: Path, name: str, entry_id: int) -> PklzCatalogEntry:
+    return PklzCatalogEntry(
+        id=entry_id,
+        file_path=tmp_path / name,
+        file_name=name,
+        prefix_label="live",
+        batch_index=entry_id,
+        track_count=3,
+        total_hashes=100,
+        file_size_bytes=512,
+        sha256_hash=f"sha-{entry_id}",
+    )
+
+
+def test_main_window_propagates_catalog_entry_indexed_across_all_views_without_loops(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    """Verify throttled live propagation across CatalogView, ScannerView, and HarvesterView with zero loops."""
+    window, catalog_service, catalog_repo, real_scanner_view = _build_cross_wired_window(
+        tmp_path, include_catalog=True, include_harvester=True
+    )
+    try:
+        real_catalog_view = window.catalog_view
+        real_harvester_view = window.harvester_view
+        assert real_catalog_view is not None
+        assert real_harvester_view is not None
+
+        catalog_emissions: list[object] = []
+        scanner_emissions: list[object] = []
+        harvester_emissions: list[object] = []
+        real_catalog_view.catalog_entry_indexed.connect(catalog_emissions.append)
+        real_scanner_view.catalog_entry_indexed.connect(scanner_emissions.append)
+        real_harvester_view.catalog_entry_indexed.connect(harvester_emissions.append)
+
+        # 1. DatabaseCatalogView -> ScannerView (throttled live refresh, no re-emission)
+        entry_a = _make_entry(tmp_path, "from_catalog.pklz", 1)
+        catalog_repo.list_entries.reset_mock()
+        real_catalog_view.catalog_entry_indexed.emit(entry_a)
+        assert not catalog_repo.list_entries.called
+        assert _wait_until(qapp, lambda: catalog_repo.list_entries.called)
+        assert len(catalog_emissions) == 1
+        assert scanner_emissions == []
+        assert harvester_emissions == []
+
+        # 2. ScannerView -> DatabaseCatalogView (throttled live refresh, no re-emission)
+        entry_b = _make_entry(tmp_path, "from_scanner.pklz", 2)
+        catalog_service.list_catalog.reset_mock()
+        real_scanner_view.catalog_entry_indexed.emit(entry_b)
+        assert not catalog_service.list_catalog.called
+        assert _wait_until(qapp, lambda: catalog_service.list_catalog.called)
+        assert len(catalog_emissions) == 1
+        assert len(scanner_emissions) == 1
+        assert harvester_emissions == []
+
+        # 3. HarvesterView -> DatabaseCatalogView & ScannerView (both refresh live, no loops)
+        entry_c = _make_entry(tmp_path, "from_harvester.pklz", 3)
+        catalog_service.list_catalog.reset_mock()
+        catalog_repo.list_entries.reset_mock()
+        real_harvester_view.catalog_entry_indexed.emit(entry_c)
+        assert not catalog_service.list_catalog.called
+        assert not catalog_repo.list_entries.called
+        assert _wait_until(
+            qapp,
+            lambda: catalog_service.list_catalog.called and catalog_repo.list_entries.called,
+        )
+        assert len(catalog_emissions) == 1
+        assert len(scanner_emissions) == 1
+        assert len(harvester_emissions) == 1
+    finally:
+        window.close()
+
+
+def test_main_window_wires_harvester_to_scanner_when_catalog_view_is_none(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    """Verify HarvesterView live and completion signals reach ScannerView even without DatabaseCatalogView."""
+    window, _catalog_service, catalog_repo, real_scanner_view = _build_cross_wired_window(
+        tmp_path, include_catalog=False, include_harvester=True
+    )
+    try:
+        assert window.catalog_view is None
+        real_harvester_view = window.harvester_view
+        assert real_harvester_view is not None
+
+        scanner_emissions: list[object] = []
+        real_scanner_view.catalog_entry_indexed.connect(scanner_emissions.append)
+
+        # Incremental live propagation from Harvester -> Scanner
+        entry = _make_entry(tmp_path, "harvester_only.pklz", 10)
+        catalog_repo.list_entries.reset_mock()
+        real_harvester_view.catalog_entry_indexed.emit(entry)
+        assert not catalog_repo.list_entries.called
+        assert _wait_until(qapp, lambda: catalog_repo.list_entries.called)
+        assert scanner_emissions == []
+
+        # Authoritative completion signal from Harvester -> Scanner
+        catalog_repo.list_entries.reset_mock()
+        real_harvester_view.catalog_updated.emit()
+        assert catalog_repo.list_entries.called
+    finally:
+        window.close()

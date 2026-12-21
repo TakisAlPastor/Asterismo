@@ -61,6 +61,7 @@ class HarvesterView(QWidget):
 
     log_requested = Signal(str)
     catalog_updated = Signal()
+    catalog_entry_indexed = Signal(object)  # PklzCatalogEntry
 
     def __init__(
         self,
@@ -489,21 +490,40 @@ class HarvesterView(QWidget):
         thread = self._worker_thread
         worker = self._worker
 
+        disconnected = False
+
         def _disconnect() -> None:
+            nonlocal disconnected
+            if disconnected:
+                return
+            disconnected = True
             if worker is not None:
-                for sig, slot in (
+                pairs: list[tuple[object, object]] = [
                     (worker.log_emitted, self.log_requested),
                     (worker.status_changed, self._status_label.setText),
                     (worker.progress_updated, self.on_worker_progress),
-                    (worker.task_updated, self.on_worker_task_updated),
-                    (worker.backoff_triggered, self.on_worker_backoff),
-                    (worker.queue_completed, self.on_queue_finished),
-                    (worker.disk_completed, self.on_disk_finished),
-                    (worker.error_occurred, self._on_queue_error),
-                    (worker.error_occurred, self._on_disk_error),
-                ):
+                    (worker.catalog_entry_added, self.catalog_entry_indexed),
+                ]
+                mode = getattr(worker, "_mode", None)
+                if mode == "disk":
+                    pairs.extend(
+                        (
+                            (worker.disk_completed, self.on_disk_finished),
+                            (worker.error_occurred, self._on_disk_error),
+                        )
+                    )
+                else:
+                    pairs.extend(
+                        (
+                            (worker.task_updated, self.on_worker_task_updated),
+                            (worker.backoff_triggered, self.on_worker_backoff),
+                            (worker.queue_completed, self.on_queue_finished),
+                            (worker.error_occurred, self._on_queue_error),
+                        )
+                    )
+                for sig, slot in pairs:
                     try:
-                        sig.disconnect(slot)
+                        sig.disconnect(slot)  # type: ignore[attr-defined]
                     except RuntimeError:
                         pass
             if thread is not None:
@@ -512,6 +532,7 @@ class HarvesterView(QWidget):
                 except RuntimeError:
                     pass
 
+        _disconnect()
         stopped = shutdown_qthread(
             thread,
             worker,
@@ -563,6 +584,7 @@ class HarvesterView(QWidget):
         self._worker.progress_updated.connect(self.on_worker_progress)
         self._worker.task_updated.connect(self.on_worker_task_updated)
         self._worker.backoff_triggered.connect(self.on_worker_backoff)
+        self._worker.catalog_entry_added.connect(self.catalog_entry_indexed)
         self._worker.queue_completed.connect(self.on_queue_finished)
         self._worker.error_occurred.connect(self._on_queue_error)
         self._worker.finished.connect(self._worker_thread.quit)
@@ -603,6 +625,7 @@ class HarvesterView(QWidget):
         self._worker.log_emitted.connect(self.log_requested)
         self._worker.status_changed.connect(self._status_label.setText)
         self._worker.progress_updated.connect(self.on_worker_progress)
+        self._worker.catalog_entry_added.connect(self.catalog_entry_indexed)
         self._worker.disk_completed.connect(self.on_disk_finished)
         self._worker.error_occurred.connect(self._on_disk_error)
         self._worker.finished.connect(self._worker_thread.quit)
