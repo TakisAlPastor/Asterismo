@@ -2,7 +2,7 @@
 
 ## 1. Core Progress Domain Model & Weighted Tracker
 
-- [ ] 1.1 [TDD] Write failing unit tests in `tests/unit/test_scan_progress.py` covering `ScanPhase`, `ScanProgressUpdate` percentage clamping, and `ScanProgressTracker` monotonicity, phase weighting (`Quick`, `Long`, `Both`, local-only, cloud-only, mixed), early-stop unit crediting, skipped-item crediting, and zero-work edge cases; add `ScanPhase` and `ScanProgressUpdate` to `src/core/config/models.py` and implement `ScanProgressTracker` in `src/core/matcher/progress.py`, then verify with `pytest tests/unit/test_scan_progress.py`.
+- [x] 1.1 [TDD] Write failing unit tests in `tests/unit/test_scan_progress.py` covering `ScanPhase`, `ScanProgressUpdate` percentage clamping, and `ScanProgressTracker` monotonicity, phase weighting (`Quick`, `Long`, `Both`, local-only, cloud-only, mixed), early-stop unit crediting, skipped-item crediting, and zero-work edge cases; add `ScanPhase` and `ScanProgressUpdate` to `src/core/config/models.py` and implement `ScanProgressTracker` in `src/core/matcher/progress.py`, then verify with `pytest tests/unit/test_scan_progress.py`.
 
 ## 2. Local and Multi-Engine Matcher Progress Callbacks
 

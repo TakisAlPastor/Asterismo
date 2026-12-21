@@ -22,6 +22,10 @@ from src.core.matcher.multi_matcher import (
     MultiEngineCandidateResult,
     MultiEngineMatcherService,
 )
+from src.core.matcher.progress import (
+    ScanProgressTracker,
+    count_nonzero_variations,
+)
 
 __all__ = [
     "CandidateIngestionResult",
@@ -36,5 +40,7 @@ __all__ = [
     "LocalMatcherService",
     "MultiEngineCandidateResult",
     "MultiEngineMatcherService",
+    "ScanProgressTracker",
     "classify_dropped_paths",
+    "count_nonzero_variations",
 ]
