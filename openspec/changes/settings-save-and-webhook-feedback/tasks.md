@@ -14,7 +14,7 @@
 
 ## 2. Non-Blocking WebhookTestWorker with Cooperative Cancellation *(Session 1 — Continue in same chat as Group 1)*
 
-- [ ] 2.1 (TDD) Write failing unit tests in `tests/unit/test_webhook_worker.py` covering `WebhookTestWorker` success and failure `test_completed(bool, str)` emissions with an injected fake service factory, secret URL redaction in failure details, pre-start and mid-flight cooperative `cancel()` interrupting an active async request/sleep without emitting `test_completed`, and guaranteed `finished` emission; then implement `WebhookTestWorker` in `src/ui/workers/webhook_worker.py`, export it in `src/ui/workers/__init__.py`, and verify `pytest tests/unit/test_webhook_worker.py` passes.
+- [x] 2.1 (TDD) Write failing unit tests in `tests/unit/test_webhook_worker.py` covering `WebhookTestWorker` success and failure `test_completed(bool, str)` emissions with an injected fake service factory, secret URL redaction in failure details, pre-start and mid-flight cooperative `cancel()` interrupting an active async request/sleep without emitting `test_completed`, and guaranteed `finished` emission; then implement `WebhookTestWorker` in `src/ui/workers/webhook_worker.py`, export it in `src/ui/workers/__init__.py`, and verify `pytest tests/unit/test_webhook_worker.py` passes.
 
 ## 3. SettingsView Dirty Tracking, Persisted Credential Pills, and Operate-Mode Layout *(Session 2 — Start a new chat)*
 
