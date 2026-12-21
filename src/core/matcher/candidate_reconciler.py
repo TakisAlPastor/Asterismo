@@ -121,7 +121,16 @@ class CandidateReconciler:
                         if os.path.splitext(filename)[1].lower() not in self._extensions:
                             continue
                         logical_path = Path(dirpath) / filename
-                        rel = logical_path.relative_to(path)
+                        try:
+                            rel = logical_path.relative_to(path)
+                        except ValueError:
+                            if path.anchor:
+                                try:
+                                    rel = logical_path.relative_to(logical_path.anchor)
+                                except ValueError:
+                                    rel = Path(logical_path.name)
+                            else:
+                                raise
                         rel_str = (
                             f"{path.name}/{rel.as_posix()}"
                             if path.name

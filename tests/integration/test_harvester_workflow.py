@@ -9,7 +9,7 @@ from PySide6.QtWidgets import QApplication
 from src.core.config.models import HarvestTaskStatus
 from src.main import bootstrap_application
 from tests.helpers.audio_helpers import create_synthetic_wav
-from tests.helpers.qt_helpers import wait_for_signal
+from tests.helpers.qt_helpers import wait_for_qthread_finished
 
 pytestmark = pytest.mark.integration
 
@@ -98,8 +98,7 @@ def test_harvester_worker_qthread_end_to_end_pipeline(
         assert worker_thread is not None
         hv._worker.error_occurred.connect(errors.append)
 
-        if hv._worker_thread is not None and not worker_thread.isFinished():
-            assert wait_for_signal(worker_thread.finished, timeout_ms=15000) is True
+        wait_for_qthread_finished(worker_thread, timeout_ms=15000)
 
         qapp.sendPostedEvents()
         qapp.processEvents()
