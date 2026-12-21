@@ -33,6 +33,7 @@ class CatalogSyncWorker(QObject):
 
     progress_updated = Signal(int, int, str)
     status_changed = Signal(str)
+    entry_indexed = Signal(object)  # PklzCatalogEntry
     sync_completed = Signal(object)  # LibrarySyncResult
     availability_probed = Signal(object)  # dict[Path, bool]
     error_occurred = Signal(str)
@@ -93,6 +94,7 @@ class CatalogSyncWorker(QObject):
                     force_reindex=self._force_reindex,
                     cancel_event=self._cancel_event,
                     progress_callback=self.progress_updated.emit,
+                    on_entry_indexed=self.entry_indexed.emit,
                 )
             elif mode == CatalogSyncMode.ADD_FILES:
                 self.status_changed.emit(ui_strings.CATALOG_ADDING_FILES)
@@ -101,6 +103,7 @@ class CatalogSyncWorker(QObject):
                     force_reindex=self._force_reindex,
                     cancel_event=self._cancel_event,
                     progress_callback=self.progress_updated.emit,
+                    on_entry_indexed=self.entry_indexed.emit,
                 )
             else:  # CatalogSyncMode.LINK_FOLDER
                 if self._folder is None:
@@ -113,6 +116,7 @@ class CatalogSyncWorker(QObject):
                     force_reindex=self._force_reindex,
                     cancel_event=self._cancel_event,
                     progress_callback=self.progress_updated.emit,
+                    on_entry_indexed=self.entry_indexed.emit,
                 )
 
             if not self._cancel_event.is_set():

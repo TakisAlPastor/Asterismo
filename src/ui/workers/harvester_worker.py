@@ -22,6 +22,7 @@ class HarvesterWorker(QObject):
     progress_updated = Signal(int, int, str)
     task_updated = Signal(int)
     backoff_triggered = Signal(float, str)
+    catalog_entry_added = Signal(object)  # PklzCatalogEntry
     queue_completed = Signal(object)  # HarvestRunSummary
     disk_completed = Signal(list)  # list[FingerprintBatchResult]
     error_occurred = Signal(str)
@@ -52,6 +53,7 @@ class HarvesterWorker(QObject):
             on_progress=self.progress_updated.emit,
             on_task_updated=self.task_updated.emit,
             on_backoff=self.backoff_triggered.emit,
+            on_catalog_entry_added=self.catalog_entry_added.emit,
         )
 
         try:

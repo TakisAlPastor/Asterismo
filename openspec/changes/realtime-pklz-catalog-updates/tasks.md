@@ -8,8 +8,8 @@
 
 ## 2. Background Worker Incremental Signal Bridges
 
-- [ ] 2.1 Write failing tests in `tests/unit/test_catalog_worker.py` verifying `CatalogSyncWorker.entry_indexed` emits per newly indexed/updated `PklzCatalogEntry` across `ADD_FILES`, `LINK_FOLDER`, and `SYNC_ALL` while remaining silent on unchanged skips and `PROBE_AVAILABILITY`, then wire `entry_indexed = Signal(object)` in `src/ui/workers/catalog_worker.py` and verify `pytest tests/unit/test_catalog_worker.py` passes.
-- [ ] 2.2 Write failing tests in `tests/unit/test_harvester_worker.py` verifying `HarvesterWorker.catalog_entry_added` forwards `HarvesterCallbacks.on_catalog_entry_added` in both `queue` and `disk` modes, then wire `catalog_entry_added = Signal(object)` in `src/ui/workers/harvester_worker.py` and verify `pytest tests/unit/test_harvester_worker.py` passes.
+- [x] 2.1 Write failing tests in `tests/unit/test_catalog_worker.py` verifying `CatalogSyncWorker.entry_indexed` emits per newly indexed/updated `PklzCatalogEntry` across `ADD_FILES`, `LINK_FOLDER`, and `SYNC_ALL` while remaining silent on unchanged skips and `PROBE_AVAILABILITY`, then wire `entry_indexed = Signal(object)` in `src/ui/workers/catalog_worker.py` and verify `pytest tests/unit/test_catalog_worker.py` passes.
+- [x] 2.2 Write failing tests in `tests/unit/test_harvester_worker.py` verifying `HarvesterWorker.catalog_entry_added` forwards `HarvesterCallbacks.on_catalog_entry_added` in both `queue` and `disk` modes, then wire `catalog_entry_added = Signal(object)` in `src/ui/workers/harvester_worker.py` and verify `pytest tests/unit/test_harvester_worker.py` passes.
 
 ## 3. DatabaseCatalogView Live Coalescing and Status Strip
 
