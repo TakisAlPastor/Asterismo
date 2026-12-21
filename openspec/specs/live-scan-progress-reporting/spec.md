@@ -1,10 +1,10 @@
-# Spec Delta
+# live-scan-progress-reporting Specification
 
 ## Purpose
 
 Provides real-time, step-by-step progress calculation, borderless slim progress bar rendering, and visible active-scan phase status in the Scanner workbench across single-track and batch scans.
 
-## ADDED Requirements
+## Requirements
 
 ### Requirement: Monotonic Step-Based Scan Progress Calculation
 Identification scans MUST compute total work units upfront across active stages and advance progress monotonically from 0% to 100% as extraction, database matching, cloud engine queries, and Long Scan synthesis steps complete, crediting skipped work when early-stop or error skipping occurs.
