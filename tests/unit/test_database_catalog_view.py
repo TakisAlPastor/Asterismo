@@ -9,7 +9,7 @@ from unittest.mock import MagicMock, create_autospec, patch
 
 from PySide6.QtCore import QMimeData, QPointF, Qt, QUrl
 from PySide6.QtGui import QDropEvent
-from PySide6.QtWidgets import QApplication, QFrame, QLabel, QPushButton
+from PySide6.QtWidgets import QApplication, QFrame, QLabel, QPushButton, QSizePolicy
 
 from src.core.config.models import (
     AppSettings,
@@ -22,6 +22,7 @@ from src.core.database.settings_repository import SettingsRepository
 from src.core.fingerprinter.builder import FingerprintBuilderService, PklzInspectionStats
 from src.core.fingerprinter.catalog_service import CatalogService
 from src.ui import strings as ui_strings
+from src.ui.theme import SLIM_PROGRESS_HEIGHT
 from src.ui.views.database_catalog_view import DatabaseCatalogView
 from tests.helpers.qt_helpers import wait_for_thread_completion
 
@@ -487,4 +488,409 @@ def test_database_catalog_view_rapid_selection_latest_wins_and_cache_hit(
         assert view._pending_track_request is None
     finally:
         release_a.set()
+        view.shutdown_worker(timeout_ms=2000)
+
+
+def test_catalog_view_coalesces_live_entry_burst_and_flushes_on_completion(
+    qapp: QApplication,
+    memory_db: DatabaseManager,
+    tmp_path: Path,
+) -> None:
+    """Rapid entry_indexed bursts coalesce via fixed-window timer, update mid-sync, and flush on completion."""
+    service, settings_repo, _ = _build_catalog_stack(memory_db, tmp_path)
+
+    folder = tmp_path / "burst_folder"
+    folder.mkdir()
+    pklz_files = []
+    for idx in range(1, 7):
+        p = folder / f"pack_{idx:02d}.pklz"
+        p.write_bytes(b"PKLZ" * idx)
+        pklz_files.append(p)
+
+    mid_sync_reached = threading.Event()
+    release_rest = threading.Event()
+    orig_inspect = service._builder.inspect_pklz.side_effect
+
+    def _gated_inspect(path: Path, compute_sha256: bool = True) -> PklzInspectionStats:
+        if path.name == "pack_04.pklz":
+            mid_sync_reached.set()
+            release_rest.wait(timeout=3.0)
+        return orig_inspect(path, compute_sha256=compute_sha256)
+
+    service._builder.inspect_pklz.side_effect = _gated_inspect
+
+    view = DatabaseCatalogView(catalog_service=service, settings_repo=settings_repo)
+    try:
+        wait_for_thread_completion(view, _CATALOG_THREAD_ATTRS)
+        view._live_refresh_timer.setInterval(40)
+
+        emitted_entries: list[PklzCatalogEntry] = []
+        view.catalog_entry_indexed.connect(emitted_entries.append)
+
+        list_calls = 0
+        orig_list = service.list_catalog
+
+        def _counting_list() -> list[PklzCatalogEntry]:
+            nonlocal list_calls
+            list_calls += 1
+            return orig_list()
+
+        with patch.object(service, "list_catalog", side_effect=_counting_list):
+            with patch(
+                "src.ui.views.database_catalog_view.QFileDialog.getExistingDirectory",
+                return_value=str(folder),
+            ):
+                view.on_link_folder()
+
+            assert mid_sync_reached.wait(timeout=2.0)
+
+            # Pump Qt events past the coalescing interval while the worker is paused mid-sync
+            deadline = time.monotonic() + 0.35
+            while time.monotonic() < deadline and view._tree_widget.topLevelItemCount() < 3:
+                qapp.sendPostedEvents()
+                qapp.processEvents()
+                time.sleep(0.01)
+
+            # First 3 entries arrived and refreshed mid-sync without waiting for completion
+            assert view._tree_widget.topLevelItemCount() >= 3
+            assert int(view._card_databases[1].text().replace(",", "")) >= 3
+            assert len(emitted_entries) >= 3
+            # Coalesced: fewer SQLite refreshes than individual entries emitted
+            assert list_calls < len(emitted_entries) or list_calls <= 2
+
+            release_rest.set()
+            wait_for_thread_completion(view, _CATALOG_THREAD_ATTRS)
+
+            # Final authoritative flush happened immediately and cancelled any pending timer
+            assert not view._live_refresh_timer.isActive()
+            assert view._tree_widget.topLevelItemCount() == 6
+            assert view._card_databases[1].text() == "6"
+            assert len(emitted_entries) == 6
+
+            calls_after_completion = list_calls
+            # Wait past timer interval to confirm no trailing duplicate reload fires
+            end_wait = time.monotonic() + 0.1
+            while time.monotonic() < end_wait:
+                qapp.processEvents()
+                time.sleep(0.01)
+            assert list_calls == calls_after_completion
+    finally:
+        release_rest.set()
+        view.shutdown_worker(timeout_ms=2000)
+
+
+def test_catalog_view_live_refresh_preserves_selection_filter_scroll_and_updates_offline_cache(
+    qapp: QApplication,
+    memory_db: DatabaseManager,
+    tmp_path: Path,
+) -> None:
+    """External live entry marks offline path online without disk I/O and preserves filter, selection, and scroll."""
+    service, settings_repo, _ = _build_catalog_stack(memory_db, tmp_path)
+
+    files: list[Path] = []
+    for idx in range(1, 26):
+        p = tmp_path / f"euro_pack_{idx:02d}.pklz"
+        p.write_bytes(b"PKLZDATA")
+        files.append(p)
+    service.add_pklz_files(files)
+
+    view = DatabaseCatalogView(catalog_service=service, settings_repo=settings_repo)
+    view.resize(900, 360)
+    view.show()
+    try:
+        wait_for_thread_completion(view, _CATALOG_THREAD_ATTRS)
+        view._live_refresh_timer.setInterval(30)
+
+        # Mark one entry offline in memory cache and re-render
+        target_offline_entry = service.list_catalog()[0]
+        view._availability_cache[target_offline_entry.file_path] = False
+        view.refresh_catalog(probe_availability=False)
+        assert view._card_offline[1].text() == "1"
+
+        # Apply filter, select a middle row, and scroll down
+        view._search_input.setText("euro_pack")
+        qapp.processEvents()
+        selected_item = view._tree_widget.topLevelItem(12)
+        assert selected_item is not None
+        selected_path = selected_item.data(0, Qt.ItemDataRole.UserRole)
+        view._tree_widget.setCurrentItem(selected_item)
+        vbar = view._tree_widget.verticalScrollBar()
+        vbar.setValue(max(1, vbar.maximum() // 2))
+        qapp.processEvents()
+        saved_scroll = vbar.value()
+
+        # External live entry notification must NOT re-emit catalog_entry_indexed and must NOT touch Path.is_file
+        re_emitted: list[object] = []
+        view.catalog_entry_indexed.connect(re_emitted.append)
+
+        with patch.object(Path, "is_file", side_effect=AssertionError("is_file called on UI thread")):
+            view.on_external_catalog_entry_indexed(target_offline_entry)
+            deadline = time.monotonic() + 0.3
+            while time.monotonic() < deadline and view._live_refresh_timer.isActive():
+                qapp.processEvents()
+                time.sleep(0.01)
+            qapp.processEvents()
+
+        assert re_emitted == []
+        assert view._availability_cache[target_offline_entry.file_path] is True
+        assert view._card_offline[1].text() == "0"
+        assert view._search_input.text() == "euro_pack"
+        current_items = view._tree_widget.selectedItems()
+        assert len(current_items) == 1
+        assert current_items[0].data(0, Qt.ItemDataRole.UserRole) == selected_path
+        if saved_scroll > 0:
+            assert vbar.value() == saved_scroll
+    finally:
+        view.close()
+        view.shutdown_worker(timeout_ms=2000)
+
+
+def test_catalog_view_refresh_computes_summary_with_single_query(
+    qapp: QApplication,
+    tmp_path: Path,
+) -> None:
+    """refresh_catalog computes metric cards directly from list_catalog() without calling get_catalog_summary()."""
+    entries = [
+        PklzCatalogEntry(
+            id=1,
+            file_path=tmp_path / "a.pklz",
+            file_name="a.pklz",
+            prefix_label="a",
+            batch_index=1,
+            track_count=10,
+            total_hashes=500,
+            file_size_bytes=2048,
+            sha256_hash="sha_a",
+        ),
+        PklzCatalogEntry(
+            id=2,
+            file_path=tmp_path / "b.pklz",
+            file_name="b.pklz",
+            prefix_label="b",
+            batch_index=2,
+            track_count=15,
+            total_hashes=750,
+            file_size_bytes=4096,
+            sha256_hash="sha_b",
+        ),
+    ]
+    mock_service = create_autospec(CatalogService, instance=True)
+    mock_service.list_catalog.return_value = entries
+    mock_service.list_sources.return_value = []
+    mock_service.probe_availability.return_value = {e.file_path: True for e in entries}
+    mock_service.get_catalog_summary.side_effect = AssertionError(
+        "get_catalog_summary should not be called by refresh_catalog"
+    )
+
+    settings_repo = create_autospec(SettingsRepository, instance=True)
+    settings_repo.load.return_value = AppSettings(paths=WorkspacePaths.default(tmp_path))
+
+    view = DatabaseCatalogView(catalog_service=mock_service, settings_repo=settings_repo)
+    try:
+        wait_for_thread_completion(view, _CATALOG_THREAD_ATTRS)
+        mock_service.list_catalog.reset_mock()
+
+        view.refresh_catalog(probe_availability=False)
+
+        assert mock_service.list_catalog.call_count == 1
+        assert mock_service.get_catalog_summary.call_count == 0
+        assert view._card_databases[1].text() == "2"
+        assert view._card_tracks[1].text() == "25"
+        assert view._card_size[1].text() == "6.0 KB"
+    finally:
+        view.shutdown_worker(timeout_ms=2000)
+
+
+def test_catalog_view_shutdown_stops_coalescing_timer_and_disconnects_entry_indexed(
+    qapp: QApplication,
+    tmp_path: Path,
+) -> None:
+    """shutdown_worker stops pending coalescing timers and prevents late refreshes."""
+    mock_service = create_autospec(CatalogService, instance=True)
+    mock_service.list_catalog.return_value = []
+    mock_service.list_sources.return_value = []
+    mock_service.probe_availability.return_value = {}
+
+    settings_repo = create_autospec(SettingsRepository, instance=True)
+    settings_repo.load.return_value = AppSettings(paths=WorkspacePaths.default(tmp_path))
+
+    view = DatabaseCatalogView(catalog_service=mock_service, settings_repo=settings_repo)
+    try:
+        wait_for_thread_completion(view, _CATALOG_THREAD_ATTRS)
+        view._live_refresh_timer.setInterval(30)
+        mock_service.list_catalog.reset_mock()
+
+        view.schedule_live_refresh()
+        assert view._live_refresh_timer.isActive()
+
+        assert view.shutdown_worker(timeout_ms=2000) is True
+        assert not view._live_refresh_timer.isActive()
+
+        end_wait = time.monotonic() + 0.1
+        while time.monotonic() < end_wait:
+            qapp.processEvents()
+            time.sleep(0.01)
+
+        assert mock_service.list_catalog.call_count == 0
+    finally:
+        view.shutdown_worker(timeout_ms=2000)
+
+
+def test_catalog_view_status_strip_and_slim_progress_during_sync_and_probe(
+    qapp: QApplication,
+    memory_db: DatabaseManager,
+    tmp_path: Path,
+) -> None:
+    """Status strip and borderless 4px slim-progress show centralized progress during mutations, stay hidden on probe and idle."""
+    service, settings_repo, _ = _build_catalog_stack(memory_db, tmp_path)
+
+    long_name = "super_long_eurodance_1994_vinyl_rip_archive_collection_volume_01.pklz"
+    long_file = tmp_path / long_name
+    long_file.write_bytes(b"PKLZLONG")
+
+    started = threading.Event()
+    release = threading.Event()
+    orig_inspect = service._builder.inspect_pklz.side_effect
+
+    def _gated_inspect(path: Path, compute_sha256: bool = True) -> PklzInspectionStats:
+        started.set()
+        release.wait(timeout=3.0)
+        return orig_inspect(path, compute_sha256=compute_sha256)
+
+    service._builder.inspect_pklz.side_effect = _gated_inspect
+
+    view = DatabaseCatalogView(catalog_service=service, settings_repo=settings_repo)
+    try:
+        wait_for_thread_completion(view, _CATALOG_THREAD_ATTRS)
+
+        # Idle state: hidden strip & borderless slim-progress rail
+        assert view._status_bar.property("class") == "scan-status-bar"
+        assert view._status_bar.isHidden()
+        assert view._progress_bar.property("class") == "slim-progress"
+        assert view._progress_bar.height() == SLIM_PROGRESS_HEIGHT or (
+            view._progress_bar.maximumHeight() == SLIM_PROGRESS_HEIGHT
+            and view._progress_bar.minimumHeight() == SLIM_PROGRESS_HEIGHT
+        )
+        assert view._progress_bar.isHidden()
+        assert view._status_label.sizePolicy().horizontalPolicy() == QSizePolicy.Policy.Ignored
+        assert view._progress_metric_label.property("class") == "mono"
+
+        # Read-only availability probe keeps strip and progress bar hidden
+        view.probe_availability_async()
+        assert view._status_bar.isHidden()
+        assert view._progress_bar.isHidden()
+        wait_for_thread_completion(view, _CATALOG_THREAD_ATTRS)
+        assert view._status_bar.isHidden()
+        assert view._progress_bar.isHidden()
+
+        # Active mutation shows strip + progress bar with centralized copy, tooltip, and tabular metric
+        with patch(
+            "src.ui.views.database_catalog_view.QFileDialog.getOpenFileNames",
+            return_value=([str(long_file)], "PKLZ (*.pklz)"),
+        ):
+            view.on_add_pklz_files()
+
+        assert started.wait(timeout=2.0)
+        qapp.sendPostedEvents()
+        qapp.processEvents()
+
+        assert not view._status_bar.isHidden()
+        assert not view._progress_bar.isHidden()
+
+        # Drive progress slot with a full path to verify bare filename extraction, tooltip, and tabular counter
+        view._on_sync_progress(1, 4, str(long_file))
+        expected_status = ui_strings.CATALOG_INDEXING_ITEM_FMT.format(filename=long_name)
+        expected_metric = ui_strings.CATALOG_PROGRESS_METRIC_FMT.format(
+            current=1, total=4, percent=25
+        )
+        assert view._status_label.text() == expected_status
+        assert view._status_label.toolTip() == expected_status
+        assert view._progress_metric_label.text() == expected_metric
+        assert view._progress_bar.value() == 25
+
+        release.set()
+        wait_for_thread_completion(view, _CATALOG_THREAD_ATTRS)
+
+        # Teardown hides strip & progress rail cleanly when idle
+        assert view._status_bar.isHidden()
+        assert view._progress_bar.isHidden()
+        assert view._progress_metric_label.text() == ""
+    finally:
+        release.set()
+        view.shutdown_worker(timeout_ms=2000)
+
+
+def test_catalog_view_copy_to_builtin_shows_indeterminate_progress_and_hides_on_teardown(
+    qapp: QApplication,
+    memory_db: DatabaseManager,
+    tmp_path: Path,
+) -> None:
+    """Copy to Built-in Library shows status strip and indeterminate slim progress, then hides on teardown."""
+    service, settings_repo, _ = _build_catalog_stack(memory_db, tmp_path)
+    ext_file = tmp_path / "external_copy_target.pklz"
+    ext_file.write_bytes(b"EXT_COPY_DATA")
+    service.add_pklz_files([ext_file])
+
+    started = threading.Event()
+    release = threading.Event()
+    orig_copy = service.copy_to_library
+
+    def _gated_copy(*args, **kwargs):
+        started.set()
+        release.wait(timeout=3.0)
+        return orig_copy(*args, **kwargs)
+
+    view = DatabaseCatalogView(catalog_service=service, settings_repo=settings_repo)
+    try:
+        wait_for_thread_completion(view, _CATALOG_THREAD_ATTRS)
+
+        with patch.object(service, "copy_to_library", side_effect=_gated_copy):
+            view.start_copy_to_builtin(ext_file)
+            assert started.wait(timeout=2.0)
+            qapp.sendPostedEvents()
+            qapp.processEvents()
+
+            expected_copy_text = ui_strings.CATALOG_COPYING_FMT.format(name=ext_file.name)
+            assert not view._status_bar.isHidden()
+            assert not view._progress_bar.isHidden()
+            assert view._progress_bar.minimum() == 0
+            assert view._progress_bar.maximum() == 0
+            assert view._status_label.text() == expected_copy_text
+            assert view._status_label.toolTip() == expected_copy_text
+
+            release.set()
+            wait_for_thread_completion(view, _CATALOG_THREAD_ATTRS)
+
+        assert view._status_bar.isHidden()
+        assert view._progress_bar.isHidden()
+        assert view._progress_bar.maximum() == 100
+    finally:
+        release.set()
+        view.shutdown_worker(timeout_ms=2000)
+
+
+def test_catalog_view_clean_missing_uses_centralized_string(
+    qapp: QApplication,
+    memory_db: DatabaseManager,
+    tmp_path: Path,
+) -> None:
+    """clean_missing_entries formats status and log copy via CATALOG_CLEANED_MISSING_FMT."""
+    service, settings_repo, _ = _build_catalog_stack(memory_db, tmp_path)
+    missing_file = tmp_path / "vanished.pklz"
+    missing_file.write_bytes(b"PKLZ")
+    service.add_pklz_files([missing_file])
+    missing_file.unlink()
+
+    view = DatabaseCatalogView(catalog_service=service, settings_repo=settings_repo)
+    try:
+        wait_for_thread_completion(view, _CATALOG_THREAD_ATTRS)
+        logs: list[str] = []
+        view.log_requested.connect(logs.append)
+
+        view.clean_missing_entries()
+        wait_for_thread_completion(view, _CATALOG_THREAD_ATTRS)
+
+        expected = ui_strings.CATALOG_CLEANED_MISSING_FMT.format(count=1)
+        assert any(expected in line for line in logs)
+    finally:
         view.shutdown_worker(timeout_ms=2000)
