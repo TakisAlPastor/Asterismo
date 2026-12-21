@@ -24,6 +24,8 @@ from src.core.config.models import (
     ScanCandidateRecord,
     ScanMatchRecord,
     ScanMode,
+    ScanPhase,
+    ScanProgressUpdate,
 )
 from src.core.database.candidate_repository import CandidateRepository
 from src.core.database.connection import DatabaseManager
@@ -1010,3 +1012,176 @@ def test_single_candidate_long_scan_inverts_db_outer_with_pcm(
         assert details[MATCH_METADATA_VARIATION_KEY] == "Speed Drift (+4.17%)"
 
     asyncio.run(_run())
+
+
+def test_match_candidate_on_step_progress_quick_local_and_cloud_with_quota_error(
+    candidate_repo: CandidateRepository,
+    candidate_record: ScanCandidateRecord,
+    tmp_path: Path,
+) -> None:
+    """Quick Scan match_candidate emits monotonic local + cloud progress even on quota/engine errors."""
+    db1 = tmp_path / "db1.pklz"
+    db2 = tmp_path / "db2.pklz"
+    db1.write_bytes(b"DB1")
+    db2.write_bytes(b"DB2")
+
+    local_matcher = LocalMatcherService(candidate_repo=candidate_repo)
+    mock_shazam = _mock_adapter(ShazamAdapter, ENGINE_NAME_SHAZAM)
+    mock_shazam.identify = AsyncMock(side_effect=RecognitionQuotaExhaustedError("quota"))
+    mock_acoustid = _mock_adapter(AcoustIDAdapter, ENGINE_NAME_ACOUSTID)
+    mock_acoustid.identify = AsyncMock(side_effect=RecognitionEngineError("network"))
+
+    service = MultiEngineMatcherService(
+        candidate_repo=candidate_repo,
+        local_matcher=local_matcher,
+        cloud_adapters=(mock_shazam, mock_acoustid),
+    )
+
+    updates: list[ScanProgressUpdate] = []
+    ht = MagicMock(names=["Track"])
+
+    async def _run() -> None:
+        with (
+            patch("audfprint_analyze.Analyzer") as mock_analyzer_cls,
+            patch("hash_table.HashTable", return_value=ht),
+            patch("audfprint_match.Matcher") as mock_matcher_cls,
+        ):
+            mock_analyzer = MagicMock()
+            mock_analyzer.wavfile2hashes.return_value = [[10, 100]]
+            mock_analyzer.n_hop = 256
+            mock_analyzer.target_sr = 11025
+            mock_analyzer_cls.return_value = mock_analyzer
+
+            mock_matcher = MagicMock()
+            mock_matcher.match_hashes.return_value = []
+            mock_matcher_cls.return_value = mock_matcher
+
+            await service.match_candidate(
+                candidate_record,
+                MatchOptions(
+                    target_databases=(db1, db2),
+                    scan_mode=ScanMode.QUICK,
+                    enabled_engines=(
+                        ENGINE_NAME_AUDFPRINT,
+                        ENGINE_NAME_SHAZAM,
+                        ENGINE_NAME_ACOUSTID,
+                    ),
+                ),
+                on_step_progress=updates.append,
+            )
+
+    asyncio.run(_run())
+
+    phases = {u.phase for u in updates}
+    assert ScanPhase.EXTRACTING in phases
+    assert ScanPhase.MATCHING_DB in phases
+    assert ScanPhase.CLOUD_QUERY in phases
+    assert [u.completed_steps for u in updates] == sorted(u.completed_steps for u in updates)
+    assert updates[-1].completed_steps == updates[-1].total_steps
+    assert updates[-1].percent == 100
+
+
+def test_match_candidate_on_step_progress_long_and_both_early_stop(
+    candidate_repo: CandidateRepository,
+    candidate_record: ScanCandidateRecord,
+    tmp_path: Path,
+) -> None:
+    """Long Scan emits synthesis/DB/cloud progress, and Both early-stop credits skipped phases to 100%."""
+    db1 = tmp_path / "db1.pklz"
+    db2 = tmp_path / "db2.pklz"
+    db1.write_bytes(b"DB1")
+    db2.write_bytes(b"DB2")
+
+    var_path = tmp_path / "var1.wav"
+    var_path.write_bytes(b"VAR")
+
+    mock_synth = MagicMock(spec=VariationSynthesizerService)
+    mock_synth.synthesize_variations_pcm_parallel.return_value = [
+        (b"\x01\x00" * 128, "Pitch Shift (+1.0 st)"),
+    ]
+    fake_var = MagicMock(variation_path=var_path, label="Pitch Shift (+1.0 st)")
+    mock_synth.iterate_ephemeral_variations.return_value = iter([fake_var])
+
+    local_matcher = LocalMatcherService(candidate_repo=candidate_repo)
+    mock_shazam = _mock_adapter(ShazamAdapter, ENGINE_NAME_SHAZAM)
+    mock_shazam.identify = AsyncMock(return_value=())
+
+    service = MultiEngineMatcherService(
+        candidate_repo=candidate_repo,
+        local_matcher=local_matcher,
+        cloud_adapters=(mock_shazam,),
+        synthesizer=mock_synth,
+    )
+
+    long_updates: list[ScanProgressUpdate] = []
+    both_updates: list[ScanProgressUpdate] = []
+    ht = MagicMock(names=["Hit Track"])
+
+    async def _run() -> None:
+        with (
+            patch.object(
+                local_matcher,
+                "extract_hashes_from_pcm",
+                return_value=np.array([[10, 1234]], dtype=np.int32),
+            ),
+            patch("audfprint_analyze.Analyzer") as mock_analyzer_cls,
+            patch("hash_table.HashTable", return_value=ht),
+            patch("audfprint_match.Matcher") as mock_matcher_cls,
+        ):
+            mock_analyzer = MagicMock()
+            mock_analyzer.wavfile2hashes.return_value = [[10, 100]]
+            mock_analyzer.n_hop = 256
+            mock_analyzer.target_sr = 11025
+            mock_analyzer_cls.return_value = mock_analyzer
+
+            # Long Scan: no hits -> runs synthesis, DB matching, and permitted cloud
+            mock_matcher = MagicMock()
+            mock_matcher.match_hashes.return_value = []
+            mock_matcher_cls.return_value = mock_matcher
+
+            await service.match_candidate(
+                candidate_record,
+                MatchOptions(
+                    target_databases=(db1, db2),
+                    scan_mode=ScanMode.LONG,
+                    semitone_steps=(1.0,),
+                    speed_drift_steps=(),
+                    allow_cloud_long_scan=True,
+                    enabled_engines=(ENGINE_NAME_AUDFPRINT, ENGINE_NAME_SHAZAM),
+                ),
+                on_step_progress=long_updates.append,
+            )
+
+            # Both mode: Quick local early-stops in DB 1 -> skips DB 2, cloud, and entire Long phase
+            mock_matcher.match_hashes.return_value = [[0, 22, 0.0, 25]]
+            await service.match_candidate(
+                candidate_record,
+                MatchOptions(
+                    target_databases=(db1, db2),
+                    scan_mode=ScanMode.BOTH,
+                    semitone_steps=(1.0,),
+                    speed_drift_steps=(),
+                    allow_cloud_long_scan=True,
+                    stop_on_first_match=True,
+                    early_stop_threshold=15,
+                    enabled_engines=(ENGINE_NAME_AUDFPRINT, ENGINE_NAME_SHAZAM),
+                ),
+                on_step_progress=both_updates.append,
+            )
+
+    asyncio.run(_run())
+
+    long_phases = {u.phase for u in long_updates}
+    assert ScanPhase.SYNTHESIZING in long_phases
+    assert ScanPhase.LONG_MATCHING_DB in long_phases
+    assert ScanPhase.LONG_CLOUD_QUERY in long_phases
+    assert [u.completed_steps for u in long_updates] == sorted(
+        u.completed_steps for u in long_updates
+    )
+    assert long_updates[-1].percent == 100
+
+    assert [u.completed_steps for u in both_updates] == sorted(
+        u.completed_steps for u in both_updates
+    )
+    assert both_updates[-1].percent == 100
+    assert ScanPhase.SYNTHESIZING not in {u.phase for u in both_updates}

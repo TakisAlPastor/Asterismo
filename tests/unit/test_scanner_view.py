@@ -22,6 +22,8 @@ from src.core.config.models import (
     ScanCandidateStatus,
     ScanMatchRecord,
     ScanMode,
+    ScanPhase,
+    ScanProgressUpdate,
     SecretCredentials,
     WorkspacePaths,
 )
@@ -30,6 +32,7 @@ from src.core.database.candidate_repository import CandidateRepository
 from src.core.database.catalog_repository import CatalogRepository
 from src.core.database.settings_repository import SettingsRepository
 from src.core.fingerprinter.catalog_service import CatalogService
+from src.core.matcher.adapters.base import RecognitionEngineCancelledError
 from src.core.matcher.adapters.acoustid_adapter import AcoustIDAdapter
 from src.core.matcher.adapters.audiotag_adapter import AudioTagAdapter
 from src.core.matcher.candidate_reconciler import (
@@ -44,6 +47,7 @@ from src.core.matcher.multi_matcher import (
 )
 from src.core.process.binary_locator import BinaryLocator
 from src.core.process.runner import SilentProcessRunner
+from src.ui import strings as ui_strings
 from src.ui.views.scanner_view import ScannerView
 from tests.helpers.qt_helpers import (
     wait_for_qthread_finished,
@@ -635,5 +639,202 @@ def test_scanner_view_export_modal_vs_non_modal_and_clear_actions(
         cand_repo.delete_scanned_candidates.return_value = 2
         view.clear_scanned_candidates()
         cand_repo.delete_scanned_candidates.assert_called_once()
+    finally:
+        view.shutdown_worker(timeout_ms=2000)
+
+
+def test_scanner_view_live_progress_strip_lifecycle_and_monotonic_updates(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    """Active scan shows status strip and slim progress rail, updates monotonically with tooltip, and hides on teardown."""
+    cand_repo, cat_repo, _local, reconciler, settings_repo = _create_mock_repos(tmp_path)
+    long_name = "extremely_long_lostwave_cassette_rip_1984_side_a_track_07.mp3"
+    cand = ScanCandidateRecord(
+        id=1,
+        file_path=tmp_path / long_name,
+        file_name=long_name,
+        relative_path=long_name,
+        file_size_bytes=2048,
+        status=ScanCandidateStatus.PENDING,
+    )
+    cand_repo.list_candidates.return_value = [cand]
+    cat_repo.list_entries.return_value = []
+
+    mock_multi = create_autospec(MultiEngineMatcherService, instance=True)
+    mock_multi.aclose = AsyncMock()
+    gate = threading.Event()
+
+    async def _step_emitting_match(candidate, options, on_step_progress=None, **kwargs):
+        gate.wait(timeout=2.0)
+        if on_step_progress is not None:
+            on_step_progress(
+                ScanProgressUpdate(
+                    phase=ScanPhase.EXTRACTING,
+                    completed_steps=1,
+                    total_steps=4,
+                    phase_current=1,
+                    phase_total=1,
+                    detail_label=long_name,
+                    candidate_name=long_name,
+                )
+            )
+            on_step_progress(
+                ScanProgressUpdate(
+                    phase=ScanPhase.MATCHING_DB,
+                    completed_steps=3,
+                    total_steps=4,
+                    phase_current=2,
+                    phase_total=3,
+                    detail_label="archive_very_long_collection_name_2026.pklz",
+                    candidate_name=long_name,
+                )
+            )
+            on_step_progress(
+                ScanProgressUpdate(
+                    phase=ScanPhase.MATCHING_DB,
+                    completed_steps=4,
+                    total_steps=4,
+                    phase_current=3,
+                    phase_total=3,
+                    detail_label="archive_very_long_collection_name_2026.pklz",
+                    candidate_name=long_name,
+                )
+            )
+        return MultiEngineCandidateResult(
+            candidate_path=candidate.file_path,
+            candidate_id=candidate.id,
+            matches=(),
+            engines_queried=(ENGINE_NAME_SHAZAM,),
+            elapsed_seconds=0.05,
+        )
+
+    mock_multi.match_candidate = AsyncMock(side_effect=_step_emitting_match)
+
+    view = ScannerView(
+        candidate_repo=cand_repo,
+        catalog_repo=cat_repo,
+        matcher_service=mock_multi,
+        reconciler=reconciler,
+        settings_repo=settings_repo,
+    )
+    try:
+        # Idle chrome must keep status strip and slim progress rail hidden
+        assert view._scan_status_bar.isHidden() is True
+        assert view._progress_bar.isHidden() is True
+
+        view._cand_table.item(0, 0).setCheckState(Qt.CheckState.Checked)
+        view._cb_engine_local.setChecked(False)
+        view._cb_engine_shazam.setChecked(True)
+
+        observed_values: list[int] = []
+        observed_metrics: list[str] = []
+        observed_tooltips: list[str] = []
+
+        class _StepObserver(QObject):
+            def __init__(self, target_view: ScannerView) -> None:
+                super().__init__()
+                self._target_view = target_view
+
+            @Slot(object)
+            def on_step(self, _update: object) -> None:
+                observed_values.append(self._target_view._progress_bar.value())
+                observed_metrics.append(self._target_view._progress_metric_label.text())
+                observed_tooltips.append(self._target_view._status_label.toolTip())
+
+        observer = _StepObserver(view)
+        view.start_scan()
+
+        assert view._scan_status_bar.isHidden() is False
+        assert view._progress_bar.isHidden() is False
+        assert view._worker is not None
+        view._worker.step_progress.connect(observer.on_step)
+
+        gate.set()
+        thread = view._worker_thread
+        assert thread is not None
+        wait_for_qthread_finished(thread, timeout_ms=3000)
+        qapp.sendPostedEvents()
+        qapp.processEvents()
+
+        # Monotonic progress values & formatted metrics + full-text tooltips
+        assert observed_values == [25, 75, 100]
+        assert any("DB 2/3" in m and "75%" in m for m in observed_metrics)
+        assert any(long_name in tip for tip in observed_tooltips)
+        assert any(
+            "archive_very_long_collection_name_2026.pklz" in tip
+            for tip in observed_tooltips
+        )
+
+        # Teardown restores uncluttered idle chrome
+        assert view._worker_thread is None
+        assert view._scan_status_bar.isHidden() is True
+        assert view._progress_bar.isHidden() is True
+        assert view._btn_start_scan.isEnabled() is True
+        assert view._btn_cancel_scan.isEnabled() is False
+    finally:
+        gate.set()
+        view.shutdown_worker(timeout_ms=2000)
+
+
+def test_scanner_view_cancel_updates_status_and_shutdown_hides_progress_strip(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    """Cancelling updates status promptly and teardown/shutdown cleanly hides active-scan widgets."""
+    cand_repo, cat_repo, _local, reconciler, settings_repo = _create_mock_repos(tmp_path)
+    cand = ScanCandidateRecord(
+        id=1,
+        file_path=tmp_path / "cancel_me.mp3",
+        file_name="cancel_me.mp3",
+        relative_path="cancel_me.mp3",
+        file_size_bytes=512,
+        status=ScanCandidateStatus.PENDING,
+    )
+    cand_repo.list_candidates.return_value = [cand]
+    cat_repo.list_entries.return_value = []
+
+    mock_multi = create_autospec(MultiEngineMatcherService, instance=True)
+    mock_multi.aclose = AsyncMock()
+    started_gate = threading.Event()
+
+    async def _cancellable_match(candidate, options, cancel_token=None, **kwargs):
+        started_gate.set()
+        while cancel_token is not None and not cancel_token.is_set():
+            await asyncio.sleep(0.01)
+        raise RecognitionEngineCancelledError("Cancelled by user.")
+
+    mock_multi.match_candidate = AsyncMock(side_effect=_cancellable_match)
+
+    view = ScannerView(
+        candidate_repo=cand_repo,
+        catalog_repo=cat_repo,
+        matcher_service=mock_multi,
+        reconciler=reconciler,
+        settings_repo=settings_repo,
+    )
+    try:
+        view._cand_table.item(0, 0).setCheckState(Qt.CheckState.Checked)
+        view._cb_engine_local.setChecked(False)
+        view._cb_engine_shazam.setChecked(True)
+
+        view.start_scan()
+        assert started_gate.wait(timeout=2.0)
+        assert view._scan_status_bar.isHidden() is False
+        assert view._progress_bar.isHidden() is False
+
+        view.cancel_scan()
+        assert view._status_label.text() == ui_strings.SCANNER_STATUS_CANCELLING
+        assert view._status_label.toolTip() == ui_strings.SCANNER_STATUS_CANCELLING
+
+        thread = view._worker_thread
+        assert thread is not None
+        wait_for_qthread_finished(thread, timeout_ms=3000)
+        qapp.sendPostedEvents()
+        qapp.processEvents()
+
+        assert view._worker_thread is None
+        assert view._scan_status_bar.isHidden() is True
+        assert view._progress_bar.isHidden() is True
+        assert view._btn_start_scan.isEnabled() is True
+        assert view._btn_cancel_scan.isEnabled() is False
     finally:
         view.shutdown_worker(timeout_ms=2000)

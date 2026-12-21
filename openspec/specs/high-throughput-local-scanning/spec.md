@@ -7,7 +7,7 @@ Defines single-pass outer-database `.pklz` acoustic matching (`O(D)` loads), bou
 ## Requirements
 
 ### Requirement: Single-Pass Outer-Database Local Matching
-Local acoustic matching SHALL pre-extract compact query landmark hashes across candidate tracks and Long Scan variations using bounded parallelism and iterate target `.pklz` databases in the outer loop so each archive is loaded at most once per scan phase (`O(D)` loads), releasing memory once per database while preserving early-stop semantics and cooperative cancellation.
+Local acoustic matching SHALL pre-extract compact query landmark hashes across candidate tracks and Long Scan variations using bounded parallelism and iterate target `.pklz` databases in the outer loop so each archive is loaded at most once per scan phase (`O(D)` loads), releasing memory once per database while emitting optional backwards-compatible per-stage and per-database progress updates and preserving early-stop semantics and cooperative cancellation.
 
 #### Scenario: Multi-candidate Quick Scan loads each target database once
 - **GIVEN** a batch of `C` candidate audio tracks and `D` valid `.pklz` target databases in Quick Scan mode
@@ -38,6 +38,21 @@ Local acoustic matching SHALL pre-extract compact query landmark hashes across c
 - **GIVEN** `MatcherWorker` configured with a standalone `LocalMatcherService` and more than one candidate track
 - **WHEN** the scan executes
 - **THEN** it SHALL route through `LocalMatcherService.batch_match()` so each target `.pklz` archive is loaded at most once (`O(D)`), while preserving `match_single_candidate()` for single-candidate scans.
+
+#### Scenario: Parallel hash extraction reports per-item completion on the orchestrator thread
+- **GIVEN** multiple candidate audio tracks and an optional extraction progress callback
+- **WHEN** parallel query hash extraction executes
+- **THEN** the callback SHALL be invoked once per completed track in serialized order on the calling orchestrator thread (including the single-item fast path), and callers omitting the callback SHALL continue functioning identically.
+
+#### Scenario: Outer-database matching emits per-database progress at O(D) boundaries only
+- **GIVEN** pre-extracted query items and `D` target `.pklz` databases with optional database start and completion progress callbacks
+- **WHEN** outer-database matching executes
+- **THEN** progress callbacks SHALL fire strictly at database boundaries (`1..D`) without per-hash or per-track inner-loop overhead, preserving single-pass `O(D)` archive loading.
+
+#### Scenario: Missing or corrupt database advances progress callback while skipping the unreadable archive
+- **GIVEN** a target database sequence containing a missing or corrupted `.pklz` archive alongside valid archives on Windows, Linux, or macOS
+- **WHEN** outer-database matching runs with progress callbacks
+- **THEN** the skipped archive SHALL still report database step completion so overall progress advances cleanly without aborting the batch, while cooperative cancellation halts subsequent progress callbacks immediately.
 
 ### Requirement: Direct 11,025 Hz Mono Local Long Scan Synthesis
 When cloud Long Scan is disabled, Long Scan variation synthesis SHALL render directly to 11,025 Hz mono 16-bit PCM piped in memory with bounded parallelism, normalizing input sample rate before `asetrate` so any source sample rate yields exact speed-drift percentages without temporary WAV files or secondary FFmpeg decoding, while preserving 44.1 kHz WAV synthesis when cloud Long Scan is enabled.

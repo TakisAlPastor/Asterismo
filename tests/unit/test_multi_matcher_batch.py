@@ -18,10 +18,15 @@ from src.core.config.models import (
     ScanCandidateRecord,
     ScanMatchRecord,
     ScanMode,
+    ScanPhase,
+    ScanProgressUpdate,
 )
 from src.core.database.candidate_repository import CandidateRepository
 from src.core.database.connection import DatabaseManager
-from src.core.matcher.adapters.base import RecognitionEngineCancelledError
+from src.core.matcher.adapters.base import (
+    RecognitionEngineCancelledError,
+    RecognitionQuotaExhaustedError,
+)
 from src.core.matcher.adapters.shazam_adapter import ShazamAdapter
 from src.core.matcher.local_matcher import LocalMatcherService
 from src.core.matcher.multi_matcher import MultiEngineMatcherService
@@ -282,3 +287,117 @@ def test_batch_match_lazy_clear_preserves_unreached_candidate_matches_on_cancel(
         assert [m.matched_track for m in preserved] == ["Preserved Hit 2"]
 
     asyncio.run(_run())
+
+
+def test_batch_match_on_step_progress_both_mode_early_stop_and_cloud_quota(
+    candidate_repo: CandidateRepository,
+    tmp_path: Path,
+) -> None:
+    """batch_match emits monotonic ScanProgressUpdate events across Quick, Long, early-stop, and cloud errors."""
+    f1 = tmp_path / "batch_a.mp3"
+    f2 = tmp_path / "batch_b.mp3"
+    f1.write_bytes(b"A")
+    f2.write_bytes(b"B")
+    cand_a = candidate_repo.upsert_candidate(f1, "batch_a.mp3", "batch_a.mp3", 1)
+    cand_b = candidate_repo.upsert_candidate(f2, "batch_b.mp3", "batch_b.mp3", 1)
+    assert cand_a.id is not None and cand_b.id is not None
+
+    db1 = tmp_path / "lib1.pklz"
+    db2 = tmp_path / "lib2.pklz"
+    db1.write_bytes(b"DB1")
+    db2.write_bytes(b"DB2")
+
+    var_path = tmp_path / "var_b.wav"
+    var_path.write_bytes(b"VAR")
+
+    mock_local = MagicMock(spec=LocalMatcherService)
+
+    def _extract_parallel(paths, cancel_event=None, on_item_extracted=None, **kwargs):
+        hashes = []
+        for idx, p in enumerate(paths, start=1):
+            hashes.append(np.array([[idx, idx * 100]], dtype=np.int32))
+            if on_item_extracted is not None:
+                on_item_extracted(idx, len(paths), p)
+        return hashes
+
+    quick_hit_a = ScanMatchRecord(
+        candidate_id=cand_a.id,
+        matched_track="Quick Hit A",
+        matched_database="lib1.pklz",
+        engine=ENGINE_NAME_AUDFPRINT,
+        aligned_hashes=22,
+        confidence=0.9,
+    )
+
+    def _match_batch(
+        query_items,
+        target_databases,
+        options=None,
+        cancel_event=None,
+        on_database_started=None,
+        on_database_completed=None,
+        **kwargs,
+    ):
+        for db_idx, db_p in enumerate(target_databases, start=1):
+            if on_database_started is not None:
+                on_database_started(db_idx, len(target_databases), db_p)
+            if on_database_completed is not None:
+                on_database_completed(db_idx, len(target_databases), db_p)
+        keys = [item.item_key for item in query_items]
+        if keys == ["0", "1"]:
+            return {"0": [quick_hit_a], "1": []}
+        return {k: [] for k in keys}
+
+    mock_local.extract_hashes_parallel.side_effect = _extract_parallel
+    mock_local.match_batch_against_databases.side_effect = _match_batch
+    mock_local.extract_hashes_from_pcm.return_value = np.array([[3, 300]], dtype=np.int32)
+
+    mock_shazam = _mock_adapter(ShazamAdapter, ENGINE_NAME_SHAZAM)
+    mock_shazam.identify = AsyncMock(side_effect=RecognitionQuotaExhaustedError("quota"))
+
+    mock_synth = MagicMock(spec=VariationSynthesizerService)
+    mock_synth.synthesize_variations_pcm_parallel.return_value = [
+        (b"\x01\x00" * 128, "Speed Drift (+2.00%)")
+    ]
+    mock_synth.iterate_ephemeral_variations.return_value = iter(
+        [MagicMock(variation_path=var_path, label="Speed Drift (+2.00%)")]
+    )
+
+    service = MultiEngineMatcherService(
+        candidate_repo=candidate_repo,
+        local_matcher=mock_local,
+        cloud_adapters=(mock_shazam,),
+        synthesizer=mock_synth,
+    )
+
+    updates: list[ScanProgressUpdate] = []
+
+    async def _run() -> None:
+        results = await service.batch_match(
+            candidates=[cand_a, cand_b],
+            options=MatchOptions(
+                target_databases=(db1, db2),
+                scan_mode=ScanMode.BOTH,
+                semitone_steps=(),
+                speed_drift_steps=(0.02,),
+                allow_cloud_long_scan=True,
+                stop_on_first_match=True,
+                early_stop_threshold=15,
+                enabled_engines=(ENGINE_NAME_AUDFPRINT, ENGINE_NAME_SHAZAM),
+            ),
+            on_step_progress=updates.append,
+        )
+        assert len(results) == 2
+
+    asyncio.run(_run())
+
+    phases = {u.phase for u in updates}
+    assert ScanPhase.EXTRACTING in phases
+    assert ScanPhase.MATCHING_DB in phases
+    assert ScanPhase.CLOUD_QUERY in phases
+    assert ScanPhase.SYNTHESIZING in phases
+    assert ScanPhase.LONG_MATCHING_DB in phases
+    assert ScanPhase.LONG_CLOUD_QUERY in phases
+    assert [u.completed_steps for u in updates] == sorted(u.completed_steps for u in updates)
+    assert updates[-1].completed_steps == updates[-1].total_steps
+    assert updates[-1].percent == 100

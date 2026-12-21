@@ -49,6 +49,54 @@ class ScanMode(StrEnum):
     BOTH = "both"
 
 
+class ScanPhase(StrEnum):
+    """Active execution phase of an acoustic identification scan."""
+
+    EXTRACTING = "extracting"
+    MATCHING_DB = "matching_db"
+    CLOUD_QUERY = "cloud_query"
+    SYNTHESIZING = "synthesizing"
+    LONG_MATCHING_DB = "long_matching_db"
+    LONG_CLOUD_QUERY = "long_cloud_query"
+
+
+PROGRESS_PERCENT_MIN: int = 0
+PROGRESS_PERCENT_MAX: int = 100
+
+
+@dataclass(frozen=True, slots=True)
+class ScanProgressUpdate:
+    """Structured, UI-agnostic snapshot of active scan progress."""
+
+    phase: ScanPhase
+    completed_steps: int
+    total_steps: int
+    phase_current: int = 0
+    phase_total: int = 0
+    detail_label: str = ""
+    candidate_name: str = ""
+
+    def __post_init__(self) -> None:
+        """Coerce string phases safely into ScanPhase enum values."""
+        if not isinstance(self.phase, ScanPhase):
+            try:
+                object.__setattr__(
+                    self, "phase", ScanPhase(str(self.phase).lower())
+                )
+            except ValueError as err:
+                raise ConfigurationError(
+                    f"Invalid scan phase: {self.phase}"
+                ) from err
+
+    @property
+    def percent(self) -> int:
+        """Return integer completion percentage clamped to 0..100."""
+        if self.total_steps <= 0 or self.completed_steps <= 0:
+            return PROGRESS_PERCENT_MIN
+        raw_percent = (self.completed_steps * PROGRESS_PERCENT_MAX) // self.total_steps
+        return max(PROGRESS_PERCENT_MIN, min(PROGRESS_PERCENT_MAX, raw_percent))
+
+
 class HarvestTaskStatus(StrEnum):
     """Lifecycle status of a harvest job in the queue."""
 

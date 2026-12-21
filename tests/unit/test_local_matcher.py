@@ -15,6 +15,8 @@ from src.core.config.models import (
     MatchOptions,
     ScanCandidateRecord,
     ScanCandidateStatus,
+    ScanPhase,
+    ScanProgressUpdate,
 )
 from src.core.database.candidate_repository import CandidateRepository
 from src.core.database.connection import DatabaseManager
@@ -882,3 +884,244 @@ def test_batch_match_non_blocking_cancel_terminates_audio_read_ffmpeg(
         assert elapsed < 2.0, f"Cancellation blocked for {elapsed:.2f}s waiting on ThreadPoolExecutor"
         mock_term_ffmpeg.assert_called_once()
         mock_ht_cls.assert_not_called()
+
+
+def test_extract_hashes_parallel_on_item_extracted_single_and_parallel_orchestrator_thread(
+    memory_db: DatabaseManager, tmp_path: Path
+) -> None:
+    """on_item_extracted fires on the calling orchestrator thread for single and parallel paths."""
+    repo = CandidateRepository(memory_db)
+    service = LocalMatcherService(candidate_repo=repo)
+    orchestrator_tid = threading.get_ident()
+
+    files = []
+    for idx in range(3):
+        p = tmp_path / f"cand_{idx}.wav"
+        p.write_bytes(f"AUDIO_{idx}".encode())
+        files.append(p)
+
+    single_events: list[tuple[int, int, Path, int]] = []
+    parallel_events: list[tuple[int, int, Path, int]] = []
+
+    with patch("audfprint_analyze.Analyzer") as mock_analyzer_cls:
+        mock_analyzer = MagicMock()
+        mock_analyzer.wavfile2hashes.return_value = [[10, 100]]
+        mock_analyzer_cls.return_value = mock_analyzer
+
+        service.extract_hashes_parallel(
+            [files[0]],
+            on_item_extracted=lambda c, t, path: single_events.append(
+                (c, t, path, threading.get_ident())
+            ),
+        )
+        service.extract_hashes_parallel(
+            files,
+            max_workers=2,
+            on_item_extracted=lambda c, t, path: parallel_events.append(
+                (c, t, path, threading.get_ident())
+            ),
+        )
+
+    assert single_events == [(1, 1, files[0], orchestrator_tid)]
+    assert len(parallel_events) == 3
+    assert [e[0] for e in parallel_events] == [1, 2, 3]
+    assert all(e[1] == 3 for e in parallel_events)
+    assert all(e[3] == orchestrator_tid for e in parallel_events)
+    assert {e[2] for e in parallel_events} == set(files)
+
+
+def test_match_batch_against_databases_progress_callbacks_missing_corrupt_and_cancel(
+    memory_db: DatabaseManager, tmp_path: Path
+) -> None:
+    """O(D) DB callbacks advance through missing/corrupt DBs and halt immediately on cancel."""
+    repo = CandidateRepository(memory_db)
+    service = LocalMatcherService(candidate_repo=repo)
+
+    missing_db = tmp_path / "missing.pklz"
+    corrupt_db = tmp_path / "corrupt.pklz"
+    valid_db = tmp_path / "valid.pklz"
+    corrupt_db.write_bytes(b"CORRUPT")
+    valid_db.write_bytes(b"VALID")
+
+    item = BatchQueryItem("c1", "c1", 1, np.array([[5, 55]], dtype=np.int32))
+    ht_valid = MagicMock(names=["Song"])
+
+    started: list[tuple[int, int, str]] = []
+    completed: list[tuple[int, int, str]] = []
+
+    def _open_ht(path_str: str) -> MagicMock:
+        if Path(path_str).name == "corrupt.pklz":
+            raise RuntimeError("corrupt archive")
+        return ht_valid
+
+    with (
+        patch("hash_table.HashTable", side_effect=_open_ht),
+        patch("audfprint_analyze.Analyzer") as mock_analyzer_cls,
+        patch("audfprint_match.Matcher") as mock_matcher_cls,
+    ):
+        mock_analyzer = MagicMock()
+        mock_analyzer.n_hop = 256
+        mock_analyzer.target_sr = 11025
+        mock_analyzer_cls.return_value = mock_analyzer
+
+        mock_matcher = MagicMock()
+        mock_matcher.match_hashes.return_value = [[0, 12, 1.0, 15]]
+        mock_matcher_cls.return_value = mock_matcher
+
+        service.match_batch_against_databases(
+            query_items=[item],
+            target_databases=[missing_db, corrupt_db, valid_db],
+            options=MatchOptions(stop_on_first_match=False),
+            on_database_started=lambda i, n, p: started.append((i, n, p.name)),
+            on_database_completed=lambda i, n, p: completed.append((i, n, p.name)),
+        )
+
+    assert started == [
+        (1, 3, "missing.pklz"),
+        (2, 3, "corrupt.pklz"),
+        (3, 3, "valid.pklz"),
+    ]
+    assert completed == [
+        (1, 3, "missing.pklz"),
+        (2, 3, "corrupt.pklz"),
+        (3, 3, "valid.pklz"),
+    ]
+
+    # Verify cancellation mid-DB halts on_database_completed and subsequent DB callbacks
+    cancel_event = threading.Event()
+    cancel_started: list[str] = []
+    cancel_completed: list[str] = []
+
+    def _cancel_during_open(_path_str: str) -> MagicMock:
+        cancel_event.set()
+        return ht_valid
+
+    with (
+        patch("hash_table.HashTable", side_effect=_cancel_during_open),
+        patch("audfprint_analyze.Analyzer") as mock_analyzer_cls,
+        patch("audfprint_match.Matcher") as mock_matcher_cls,
+    ):
+        mock_analyzer = MagicMock()
+        mock_analyzer.n_hop = 256
+        mock_analyzer.target_sr = 11025
+        mock_analyzer_cls.return_value = mock_analyzer
+
+        mock_matcher = MagicMock()
+        mock_matcher.match_hashes.return_value = []
+        mock_matcher_cls.return_value = mock_matcher
+
+        with pytest.raises(LocalMatcherCancelledError):
+            service.match_batch_against_databases(
+                query_items=[item],
+                target_databases=[valid_db, corrupt_db],
+                options=MatchOptions(stop_on_first_match=False),
+                cancel_event=cancel_event,
+                on_database_started=lambda _i, _n, p: cancel_started.append(p.name),
+                on_database_completed=lambda _i, _n, p: cancel_completed.append(p.name),
+            )
+
+    assert cancel_started == ["valid.pklz"]
+    assert cancel_completed == []
+
+
+def test_match_single_candidate_on_progress_extraction_dbs_and_early_stop(
+    memory_db: DatabaseManager, tmp_path: Path
+) -> None:
+    """match_single_candidate emits monotonic extraction + DB progress and credits early-stop."""
+    repo = CandidateRepository(memory_db)
+    audio_file = tmp_path / "single.wav"
+    audio_file.write_bytes(b"AUDIO")
+    candidate = repo.upsert_candidate(audio_file, "single.wav", "single.wav", 5)
+
+    dbs = []
+    for idx in range(1, 4):
+        db = tmp_path / f"db{idx}.pklz"
+        db.write_bytes(b"DB")
+        dbs.append(db)
+
+    service = LocalMatcherService(candidate_repo=repo)
+    updates: list[ScanProgressUpdate] = []
+    ht = MagicMock(names=["Hit Track"])
+
+    with (
+        patch("audfprint_analyze.Analyzer") as mock_analyzer_cls,
+        patch("hash_table.HashTable", return_value=ht) as mock_ht_cls,
+        patch("audfprint_match.Matcher") as mock_matcher_cls,
+    ):
+        mock_analyzer = MagicMock()
+        mock_analyzer.wavfile2hashes.return_value = [[10, 200]]
+        mock_analyzer.n_hop = 256
+        mock_analyzer.target_sr = 11025
+        mock_analyzer_cls.return_value = mock_analyzer
+
+        mock_matcher = MagicMock()
+        mock_matcher.match_hashes.return_value = [[0, 20, 0.0, 25]]
+        mock_matcher_cls.return_value = mock_matcher
+
+        result = service.match_single_candidate(
+            candidate=candidate,
+            target_databases=dbs,
+            options=MatchOptions(stop_on_first_match=True, early_stop_threshold=15),
+            on_progress=updates.append,
+        )
+
+    assert result.early_stopped is True
+    assert mock_ht_cls.call_count == 1
+    assert any(u.phase is ScanPhase.EXTRACTING for u in updates)
+    assert any(u.phase is ScanPhase.MATCHING_DB and u.detail_label == "db1.pklz" for u in updates)
+    assert [u.completed_steps for u in updates] == sorted(u.completed_steps for u in updates)
+    assert updates[-1].completed_steps == updates[-1].total_steps
+    assert updates[-1].percent == 100
+
+
+def test_batch_match_on_step_progress_weighted_and_early_stop(
+    memory_db: DatabaseManager, tmp_path: Path
+) -> None:
+    """batch_match emits weighted monotonic ScanProgressUpdate events and credits early-stop."""
+    repo = CandidateRepository(memory_db)
+    candidates = []
+    for idx in range(2):
+        f = tmp_path / f"batch_{idx}.mp3"
+        f.write_bytes(f"AUDIO_{idx}".encode())
+        candidates.append(repo.upsert_candidate(f, f.name, f.name, 7))
+
+    dbs = []
+    for idx in range(1, 4):
+        db = tmp_path / f"lib{idx}.pklz"
+        db.write_bytes(b"LIB")
+        dbs.append(db)
+
+    service = LocalMatcherService(candidate_repo=repo)
+    updates: list[ScanProgressUpdate] = []
+    ht = MagicMock(names=["Matched Song"])
+
+    with (
+        patch("audfprint_analyze.Analyzer") as mock_analyzer_cls,
+        patch("hash_table.HashTable", return_value=ht) as mock_ht_cls,
+        patch("audfprint_match.Matcher") as mock_matcher_cls,
+    ):
+        mock_analyzer = MagicMock()
+        mock_analyzer.wavfile2hashes.return_value = [[10, 123]]
+        mock_analyzer.n_hop = 256
+        mock_analyzer.target_sr = 11025
+        mock_analyzer_cls.return_value = mock_analyzer
+
+        mock_matcher = MagicMock()
+        mock_matcher.match_hashes.return_value = [[0, 22, 0.0, 25]]
+        mock_matcher_cls.return_value = mock_matcher
+
+        results = service.batch_match(
+            candidates=candidates,
+            target_databases=dbs,
+            options=MatchOptions(stop_on_first_match=True, early_stop_threshold=15),
+            on_step_progress=updates.append,
+        )
+
+    assert len(results) == 2
+    assert all(r.early_stopped for r in results)
+    assert mock_ht_cls.call_count == 1
+    assert any(u.phase is ScanPhase.EXTRACTING for u in updates)
+    assert any(u.phase is ScanPhase.MATCHING_DB and u.detail_label == "lib1.pklz" for u in updates)
+    assert [u.completed_steps for u in updates] == sorted(u.completed_steps for u in updates)
+    assert updates[-1].completed_steps == updates[-1].total_steps
+    assert updates[-1].percent == 100

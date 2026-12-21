@@ -15,6 +15,8 @@ from src.core.config.models import (
     MatchOptions,
     ScanCandidateRecord,
     ScanMatchRecord,
+    ScanPhase,
+    ScanProgressUpdate,
 )
 from src.core.matcher.adapters.base import (
     RecognitionEngineCancelledError,
@@ -31,14 +33,109 @@ from src.core.matcher.multi_matcher import (
 )
 from src.core.notifications import DiscordWebhookService
 from src.core.process.env_utils import extract_crossplatform_filename
+from src.ui import strings as ui_strings
 
 logger = logging.getLogger(__name__)
+
+_PATH_LIKE_DETAIL_PHASES = frozenset(
+    {
+        ScanPhase.EXTRACTING,
+        ScanPhase.MATCHING_DB,
+        ScanPhase.LONG_MATCHING_DB,
+    }
+)
+
+
+def format_scan_progress_status(update: ScanProgressUpdate) -> tuple[str, str]:
+    """Format a structured ScanProgressUpdate into localized (status_text, metric_text)."""
+    raw_detail = update.detail_label.strip()
+    if raw_detail and update.phase in _PATH_LIKE_DETAIL_PHASES:
+        detail = extract_crossplatform_filename(raw_detail)
+    else:
+        detail = raw_detail
+
+    raw_candidate = update.candidate_name.strip()
+    candidate = extract_crossplatform_filename(raw_candidate) if raw_candidate else ""
+
+    if update.phase == ScanPhase.EXTRACTING:
+        status_text = (
+            ui_strings.SCANNER_PHASE_EXTRACTING_FMT.format(detail=detail)
+            if detail
+            else ui_strings.SCANNER_PHASE_EXTRACTING
+        )
+    elif update.phase == ScanPhase.MATCHING_DB:
+        status_text = (
+            ui_strings.SCANNER_PHASE_MATCHING_DB_FMT.format(detail=detail)
+            if detail
+            else ui_strings.SCANNER_PHASE_MATCHING_DB
+        )
+    elif update.phase == ScanPhase.CLOUD_QUERY:
+        if detail and candidate:
+            status_text = ui_strings.SCANNER_PHASE_CLOUD_QUERY_CANDIDATE_FMT.format(
+                detail=detail, candidate=candidate
+            )
+        elif detail:
+            status_text = ui_strings.SCANNER_PHASE_CLOUD_QUERY_FMT.format(detail=detail)
+        else:
+            status_text = ui_strings.SCANNER_PHASE_CLOUD_QUERY
+    elif update.phase == ScanPhase.SYNTHESIZING:
+        if candidate and detail:
+            status_text = ui_strings.SCANNER_PHASE_SYNTHESIZING_CANDIDATE_FMT.format(
+                candidate=candidate, detail=detail
+            )
+        elif detail:
+            status_text = ui_strings.SCANNER_PHASE_SYNTHESIZING_FMT.format(detail=detail)
+        else:
+            status_text = ui_strings.SCANNER_PHASE_SYNTHESIZING
+    elif update.phase == ScanPhase.LONG_MATCHING_DB:
+        status_text = (
+            ui_strings.SCANNER_PHASE_LONG_MATCHING_DB_FMT.format(detail=detail)
+            if detail
+            else ui_strings.SCANNER_PHASE_LONG_MATCHING_DB
+        )
+    else:
+        if detail and candidate:
+            status_text = ui_strings.SCANNER_PHASE_LONG_CLOUD_QUERY_CANDIDATE_FMT.format(
+                detail=detail, candidate=candidate
+            )
+        elif detail:
+            status_text = ui_strings.SCANNER_PHASE_LONG_CLOUD_QUERY_FMT.format(
+                detail=detail
+            )
+        else:
+            status_text = ui_strings.SCANNER_PHASE_LONG_CLOUD_QUERY
+
+    pct = update.percent
+    if update.phase_total > 0:
+        if update.phase in (ScanPhase.MATCHING_DB, ScanPhase.LONG_MATCHING_DB):
+            metric_text = ui_strings.SCANNER_PROGRESS_DB_METRIC_FMT.format(
+                current=update.phase_current,
+                total=update.phase_total,
+                percent=pct,
+            )
+        elif update.phase == ScanPhase.SYNTHESIZING:
+            metric_text = ui_strings.SCANNER_PROGRESS_VAR_METRIC_FMT.format(
+                current=update.phase_current,
+                total=update.phase_total,
+                percent=pct,
+            )
+        else:
+            metric_text = ui_strings.SCANNER_PROGRESS_COUNTER_METRIC_FMT.format(
+                current=update.phase_current,
+                total=update.phase_total,
+                percent=pct,
+            )
+    else:
+        metric_text = ui_strings.SCANNER_PROGRESS_PCT_FMT.format(percent=pct)
+
+    return status_text, metric_text
 
 
 class MatcherWorker(QObject):
     """Thread-safe background worker orchestrating batch multi-engine identification scans."""
 
     progress_updated = Signal(int, int, str)  # current, total, candidate_name
+    step_progress = Signal(object)  # ScanProgressUpdate
     variation_progress = Signal(str, str)  # candidate_name, variation_label
     # MultiEngineCandidateResult or LocalMatchResult
     candidate_completed = Signal(object)
@@ -87,7 +184,7 @@ class MatcherWorker(QObject):
         total = len(self._candidates)
         engines_str = ", ".join(self._options.enabled_engines)
         self.status_changed.emit(
-            f"Starting identification scan ({total} candidates)..."
+            ui_strings.SCANNER_STATUS_STARTING_FMT.format(total=total)
         )
         self.log_emitted.emit(
             f"Beginning multi-engine scan for {total} tracks with engines: [{engines_str}]."
@@ -101,13 +198,13 @@ class MatcherWorker(QObject):
             else:
                 self._run_legacy_local_scan(all_results, total)
 
-            self.status_changed.emit("Scan completed successfully.")
+            self.status_changed.emit(ui_strings.SCANNER_STATUS_COMPLETED)
             self.scan_completed.emit(all_results)
             self.log_emitted.emit(
                 f"[OK] Scan completed. Processed {total} candidates."
             )
         except (RecognitionEngineCancelledError, LocalMatcherCancelledError):
-            self.status_changed.emit("Scan cancelled.")
+            self.status_changed.emit(ui_strings.SCANNER_STATUS_CANCELLED)
             self.log_emitted.emit("[!] Identification scan cancelled by user.")
         except (RecognitionEngineError, LocalMatcherError, Exception) as exc:
             logger.exception("MatcherWorker error: %s", exc)
@@ -148,6 +245,15 @@ class MatcherWorker(QObject):
                 f"[!] Discord alert error for '{candidate_name}': {exc}"
             )
             return False
+
+    def _emit_step_progress(self, update: ScanProgressUpdate) -> None:
+        """Forward a structured core ScanProgressUpdate onto Qt signals."""
+        status_text, _metric_text = format_scan_progress_status(update)
+        raw_label = update.candidate_name or update.detail_label
+        label = extract_crossplatform_filename(raw_label) if raw_label else ""
+        self.step_progress.emit(update)
+        self.progress_updated.emit(update.completed_steps, update.total_steps, label)
+        self.status_changed.emit(status_text)
 
     async def _run_multi_engine_scan(self, all_results: list[object], total: int) -> None:
         """Execute asynchronous multi-engine identification scan."""
@@ -199,17 +305,30 @@ class MatcherWorker(QObject):
 
             if total == 1:
                 candidate = self._candidates[0]
-                self.status_changed.emit(f"Scanning (1/1): {candidate.file_name}")
+                self.status_changed.emit(
+                    ui_strings.SCANNER_STATUS_SCANNING_SINGLE_FMT.format(
+                        candidate=candidate.file_name
+                    )
+                )
                 self.progress_updated.emit(0, 1, candidate.file_name)
 
                 current_variation = RAW_AUDIO_VARIATION_LABEL
+                saw_step_progress = False
+
+                def _on_single_step_progress(update: ScanProgressUpdate) -> None:
+                    nonlocal saw_step_progress
+                    saw_step_progress = True
+                    self._emit_step_progress(update)
 
                 def _on_single_variation_started(var_label: str) -> None:
                     nonlocal current_variation
                     current_variation = var_label
                     self.variation_progress.emit(candidate.file_name, var_label)
                     self.status_changed.emit(
-                        f"Scanning (1/1): {candidate.file_name} [{var_label}]"
+                        ui_strings.SCANNER_STATUS_VARIATION_FMT.format(
+                            candidate=candidate.file_name,
+                            variation=var_label,
+                        )
                     )
                     self.log_emitted.emit(
                         f"[{candidate.file_name}] Synthesizing variation: {var_label}"
@@ -226,23 +345,36 @@ class MatcherWorker(QObject):
                         candidate.file_name, eng, msg
                     ),
                     on_variation_started=_on_single_variation_started,
+                    on_step_progress=_on_single_step_progress,
                 )
                 all_results.append(res)
-                self.progress_updated.emit(1, 1, candidate.file_name)
+                if not saw_step_progress:
+                    self.progress_updated.emit(1, 1, candidate.file_name)
                 self.candidate_completed.emit(res)
                 return
 
             # Multi-candidate batch path: route through outer-DB O(D) batch_match()
             completed_count = 0
-            self.status_changed.emit(f"Scanning batch ({total} candidates)...")
+            saw_batch_step_progress = False
+            self.status_changed.emit(
+                ui_strings.SCANNER_STATUS_SCANNING_BATCH_FMT.format(total=total)
+            )
             self.progress_updated.emit(0, total, self._candidates[0].file_name)
+
+            def _on_batch_step_progress(update: ScanProgressUpdate) -> None:
+                nonlocal saw_batch_step_progress
+                saw_batch_step_progress = True
+                self._emit_step_progress(update)
 
             def _on_batch_variation_started(
                 cand: ScanCandidateRecord, var_label: str
             ) -> None:
                 self.variation_progress.emit(cand.file_name, var_label)
                 self.status_changed.emit(
-                    f"Scanning ({completed_count}/{total}): {cand.file_name} [{var_label}]"
+                    ui_strings.SCANNER_STATUS_VARIATION_FMT.format(
+                        candidate=cand.file_name,
+                        variation=var_label,
+                    )
                 )
                 self.log_emitted.emit(
                     f"[{cand.file_name}] Synthesizing variation: {var_label}"
@@ -264,9 +396,10 @@ class MatcherWorker(QObject):
             def _on_batch_candidate_completed(res: MultiEngineCandidateResult) -> None:
                 nonlocal completed_count
                 completed_count += 1
-                self.progress_updated.emit(
-                    completed_count, total, res.candidate_path.name
-                )
+                if not saw_batch_step_progress:
+                    self.progress_updated.emit(
+                        completed_count, total, res.candidate_path.name
+                    )
                 self.candidate_completed.emit(res)
 
             batch_results = await self._service.batch_match(
@@ -277,6 +410,7 @@ class MatcherWorker(QObject):
                 on_engine_error=_on_batch_engine_error,
                 on_variation_started=_on_batch_variation_started,
                 on_candidate_completed=_on_batch_candidate_completed,
+                on_step_progress=_on_batch_step_progress,
             )
             all_results.extend(batch_results)
         finally:
@@ -299,12 +433,20 @@ class MatcherWorker(QObject):
         if self._cancel_event.is_set():
             raise LocalMatcherCancelledError("Scan cancelled by user.")
 
+        saw_local_step_progress = False
+
+        def _on_local_step_progress(update: ScanProgressUpdate) -> None:
+            nonlocal saw_local_step_progress
+            saw_local_step_progress = True
+            self._emit_step_progress(update)
+
         def _emit_local_result(
             current: int,
             candidate: ScanCandidateRecord,
             result: object,
         ) -> None:
-            self.progress_updated.emit(current, total, candidate.file_name)
+            if not saw_local_step_progress:
+                self.progress_updated.emit(current, total, candidate.file_name)
             self.candidate_completed.emit(result)
             matches = getattr(result, "matches", ())
             for m in matches:
@@ -327,7 +469,11 @@ class MatcherWorker(QObject):
 
         if total == 1:
             candidate = self._candidates[0]
-            self.status_changed.emit(f"Scanning (1/1): {candidate.file_name}")
+            self.status_changed.emit(
+                ui_strings.SCANNER_STATUS_SCANNING_SINGLE_FMT.format(
+                    candidate=candidate.file_name
+                )
+            )
             self.progress_updated.emit(0, 1, candidate.file_name)
 
             result = self._service.match_single_candidate(
@@ -335,13 +481,16 @@ class MatcherWorker(QObject):
                 target_databases=self._target_databases,
                 options=self._options,
                 cancel_event=self._cancel_event,
+                on_progress=_on_local_step_progress,
             )
             all_results.append(result)
             _emit_local_result(1, candidate, result)
             return
 
         # Multi-candidate legacy local path: route through outer-DB O(D) batch_match()
-        self.status_changed.emit(f"Scanning batch ({total} candidates)...")
+        self.status_changed.emit(
+            ui_strings.SCANNER_STATUS_SCANNING_BATCH_FMT.format(total=total)
+        )
         self.progress_updated.emit(0, total, self._candidates[0].file_name)
 
         batch_results = self._service.batch_match(
@@ -352,6 +501,7 @@ class MatcherWorker(QObject):
             progress_callback=lambda cur, _tot, cand, res: _emit_local_result(
                 cur, cand, res
             ),
+            on_step_progress=_on_local_step_progress,
         )
         all_results.extend(batch_results)
 
