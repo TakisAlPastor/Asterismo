@@ -23,7 +23,7 @@
 
 ## 5. HarvesterView Forwarding and MainWindow Cross-View Wiring
 
-- [ ] 5.1 Write behavioral Qt tests in `tests/unit/test_window_lifecycle.py` and `tests/unit/test_view_worker_lifecycle.py` verifying `HarvesterView.catalog_entry_indexed` forwarding and clean `shutdown_worker()` signal disconnect, bidirectional throttled live propagation across `DatabaseCatalogView`, `ScannerView`, and `HarvesterView` (including `HarvesterView` -> `ScannerView` when `DatabaseCatalogView` is `None`), and zero recursive signal loops, then implement in `src/ui/views/harvester_view.py` and `src/ui/main_window.py` and verify `pytest tests/unit/test_window_lifecycle.py tests/unit/test_view_worker_lifecycle.py` passes.
+- [x] 5.1 Write behavioral Qt tests in `tests/unit/test_window_lifecycle.py` and `tests/unit/test_view_worker_lifecycle.py` verifying `HarvesterView.catalog_entry_indexed` forwarding and clean `shutdown_worker()` signal disconnect, bidirectional throttled live propagation across `DatabaseCatalogView`, `ScannerView`, and `HarvesterView` (including `HarvesterView` -> `ScannerView` when `DatabaseCatalogView` is `None`), and zero recursive signal loops, then implement in `src/ui/views/harvester_view.py` and `src/ui/main_window.py` and verify `pytest tests/unit/test_window_lifecycle.py tests/unit/test_view_worker_lifecycle.py` passes.
 
 ## 6. Integration Verification and Visual Parity Check
 
