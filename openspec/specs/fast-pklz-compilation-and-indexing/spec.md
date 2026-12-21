@@ -30,7 +30,7 @@ Defines fast single-write `.pklz` compilation, uncompressed multi-part intermedi
 - **THEN** it SHALL perform at most a single load to sanitize names if needed and inspect statistics, still rejecting zero-hash outputs with `FingerprintBuilderError`.
 
 ### Requirement: Parallel Audio Slicing and Candidate Probing
-Directory audio splitting SHALL slice multiple long audio files concurrently within the configured worker bound while preserving deterministic output ordering and per-file rollback, and candidate directory reconciliation SHALL probe uncached audio durations in parallel.
+Directory audio splitting SHALL slice multiple long audio files concurrently within the configured worker bound while preserving deterministic output ordering and per-file rollback, and explicit candidate ingestion SHALL probe uncached audio durations in parallel.
 
 #### Scenario: Multiple long audio files split concurrently with deterministic ordering
 - **GIVEN** a folder containing multiple audio files exceeding `threshold_seconds` and `worker_count > 1`
@@ -43,16 +43,16 @@ Directory audio splitting SHALL slice multiple long audio files concurrently wit
 - **THEN** pending futures SHALL be cancelled without blocking on `ThreadPoolExecutor` wait, active subprocesses SHALL terminate cleanly across Windows, Linux, and macOS, partial piece files SHALL be removed, and `AudioSplitterCancelledError` SHALL be raised.
 
 #### Scenario: Candidate reconciliation probes uncached durations in parallel
-- **GIVEN** an `input_dir` containing multiple newly discovered audio files without stored durations and `probe_durations=True`
-- **WHEN** `CandidateReconciler.reconcile_directory()` runs
+- **GIVEN** arbitrary audio files or folders containing multiple newly discovered audio files without stored durations and `probe_durations=True`
+- **WHEN** `CandidateReconciler.ingest_paths()` runs
 - **THEN** existing candidate records SHALL be preloaded in a single query and all files needing duration probing SHALL be probed concurrently via `probe_durations_parallel()` rather than sequentially per file.
 
 ### Requirement: Batched SQLite Upserts, Pooled HTTP Clients, and Harvest Deduplication Toggle
-Harvester discovery and candidate reconciliation SHALL batch SQLite upserts inside single transactions, HTTP adapters and web directory crawling SHALL reuse persistent `httpx` clients (with `collections.deque` BFS), and harvester queue execution SHALL honor `settings.skip_already_fingerprinted`.
+Harvester discovery and explicit candidate ingestion SHALL batch SQLite upserts inside single transactions, HTTP adapters and web directory crawling SHALL reuse persistent `httpx` clients (with `collections.deque` BFS), and harvester queue execution SHALL honor `settings.skip_already_fingerprinted`.
 
 #### Scenario: Discovery and candidate reconciliation batch upserts in a single transaction
-- **GIVEN** a playlist, web directory, or candidate folder with hundreds of items
-- **WHEN** `HarvesterService._discover_items()` or `CandidateReconciler.reconcile_directory()` persists discovered records
+- **GIVEN** a playlist, web directory, or added audio folder with hundreds of items
+- **WHEN** `HarvesterService._discover_items()` or `CandidateReconciler.ingest_paths()` persists discovered records
 - **THEN** upserts SHALL execute inside a single `DatabaseManager.transaction()` rather than committing per row, rolling back atomically on SQLite error.
 
 #### Scenario: Cloud adapters and web crawler reuse persistent HTTP clients and recreate cleanly after close
