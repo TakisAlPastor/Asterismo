@@ -6,7 +6,7 @@ from datetime import datetime
 import logging
 from pathlib import Path
 import time
-from PySide6.QtCore import QEvent, QObject, QPoint, Qt, QThread, Signal, Slot
+from PySide6.QtCore import QEvent, QObject, QPoint, Qt, QThread, QTimer, Signal, Slot
 from PySide6.QtGui import (
     QColor,
     QDragEnterEvent,
@@ -42,6 +42,7 @@ from PySide6.QtWidgets import (
 
 from src.core.config.constants import (
     AUDIO_EXTENSIONS_SUPPORTED,
+    CATALOG_LIVE_REFRESH_INTERVAL_MS,
     ENGINE_NAME_ACOUSTID,
     ENGINE_NAME_AUDIOTAG,
     ENGINE_NAME_AUDFPRINT,
@@ -143,6 +144,7 @@ class ScannerView(QWidget):
 
     log_requested = Signal(str)
     catalog_updated = Signal()
+    catalog_entry_indexed = Signal(object)  # PklzCatalogEntry
 
     def __init__(
         self,
@@ -194,9 +196,18 @@ class ScannerView(QWidget):
         # Worker slot 3: Catalog sync / add / link / availability probe
         self._catalog_thread: QThread | None = None
         self._catalog_worker: CatalogSyncWorker | None = None
+        self._active_catalog_sync_mode: CatalogSyncMode | None = None
+        self._catalog_sync_status_snapshot: tuple[str, str, int] | None = None
         self._pending_catalog_ops: list[
             tuple[CatalogSyncMode, tuple[Path, ...], Path | None]
         ] = []
+        self._pending_auto_check_paths: set[Path] = set()
+
+        self._live_refresh_timer = QTimer(self)
+        self._live_refresh_timer.setSingleShot(True)
+        self._live_refresh_timer.setInterval(CATALOG_LIVE_REFRESH_INTERVAL_MS)
+        self._live_refresh_timer.timeout.connect(self._flush_live_refresh)
+        self._live_refresh_dirty: bool = False
 
         self._shutting_down: bool = False
 
@@ -736,6 +747,49 @@ class ScannerView(QWidget):
         """Update active-scan status label text and full-text tooltip together."""
         self._status_label.setText(text)
         self._status_label.setToolTip(text)
+
+    def _has_active_catalog_sync_mutation(self) -> bool:
+        """Return True when a catalog sync mutation (excluding availability probe) is active."""
+        return (
+            is_thread_running(self._catalog_thread)
+            and self._active_catalog_sync_mode is not None
+            and self._active_catalog_sync_mode != CatalogSyncMode.PROBE_AVAILABILITY
+        )
+
+    @staticmethod
+    def _initial_catalog_sync_status(
+        mode: CatalogSyncMode, folder: Path | None
+    ) -> str:
+        """Return centralized initial status text for a catalog sync mutation mode."""
+        if mode == CatalogSyncMode.ADD_FILES:
+            return ui_strings.CATALOG_ADDING_FILES
+        if mode == CatalogSyncMode.LINK_FOLDER:
+            return ui_strings.CATALOG_LINKING_FOLDER_FMT.format(
+                folder=folder.name if folder is not None else ""
+            )
+        return ui_strings.CATALOG_SYNCING_ALL
+
+    def _apply_catalog_sync_snapshot(self) -> None:
+        """Render cached catalog sync status onto the shared strip when no scan is running."""
+        if self._shutting_down or is_thread_running(self._worker_thread):
+            return
+        snapshot = self._catalog_sync_status_snapshot
+        if snapshot is None:
+            return
+        status_text, metric_text, value = snapshot
+        self._set_scan_status_text(status_text)
+        self._progress_metric_label.setText(metric_text)
+        self._progress_bar.setRange(0, 100)
+        self._progress_bar.setValue(value)
+        self._scan_status_bar.setVisible(True)
+        self._progress_bar.setVisible(True)
+
+    def _hide_scan_status_strip(self) -> None:
+        """Collapse the shared status strip and slim progress rail when all work is idle."""
+        self._scan_status_bar.setVisible(False)
+        self._progress_bar.setVisible(False)
+        self._progress_metric_label.clear()
+        self._set_scan_status_text(ui_strings.SCANNER_STATUS_READY)
 
     def apply_theme(self, theme: ThemeMode) -> None:
         """Refresh icon tints and palette-driven colors on theme change."""
@@ -1324,6 +1378,36 @@ class ScannerView(QWidget):
                         child.checkState(0) == Qt.CheckState.Checked
                     )
 
+    def schedule_live_refresh(self) -> None:
+        """Coalesce rapid incremental catalog updates via a fixed-window single-shot timer."""
+        if self._shutting_down:
+            return
+        self._live_refresh_dirty = True
+        if not self._live_refresh_timer.isActive():
+            self._live_refresh_timer.start()
+
+    @Slot()
+    def _flush_live_refresh(self) -> None:
+        """Execute a pending coalesced target-database tree refresh."""
+        if self._shutting_down or not self._live_refresh_dirty:
+            return
+        self._live_refresh_dirty = False
+        auto_check = (
+            set(self._pending_auto_check_paths)
+            if self._pending_auto_check_paths
+            else None
+        )
+        self._pending_auto_check_paths.clear()
+        self.reload_databases(auto_check_paths=auto_check)
+
+    @Slot(object)
+    def on_external_catalog_entry_indexed(self, entry: PklzCatalogEntry) -> None:
+        """Receive an incremental catalog entry from a sibling view without re-emitting."""
+        if self._shutting_down:
+            return
+        self._db_availability_cache[entry.file_path] = True
+        self.schedule_live_refresh()
+
     @Slot()
     def reload_databases(
         self,
@@ -1331,10 +1415,17 @@ class ScannerView(QWidget):
         probe_availability: bool = False,
     ) -> None:
         """Reload .pklz catalog entries while preserving user checkbox selections."""
+        self._live_refresh_timer.stop()
+        self._live_refresh_dirty = False
+        merged_auto_check: set[Path] | None = None
+        if auto_check_paths or self._pending_auto_check_paths:
+            merged_auto_check = set(auto_check_paths or ()) | self._pending_auto_check_paths
+            self._pending_auto_check_paths.clear()
+
         self._capture_db_check_states()
         self._catalog_entries = self._catalog_repo.list_entries()
         self._db_stack.setCurrentIndex(1 if self._catalog_entries else 0)
-        self._render_database_tree(auto_check_paths=auto_check_paths)
+        self._render_database_tree(auto_check_paths=merged_auto_check)
 
         if (
             probe_availability
@@ -1350,6 +1441,8 @@ class ScannerView(QWidget):
         """Populate _db_tree strictly from in-memory catalog entries and availability cache."""
         pal = get_palette(self._theme)
         auto_check = auto_check_paths or set()
+        vbar = self._db_tree.verticalScrollBar()
+        prev_scroll = vbar.value() if vbar is not None else 0
 
         self._db_tree.blockSignals(True)
         self._db_tree.clear()
@@ -1418,6 +1511,8 @@ class ScannerView(QWidget):
             self._db_tree.addTopLevelItem(parent_item)
 
         self._db_tree.expandAll()
+        if vbar is not None:
+            vbar.setValue(min(prev_scroll, vbar.maximum()))
         self._db_tree.blockSignals(False)
         self._update_selected_db_summary()
 
@@ -1480,6 +1575,14 @@ class ScannerView(QWidget):
         settings = self._settings_repo.load() if self._settings_repo else None
         builtin_dir = settings.paths.db_dir if settings else None
 
+        self._active_catalog_sync_mode = mode
+        if mode != CatalogSyncMode.PROBE_AVAILABILITY:
+            initial_text = self._initial_catalog_sync_status(mode, folder)
+            self._catalog_sync_status_snapshot = (initial_text, "", 0)
+            self._apply_catalog_sync_snapshot()
+        else:
+            self._catalog_sync_status_snapshot = None
+
         self._catalog_thread = QThread(self)
         self._catalog_worker = CatalogSyncWorker(
             catalog_service=self._catalog_service,
@@ -1491,7 +1594,9 @@ class ScannerView(QWidget):
         self._catalog_worker.moveToThread(self._catalog_thread)
 
         self._catalog_thread.started.connect(self._catalog_worker.run)
-        self._catalog_worker.status_changed.connect(self._on_cand_worker_status)
+        self._catalog_worker.status_changed.connect(self._on_catalog_sync_status)
+        self._catalog_worker.progress_updated.connect(self._on_catalog_sync_progress)
+        self._catalog_worker.entry_indexed.connect(self._on_catalog_entry_indexed)
         self._catalog_worker.sync_completed.connect(self._on_catalog_sync_completed)
         self._catalog_worker.availability_probed.connect(
             self._on_catalog_availability_probed
@@ -1502,6 +1607,53 @@ class ScannerView(QWidget):
         self._catalog_thread.finished.connect(self._on_catalog_sync_teardown)
 
         self._catalog_thread.start()
+
+    @Slot(str)
+    def _on_catalog_sync_status(self, message: str) -> None:
+        if self._shutting_down or self._active_catalog_sync_mode in (
+            None,
+            CatalogSyncMode.PROBE_AVAILABILITY,
+        ):
+            return
+        prev = self._catalog_sync_status_snapshot
+        metric_text = prev[1] if prev is not None else ""
+        value = prev[2] if prev is not None else 0
+        self._catalog_sync_status_snapshot = (message, metric_text, value)
+        self._apply_catalog_sync_snapshot()
+
+    @Slot(int, int, str)
+    def _on_catalog_sync_progress(
+        self, current: int, total: int, filename: str
+    ) -> None:
+        if self._shutting_down or self._active_catalog_sync_mode in (
+            None,
+            CatalogSyncMode.PROBE_AVAILABILITY,
+        ):
+            return
+        if total > 0:
+            pct = max(0, min(100, int((current / total) * 100)))
+            bare_name = extract_crossplatform_filename(filename) or filename
+            status_text = ui_strings.CATALOG_INDEXING_ITEM_FMT.format(
+                filename=bare_name
+            )
+            metric_text = ui_strings.CATALOG_PROGRESS_METRIC_FMT.format(
+                current=current, total=total, percent=pct
+            )
+            self._catalog_sync_status_snapshot = (status_text, metric_text, pct)
+            self._apply_catalog_sync_snapshot()
+
+    @Slot(object)
+    def _on_catalog_entry_indexed(self, entry: PklzCatalogEntry) -> None:
+        if self._shutting_down:
+            return
+        self._db_availability_cache[entry.file_path] = True
+        if self._active_catalog_sync_mode in (
+            CatalogSyncMode.ADD_FILES,
+            CatalogSyncMode.LINK_FOLDER,
+        ):
+            self._pending_auto_check_paths.add(entry.file_path)
+        self.schedule_live_refresh()
+        self.catalog_entry_indexed.emit(entry)
 
     @Slot(object)
     def _on_catalog_availability_probed(self, availability: dict[Path, bool]) -> None:
@@ -1516,7 +1668,12 @@ class ScannerView(QWidget):
         if self._shutting_down:
             return
         self._db_availability_cache.update(result.availability_map)
-        added_set = set(result.added_paths)
+        added_set = (
+            set(result.added_paths)
+            if self._active_catalog_sync_mode
+            in (CatalogSyncMode.ADD_FILES, CatalogSyncMode.LINK_FOLDER)
+            else None
+        )
         self.reload_databases(auto_check_paths=added_set)
         self.catalog_updated.emit()
 
@@ -1529,16 +1686,30 @@ class ScannerView(QWidget):
     def _on_catalog_sync_teardown(self) -> None:
         thread = self._catalog_thread
         worker = self._catalog_worker
+        was_mutation = self._active_catalog_sync_mode not in (
+            None,
+            CatalogSyncMode.PROBE_AVAILABILITY,
+        )
         self._catalog_worker = None
         self._catalog_thread = None
+        self._active_catalog_sync_mode = None
+        self._catalog_sync_status_snapshot = None
         finalize_finished_qthread(thread, worker=worker)
         del worker
+
+        if not self._shutting_down and self._live_refresh_dirty:
+            self._flush_live_refresh()
+        self._pending_auto_check_paths.clear()
 
         if not self._shutting_down and self._pending_catalog_ops:
             next_mode, next_paths, next_folder = self._pending_catalog_ops.pop(0)
             self._start_catalog_sync_worker(
                 next_mode, paths=next_paths, folder=next_folder
             )
+            return
+
+        if was_mutation and not is_thread_running(self._worker_thread):
+            self._hide_scan_status_strip()
 
     @Slot(QTreeWidgetItem, int)
     def _on_db_tree_item_changed(self, item: QTreeWidgetItem, column: int) -> None:
@@ -1895,6 +2066,9 @@ class ScannerView(QWidget):
     def request_cancel(self) -> None:
         """Request cooperative cancellation of scan, candidate, and catalog workers."""
         self._shutting_down = True
+        self._live_refresh_timer.stop()
+        self._live_refresh_dirty = False
+        self._pending_auto_check_paths.clear()
         self._pending_ingest_paths.clear()
         self._pending_catalog_ops.clear()
         if self._worker is not None and is_thread_running(self._worker_thread):
@@ -1988,7 +2162,9 @@ class ScannerView(QWidget):
         def _disconnect_cat() -> None:
             if cat_worker is not None:
                 for sig, slot in (
-                    (cat_worker.status_changed, self._on_cand_worker_status),
+                    (cat_worker.status_changed, self._on_catalog_sync_status),
+                    (cat_worker.progress_updated, self._on_catalog_sync_progress),
+                    (cat_worker.entry_indexed, self._on_catalog_entry_indexed),
                     (cat_worker.sync_completed, self._on_catalog_sync_completed),
                     (cat_worker.availability_probed, self._on_catalog_availability_probed),
                     (cat_worker.error_occurred, self._on_catalog_sync_error),
@@ -2012,6 +2188,9 @@ class ScannerView(QWidget):
         )
         self._catalog_worker = None
         self._catalog_thread = None
+        self._active_catalog_sync_mode = None
+        self._catalog_sync_status_snapshot = None
+        self._hide_scan_status_strip()
 
         return stopped_scan and stopped_cand and stopped_cat
 
@@ -2068,7 +2247,8 @@ class ScannerView(QWidget):
         del worker
         self._btn_start_scan.setEnabled(True)
         self._btn_cancel_scan.setEnabled(False)
-        self._scan_status_bar.setVisible(False)
-        self._progress_bar.setVisible(False)
-        self._progress_metric_label.clear()
+        if not self._shutting_down and self._has_active_catalog_sync_mutation():
+            self._apply_catalog_sync_snapshot()
+        else:
+            self._hide_scan_status_strip()
         self.refresh_credential_status()
