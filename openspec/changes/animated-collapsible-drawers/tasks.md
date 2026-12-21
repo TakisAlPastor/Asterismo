@@ -2,7 +2,7 @@
 
 ## 1. Theme Constants, Centralized Strings, and Packaging Registration
 
-- [ ] 1.1 Add `QWIDGETSIZE_MAX` (`16_777_215`), `DRAWER_EXPAND_DURATION_MS` (`180`), `DRAWER_COLLAPSE_DURATION_MS` (`140`), and `DRAWER_CHEVRON_ICON_SIZE` (`13`) to `src/ui/theme.py`, add the 5 Harvester drawer option label constants (`HARVESTER_OPT_COOKIES_LABEL`, `HARVESTER_OPT_KEEP_AUDIO`, `HARVESTER_OPT_SPLIT_LONG`, `HARVESTER_OPT_THRESHOLD_LABEL`, `HARVESTER_OPT_SEGMENT_LABEL`) to `src/ui/strings.py`, and add `"src.ui.components.collapsible_drawer"` to `hidden_imports` in `asterismo.spec`; verify with `pytest tests/unit/test_theme.py tests/unit/test_packaging_spec.py`.
+- [x] 1.1 Add `QWIDGETSIZE_MAX` (`16_777_215`), `DRAWER_EXPAND_DURATION_MS` (`180`), `DRAWER_COLLAPSE_DURATION_MS` (`140`), and `DRAWER_CHEVRON_ICON_SIZE` (`13`) to `src/ui/theme.py`, add the 5 Harvester drawer option label constants (`HARVESTER_OPT_COOKIES_LABEL`, `HARVESTER_OPT_KEEP_AUDIO`, `HARVESTER_OPT_SPLIT_LONG`, `HARVESTER_OPT_THRESHOLD_LABEL`, `HARVESTER_OPT_SEGMENT_LABEL`) to `src/ui/strings.py`, and add `"src.ui.components.collapsible_drawer"` to `hidden_imports` in `asterismo.spec`; verify with `pytest tests/unit/test_theme.py tests/unit/test_packaging_spec.py`.
 
 ## 2. Reusable CollapsibleDrawer Component
 
