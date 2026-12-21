@@ -284,6 +284,10 @@ CATALOG_CTX_REVEAL = "Reveal in File Manager"
 CATALOG_SYNCING_ALL = "Synchronizing linked .pklz libraries..."
 CATALOG_ADDING_FILES = "Linking .pklz files..."
 CATALOG_LINKING_FOLDER_FMT = "Linking folder '{folder}'..."
+CATALOG_STATUS_READY = "Catalog ready"
+CATALOG_INDEXING_ITEM_FMT = "Indexing: {filename}"
+CATALOG_PROGRESS_METRIC_FMT = "{current}/{total} · {percent}%"
+CATALOG_CLEANED_MISSING_FMT = "Cleaned {count} missing database record(s)."
 CATALOG_SYNC_COMPLETE_FMT = (
     "Library synced: {indexed} indexed, {skipped} unchanged, {offline} offline."
 )

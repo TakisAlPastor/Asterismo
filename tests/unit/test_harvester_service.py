@@ -809,3 +809,151 @@ def test_run_queue_stages_in_archive_dir_and_cleans_up_on_stop(
         p.name.startswith(".staging_task_")
         for p in settings.paths.archive_dir.iterdir()
     )
+
+
+def test_run_local_disk_folder_streams_catalog_entries_per_batch_and_skips_none(
+    memory_db: DatabaseManager, tmp_path: Path
+) -> None:
+    """run_local_disk_folder forwards non-None batch catalog entries via on_catalog_entry_added."""
+    mock_splitter = MagicMock(spec=AudioSplitterService)
+    mock_builder = MagicMock(spec=FingerprintBuilderService)
+
+    service, _, _, settings = _make_harvester_service(
+        memory_db,
+        tmp_path,
+        splitter=mock_splitter,
+        builder=mock_builder,
+        split_long_audio=False,
+    )
+
+    source_dir = tmp_path / "multi_batch_disk"
+    source_dir.mkdir()
+    audio = source_dir / "track.wav"
+    audio.write_bytes(b"RIFF")
+
+    mock_splitter.process_directory.return_value = AudioSplitDirectorySummary(
+        total_audio_files=1,
+        files_split=0,
+        pieces_created=0,
+        unreadable_files=0,
+        resulting_files=(audio,),
+    )
+
+    b1 = _make_batch_result(settings.paths.db_dir / "disk-1.pklz", prefix="disk")
+    b2_none = replace(
+        _make_batch_result(settings.paths.db_dir / "disk-2.pklz", prefix="disk"),
+        batch_index=2,
+        catalog_entry=None,
+    )
+    b3 = replace(
+        _make_batch_result(settings.paths.db_dir / "disk-3.pklz", prefix="disk"),
+        batch_index=3,
+    )
+
+    def _fake_build_batches(**kwargs: object) -> list[FingerprintBatchResult]:
+        on_batch_built = kwargs.get("on_batch_built")
+        assert callable(on_batch_built)
+        for batch in (b1, b2_none, b3):
+            on_batch_built(batch)
+        return [b1, b2_none, b3]
+
+    mock_builder.build_batches.side_effect = _fake_build_batches
+
+    streamed: list[PklzCatalogEntry] = []
+    callbacks = HarvesterCallbacks(on_catalog_entry_added=streamed.append)
+
+    results = service.run_local_disk_folder(
+        source_folder=source_dir,
+        prefix_label="disk",
+        callbacks=callbacks,
+    )
+
+    assert len(results) == 3
+    assert streamed == [b1.catalog_entry, b3.catalog_entry]
+
+
+def test_run_queue_streams_catalog_entries_across_multiple_tasks_and_skips_none(
+    memory_db: DatabaseManager, tmp_path: Path
+) -> None:
+    """run_queue streams catalog entries per batch before subsequent queue tasks execute."""
+    mock_ytdlp = MagicMock(spec=YtDlpAdapter)
+    mock_splitter = MagicMock(spec=AudioSplitterService)
+    mock_builder = MagicMock(spec=FingerprintBuilderService)
+
+    service, _, _, settings = _make_harvester_service(
+        memory_db,
+        tmp_path,
+        splitter=mock_splitter,
+        builder=mock_builder,
+        ytdlp_adapter=mock_ytdlp,
+    )
+
+    tasks = service.add_links([
+        "https://www.youtube.com/watch?v=taskOne111",
+        "https://www.youtube.com/watch?v=taskTwo222",
+    ])
+    assert len(tasks) == 2
+
+    def _fake_extract(url: str, **kwargs: object) -> dict[str, object]:
+        if "taskOne111" in url:
+            return {
+                "title": "Task One",
+                "entries": [{"id": "t1", "title": "T1", "webpage_url": url}],
+            }
+        return {
+            "title": "Task Two",
+            "entries": [{"id": "t2", "title": "T2", "webpage_url": url}],
+        }
+
+    mock_ytdlp.extract_info.side_effect = _fake_extract
+
+    def _fake_download(url: str, output_dir: Path, **kwargs: object) -> Path:
+        f = output_dir / "track.mp3"
+        f.write_bytes(b"MP3")
+        return f
+
+    mock_ytdlp.download_track.side_effect = _fake_download
+    mock_splitter.process_directory.side_effect = lambda folder, **kw: AudioSplitDirectorySummary(
+        total_audio_files=1,
+        files_split=0,
+        pieces_created=0,
+        unreadable_files=0,
+        resulting_files=tuple(sorted(folder.glob("*.mp3"))),
+    )
+
+    b_task1 = _make_batch_result(settings.paths.db_dir / "Task_One-1.pklz", prefix="Task_One")
+    b_task1_none = replace(
+        _make_batch_result(settings.paths.db_dir / "Task_One-2.pklz", prefix="Task_One"),
+        batch_index=2,
+        catalog_entry=None,
+    )
+    b_task2 = _make_batch_result(settings.paths.db_dir / "Task_Two-1.pklz", prefix="Task_Two")
+
+    def _fake_build_batches(**kwargs: object) -> list[FingerprintBatchResult]:
+        prefix = kwargs["archive_prefix"]
+        on_batch_built = kwargs.get("on_batch_built")
+        assert callable(on_batch_built)
+        batches = [b_task1, b_task1_none] if prefix == "Task_One" else [b_task2]
+        for batch in batches:
+            on_batch_built(batch)
+        return batches
+
+    mock_builder.build_batches.side_effect = _fake_build_batches
+
+    timeline: list[str] = []
+    streamed: list[PklzCatalogEntry] = []
+
+    callbacks = HarvesterCallbacks(
+        on_task_updated=lambda tid: timeline.append(f"task:{tid}"),
+        on_catalog_entry_added=lambda entry: (
+            streamed.append(entry),
+            timeline.append(f"entry:{entry.file_name}"),
+        ),
+    )
+
+    summary = service.run_queue(callbacks=callbacks)
+
+    assert summary.tasks_completed == 2
+    assert streamed == [b_task1.catalog_entry, b_task2.catalog_entry]
+    # Task 1's entry must arrive before Task 2 even starts running
+    assert timeline.index("entry:Task_One-1.pklz") < timeline.index(f"task:{tasks[1].id}")

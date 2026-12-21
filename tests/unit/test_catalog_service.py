@@ -6,7 +6,7 @@ import threading
 from unittest.mock import MagicMock
 import pytest
 
-from src.core.config.models import LibrarySourceType, LibrarySyncResult
+from src.core.config.models import LibrarySourceType, LibrarySyncResult, PklzCatalogEntry
 from src.core.database.catalog_repository import CatalogRepository
 from src.core.database.connection import DatabaseManager
 from src.core.fingerprinter.builder import (
@@ -688,3 +688,222 @@ def test_copy_to_library_cleans_up_tmp_on_cancellation_and_io_error(
     assert not list(builtin_dir.glob("*.tmp"))
     assert repo.get_by_path(ext_file) is not None
     assert repo.get_source_by_path(ext_file) is not None
+
+
+def test_add_pklz_files_on_entry_indexed_fires_after_persistence_and_skips_unchanged_or_corrupt(
+    memory_db: DatabaseManager, tmp_path: Path
+) -> None:
+    """Verify add_pklz_files invokes on_entry_indexed after SQLite + source persistence only for new/updated files."""
+    repo = CatalogRepository(memory_db)
+
+    def fake_inspect(path: Path, **kw) -> PklzInspectionStats:
+        if path.name.startswith("corrupt"):
+            raise FingerprintBuilderError("corrupt archive")
+        return _make_stats(path)
+
+    mock_builder = MagicMock(spec=FingerprintBuilderService)
+    mock_builder.inspect_pklz.side_effect = fake_inspect
+    service = CatalogService(catalog_repo=repo, builder=mock_builder)
+
+    linked_folder = tmp_path / "linked_folder"
+    linked_folder.mkdir()
+    in_folder_file = linked_folder / "folder_pack-1.pklz"
+    in_folder_file.write_bytes(b"FOLDER_PACK")
+    repo.upsert_source(linked_folder, LibrarySourceType.FOLDER, is_builtin=False)
+
+    loose_dir = tmp_path / "loose"
+    loose_dir.mkdir()
+    standalone_file = loose_dir / "solo-1.pklz"
+    standalone_file.write_bytes(b"SOLO_DATA")
+    corrupt_file = loose_dir / "corrupt-1.pklz"
+    corrupt_file.write_bytes(b"BAD_DATA")
+
+    observed: list[tuple[PklzCatalogEntry, bool, bool]] = []
+
+    def on_entry_indexed(entry: PklzCatalogEntry) -> None:
+        in_catalog = repo.get_by_path(entry.file_path) is not None
+        has_source = repo.get_source_by_path(entry.file_path) is not None
+        observed.append((entry, in_catalog, has_source))
+
+    res = service.add_pklz_files(
+        [standalone_file, in_folder_file, corrupt_file],
+        on_entry_indexed=on_entry_indexed,
+    )
+
+    assert res.new_or_updated == 2
+    assert len(observed) == 2
+    assert observed[0][0].file_path == standalone_file.resolve()
+    assert observed[0][1] is True
+    assert observed[0][2] is True  # standalone FILE source already persisted before callback
+    assert observed[1][0].file_path == in_folder_file.resolve()
+    assert observed[1][1] is True
+    assert observed[1][2] is False  # covered by enclosing folder source
+
+    # Unchanged re-run fires zero callbacks
+    observed.clear()
+    res_unchanged = service.add_pklz_files(
+        [standalone_file, in_folder_file],
+        on_entry_indexed=on_entry_indexed,
+    )
+    assert res_unchanged.skipped_unchanged == 2
+    assert observed == []
+
+    # Resized archive triggers callback with updated byte size
+    standalone_file.write_bytes(b"SOLO_DATA_EXPANDED_V2")
+    res_updated = service.add_pklz_files(
+        [standalone_file, in_folder_file],
+        on_entry_indexed=on_entry_indexed,
+    )
+    assert res_updated.new_or_updated == 1
+    assert len(observed) == 1
+    assert observed[0][0].file_path == standalone_file.resolve()
+    assert observed[0][0].file_size_bytes == len(b"SOLO_DATA_EXPANDED_V2")
+
+
+def test_link_folder_on_entry_indexed_skips_unchanged_corrupt_and_halts_on_cancel(
+    memory_db: DatabaseManager, tmp_path: Path
+) -> None:
+    """Verify link_folder streams only new/updated entries and halts callbacks on cancellation."""
+    repo = CatalogRepository(memory_db)
+
+    def fake_inspect(path: Path, **kw) -> PklzInspectionStats:
+        if path.name.startswith("corrupt"):
+            raise FingerprintBuilderError("bad gzip")
+        return _make_stats(path)
+
+    mock_builder = MagicMock(spec=FingerprintBuilderService)
+    mock_builder.inspect_pklz.side_effect = fake_inspect
+    service = CatalogService(catalog_repo=repo, builder=mock_builder)
+
+    folder = tmp_path / "pack_dir"
+    folder.mkdir()
+    unchanged = folder / "a_unchanged-1.pklz"
+    corrupt = folder / "corrupt-1.pklz"
+    new_file = folder / "z_new-1.pklz"
+    unchanged.write_bytes(b"UNCHANGED")
+    corrupt.write_bytes(b"CORRUPT")
+    new_file.write_bytes(b"NEW_FILE")
+
+    # Pre-index unchanged file
+    repo.upsert_entry(
+        file_path=unchanged,
+        prefix_label="a_unchanged",
+        batch_index=1,
+        track_count=3,
+        total_hashes=120,
+        file_size_bytes=unchanged.stat().st_size,
+        sha256_hash="sha_old",
+    )
+
+    indexed_entries: list[PklzCatalogEntry] = []
+
+    def on_entry_indexed(entry: PklzCatalogEntry) -> None:
+        assert repo.get_by_path(entry.file_path) is not None
+        indexed_entries.append(entry)
+
+    res = service.link_folder(folder, on_entry_indexed=on_entry_indexed)
+    assert res.new_or_updated == 1
+    assert res.skipped_unchanged == 1
+    assert [e.file_path for e in indexed_entries] == [new_file.resolve()]
+
+    # Cooperative cancellation mid-folder halts further callbacks while preserving persisted entries
+    cancel_dir = tmp_path / "cancel_dir"
+    cancel_dir.mkdir()
+    f1 = cancel_dir / "01-1.pklz"
+    f2 = cancel_dir / "02-1.pklz"
+    f3 = cancel_dir / "03-1.pklz"
+    for f in (f1, f2, f3):
+        f.write_bytes(b"CANCEL_DATA")
+
+    cancel_event = threading.Event()
+    cancelled_seen: list[Path] = []
+
+    def cancel_after_first(entry: PklzCatalogEntry) -> None:
+        cancelled_seen.append(entry.file_path)
+        cancel_event.set()
+
+    with pytest.raises(CatalogServiceCancelledError):
+        service.link_folder(
+            cancel_dir,
+            cancel_event=cancel_event,
+            on_entry_indexed=cancel_after_first,
+        )
+
+    assert cancelled_seen == [f1.resolve()]
+    assert repo.get_by_path(f1) is not None
+    assert repo.get_by_path(f2) is None
+    assert repo.get_by_path(f3) is None
+
+
+def test_sync_all_sources_and_reconcile_directory_on_entry_indexed(
+    memory_db: DatabaseManager, tmp_path: Path
+) -> None:
+    """Verify sync_all_sources and reconcile_directory fire on_entry_indexed only for new/updated entries."""
+    repo = CatalogRepository(memory_db)
+
+    def fake_inspect(path: Path, **kw) -> PklzInspectionStats:
+        if path.name.startswith("corrupt"):
+            raise FingerprintBuilderError("corrupt pklz")
+        return _make_stats(path)
+
+    mock_builder = MagicMock(spec=FingerprintBuilderService)
+    mock_builder.inspect_pklz.side_effect = fake_inspect
+    service = CatalogService(catalog_repo=repo, builder=mock_builder)
+
+    builtin_dir = tmp_path / "builtin"
+    builtin_dir.mkdir()
+    b1 = builtin_dir / "builtin-1.pklz"
+    b_corrupt = builtin_dir / "corrupt-1.pklz"
+    b1.write_bytes(b"BUILTIN_1")
+    b_corrupt.write_bytes(b"BAD")
+
+    ext_dir = tmp_path / "ext"
+    ext_dir.mkdir()
+    e1 = ext_dir / "ext-1.pklz"
+    e1.write_bytes(b"EXT_1")
+    repo.upsert_source(ext_dir, LibrarySourceType.FOLDER, is_builtin=False)
+
+    synced: list[Path] = []
+
+    def on_sync_entry(entry: PklzCatalogEntry) -> None:
+        assert repo.get_by_path(entry.file_path) is not None
+        synced.append(entry.file_path)
+
+    res1 = service.sync_all_sources(builtin_dir, on_entry_indexed=on_sync_entry)
+    assert res1.new_or_updated == 2
+    assert set(synced) == {b1.resolve(), e1.resolve()}
+
+    # Second sync with no changes emits zero callbacks
+    synced.clear()
+    res2 = service.sync_all_sources(builtin_dir, on_entry_indexed=on_sync_entry)
+    assert res2.skipped_unchanged == 2
+    assert synced == []
+
+    # Resized file emits callback on sync_all_sources
+    e1.write_bytes(b"EXT_1_RESIZED")
+    res3 = service.sync_all_sources(builtin_dir, on_entry_indexed=on_sync_entry)
+    assert res3.new_or_updated == 1
+    assert synced == [e1.resolve()]
+
+    # reconcile_directory streams new/updated entries and skips unchanged/corrupt
+    rec_dir = tmp_path / "reconcile_dir"
+    rec_dir.mkdir()
+    r1 = rec_dir / "r1-1.pklz"
+    r_bad = rec_dir / "corrupt-2.pklz"
+    r1.write_bytes(b"REC_1")
+    r_bad.write_bytes(b"BAD")
+
+    reconciled: list[Path] = []
+
+    def on_reconcile_entry(entry: PklzCatalogEntry) -> None:
+        assert repo.get_by_path(entry.file_path) is not None
+        reconciled.append(entry.file_path)
+
+    rec_res = service.reconcile_directory(rec_dir, on_entry_indexed=on_reconcile_entry)
+    assert rec_res.new_or_updated == 1
+    assert reconciled == [r1.resolve()]
+
+    reconciled.clear()
+    rec_res2 = service.reconcile_directory(rec_dir, on_entry_indexed=on_reconcile_entry)
+    assert rec_res2.new_or_updated == 0
+    assert reconciled == []
