@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 import hashlib
 from pathlib import Path
-from PySide6.QtCore import Qt, QTimer, QUrl, Signal, Slot
+from PySide6.QtCore import Qt, QThread, QTimer, QUrl, Signal, Slot
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QComboBox,
@@ -21,6 +22,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+import shiboken6
 
 from src.core.config.constants import (
     DEFAULT_LONG_SCAN_SEMITONE_STEPS,
@@ -28,6 +30,7 @@ from src.core.config.constants import (
     MIN_POSITIVE_INT,
     REDACTED_SECRET_PLACEHOLDER,
     SETTINGS_SAVED_FEEDBACK_DURATION_MS,
+    WORKER_SHUTDOWN_TIMEOUT_MS,
 )
 from src.core.config.models import (
     AppSettings,
@@ -46,6 +49,14 @@ from src.ui.theme import (
     LAYOUT_MARGIN_STD,
     LAYOUT_SPACING_STD,
 )
+from src.ui.workers import WebhookTestWorker
+from src.ui.workers.lifecycle import (
+    finalize_finished_qthread,
+    is_thread_running,
+    shutdown_qthread,
+)
+
+WEBHOOK_TOOLTIP_MAX_LENGTH: int = 240
 
 
 def _hash_secret(value: str) -> str:
@@ -99,6 +110,7 @@ class SettingsView(QWidget):
         secrets_store: SecretsStore,
         base_dir: Path,
         doctor_service: DependencyDoctorService | None = None,
+        webhook_service_factory: Callable[[str], DiscordWebhookService] | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -106,9 +118,14 @@ class SettingsView(QWidget):
         self._secrets_store = secrets_store
         self._base_dir = base_dir
         self._doctor_service = doctor_service
+        self._webhook_service_factory = webhook_service_factory
 
         self._suppress_dirty_tracking: bool = False
         self._saved_snapshot: _SettingsFormSnapshot | None = None
+        self._webhook_thread: QThread | None = None
+        self._webhook_worker: WebhookTestWorker | None = None
+        self._active_webhook_url: str = ""
+        self._shutting_down: bool = False
 
         self._saved_feedback_timer = QTimer(self)
         self._saved_feedback_timer.setSingleShot(True)
@@ -452,6 +469,7 @@ class SettingsView(QWidget):
             self._discord_edit,
         ):
             line_edit.textChanged.connect(self._on_form_field_changed)
+        self._discord_edit.textChanged.connect(self._on_discord_url_changed)
 
     def _capture_form_snapshot(self) -> _SettingsFormSnapshot:
         """Capture a normalized snapshot of all editable controls in the form."""
@@ -501,6 +519,12 @@ class SettingsView(QWidget):
         if not self.is_dirty:
             self._save_status_pill.setVisible(False)
 
+    @Slot()
+    def _on_discord_url_changed(self) -> None:
+        """Clear any stale webhook verification badge when the URL text changes."""
+        self._webhook_feedback_pill.setVisible(False)
+        self._webhook_feedback_pill.setToolTip("")
+
     @staticmethod
     def _sanitize_save_error(error_text: str, secrets: SecretCredentials) -> str:
         """Strip any raw webhook URL or API key tokens from persistence error diagnostics."""
@@ -537,31 +561,132 @@ class SettingsView(QWidget):
             button.setText(ui_strings.SETTINGS_BTN_SHOW)
 
     @Slot()
-    def test_discord_webhook(self) -> tuple[bool, str]:
-        """Dispatch a test notification to verify Discord webhook connectivity."""
+    def test_discord_webhook(self) -> None:
+        """Dispatch a non-blocking test notification to verify Discord webhook connectivity."""
+        if self._shutting_down or is_thread_running(self._webhook_thread):
+            return
+
         url = self._discord_edit.text().strip()
         if not url:
+            self._webhook_feedback_pill.setText(ui_strings.SETTINGS_WEBHOOK_EMPTY_WARNING)
+            self._set_pill_class(self._webhook_feedback_pill, "pill-warn")
+            self._webhook_feedback_pill.setToolTip("")
+            self._webhook_feedback_pill.setVisible(True)
             self.log_requested.emit(ui_strings.SETTINGS_LOG_WEBHOOK_EMPTY)
-            return False, ui_strings.SETTINGS_WEBHOOK_EMPTY_WARNING
+            return
 
-        service = DiscordWebhookService(url)
-        try:
-            ok, msg = service.send_test_notification_sync()
-            if ok:
-                self.log_requested.emit(
-                    ui_strings.SETTINGS_LOG_WEBHOOK_SUCCESS_FMT.format(message=msg)
-                )
-            else:
-                self.log_requested.emit(
-                    ui_strings.SETTINGS_LOG_WEBHOOK_FAILED_FMT.format(message=msg)
-                )
-            return ok, msg
-        except Exception as exc:
-            msg = redact_webhook_url(str(exc), url)
+        self._active_webhook_url = url
+        self._test_webhook_btn.setEnabled(False)
+        self._test_webhook_btn.setText(ui_strings.SETTINGS_BTN_TESTING_WEBHOOK)
+        self._webhook_feedback_pill.setVisible(False)
+        self._webhook_feedback_pill.setToolTip("")
+
+        thread = QThread(self)
+        worker = WebhookTestWorker(
+            url,
+            service_factory=self._webhook_service_factory,
+        )
+        worker.moveToThread(thread)
+
+        self._webhook_thread = thread
+        self._webhook_worker = worker
+
+        thread.started.connect(worker.run)
+        worker.test_completed.connect(self._on_webhook_test_completed)
+        worker.finished.connect(thread.quit)
+        worker.finished.connect(worker.deleteLater)
+        thread.finished.connect(self._on_webhook_test_teardown)
+
+        thread.start()
+
+    @Slot(bool, str)
+    def _on_webhook_test_completed(self, ok: bool, detail: str) -> None:
+        """Render redacted inline feedback and log diagnostics when webhook verification finishes."""
+        if self._shutting_down:
+            return
+
+        safe_detail = redact_webhook_url(detail, self._active_webhook_url)
+        tooltip = (
+            safe_detail
+            if len(safe_detail) <= WEBHOOK_TOOLTIP_MAX_LENGTH
+            else f"{safe_detail[: WEBHOOK_TOOLTIP_MAX_LENGTH - 3]}..."
+        )
+        if ok:
+            self._webhook_feedback_pill.setText(ui_strings.SETTINGS_WEBHOOK_VERIFIED)
+            self._set_pill_class(self._webhook_feedback_pill, "pill-ok")
+            self._webhook_feedback_pill.setToolTip(tooltip)
+            self._webhook_feedback_pill.setVisible(True)
             self.log_requested.emit(
-                ui_strings.SETTINGS_LOG_WEBHOOK_ERROR_FMT.format(message=msg)
+                ui_strings.SETTINGS_LOG_WEBHOOK_SUCCESS_FMT.format(message=safe_detail)
             )
-            return False, msg
+        else:
+            self._webhook_feedback_pill.setText(ui_strings.SETTINGS_WEBHOOK_FAILED)
+            self._set_pill_class(self._webhook_feedback_pill, "pill-error")
+            self._webhook_feedback_pill.setToolTip(tooltip)
+            self._webhook_feedback_pill.setVisible(True)
+            self.log_requested.emit(
+                ui_strings.SETTINGS_LOG_WEBHOOK_FAILED_FMT.format(message=safe_detail)
+            )
+
+    @Slot()
+    def _on_webhook_test_teardown(self) -> None:
+        """Finalize finished webhook QThread and restore the Test Webhook button."""
+        thread = self._webhook_thread
+        worker = self._webhook_worker
+        self._webhook_thread = None
+        self._webhook_worker = None
+        finalize_finished_qthread(thread, worker=worker)
+        self._test_webhook_btn.setText(ui_strings.SETTINGS_BTN_TEST_WEBHOOK)
+        self._test_webhook_btn.setEnabled(True)
+
+    def request_cancel(self) -> None:
+        """Stop save-feedback timer, block new tests, and cooperatively cancel active webhook test."""
+        self._shutting_down = True
+        self._saved_feedback_timer.stop()
+        worker = self._webhook_worker
+        if worker is not None:
+            try:
+                if shiboken6.isValid(worker):
+                    worker.cancel()
+            except RuntimeError:
+                pass
+
+    def shutdown_worker(self, timeout_ms: int = WORKER_SHUTDOWN_TIMEOUT_MS) -> bool:
+        """Stop active WebhookTestWorker thread boundedly before window teardown."""
+        self.request_cancel()
+        thread = self._webhook_thread
+        worker = self._webhook_worker
+
+        disconnected = False
+
+        def _disconnect() -> None:
+            nonlocal disconnected
+            if disconnected:
+                return
+            disconnected = True
+            if worker is not None:
+                try:
+                    if shiboken6.isValid(worker):
+                        worker.test_completed.disconnect(self._on_webhook_test_completed)
+                except (RuntimeError, TypeError):
+                    pass
+            if thread is not None:
+                try:
+                    if shiboken6.isValid(thread):
+                        thread.finished.disconnect(self._on_webhook_test_teardown)
+                except (RuntimeError, TypeError):
+                    pass
+
+        _disconnect()
+        stopped = shutdown_qthread(
+            thread,
+            worker,
+            timeout_ms=timeout_ms,
+            disconnect_signals=_disconnect,
+        )
+        self._webhook_worker = None
+        self._webhook_thread = None
+        return stopped
 
     @Slot()
     def load_data(self) -> None:

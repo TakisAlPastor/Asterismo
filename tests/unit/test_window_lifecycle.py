@@ -34,8 +34,10 @@ from src.core.matcher.local_matcher import LocalMatcherService
 from src.core.process.binary_locator import BinaryLocator
 from src.core.process.dependency_doctor import DependencyDoctorService
 from src.core.process.runner import SilentProcessRunner
+from src.ui import strings as ui_strings
 from src.ui.main_window import MainWindow
 from src.ui.views.scanner_view import ScannerView
+from src.ui.workers import lifecycle as worker_lifecycle
 
 
 def _build_cross_wired_window(
@@ -171,7 +173,7 @@ def test_main_window_close_event_orders_cancel_terminate_wait_and_terminates_bot
     )
 
     # Shut down live child views before substituting mock doubles to avoid leaking threads.
-    for attr_name in ("_harvester_view", "_catalog_view", "_scanner_view"):
+    for attr_name in ("_harvester_view", "_catalog_view", "_scanner_view", "_settings_view"):
         live_view = getattr(window, attr_name, None)
         if live_view is not None:
             shutdown = getattr(live_view, "shutdown_worker", None)
@@ -182,6 +184,7 @@ def test_main_window_close_event_orders_cancel_terminate_wait_and_terminates_bot
         ("_harvester_view", "harvester"),
         ("_catalog_view", "catalog"),
         ("_scanner_view", "scanner"),
+        ("_settings_view", "settings"),
     ):
         stub_view = MagicMock()
         stub_view.request_cancel.side_effect = lambda lbl=label: events.append(f"cancel:{lbl}")
@@ -202,9 +205,11 @@ def test_main_window_close_event_orders_cancel_terminate_wait_and_terminates_bot
     term_indices = [i for i, e in enumerate(events) if e.startswith("term:")]
     shutdown_indices = [i for i, e in enumerate(events) if e.startswith("shutdown:")]
 
-    assert len(cancel_indices) == 3
+    assert len(cancel_indices) == 4
     assert len(term_indices) == 2
-    assert len(shutdown_indices) == 3
+    assert len(shutdown_indices) == 4
+    assert "cancel:settings" in events
+    assert "shutdown:settings:True" in events
     assert max(cancel_indices) < min(term_indices)
     assert max(term_indices) < min(shutdown_indices)
     assert all(e.endswith(":True") for e in events if e.startswith("shutdown:"))
@@ -575,5 +580,77 @@ def test_main_window_wires_harvester_to_scanner_when_catalog_view_is_none(
         catalog_repo.list_entries.reset_mock()
         real_harvester_view.catalog_updated.emit()
         assert catalog_repo.list_entries.called
+    finally:
+        window.close()
+
+
+def test_main_window_close_event_detaches_unresponsive_settings_webhook_worker_safely(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    """Unresponsive SettingsView webhook thread detaches into _DETACHED_THREADS without SIGABRT."""
+    started = threading.Event()
+    release = threading.Event()
+
+    class _UnresponsiveWebhookService:
+        def __init__(self, url: str) -> None:
+            self.url = url
+
+        async def send_test_notification(self) -> tuple[bool, str]:
+            started.set()
+            # Block the worker OS thread synchronously so cooperative asyncio cancellation cannot interrupt it
+            release.wait(timeout=5.0)
+            return True, "late"
+
+    settings_repo = create_autospec(SettingsRepository, instance=True)
+    settings_repo.load.return_value = AppSettings(paths=WorkspacePaths.default(tmp_path))
+    secrets_store = create_autospec(SecretsStore, instance=True)
+    secrets_store.load.return_value = SecretCredentials()
+
+    window = MainWindow(
+        base_dir=tmp_path,
+        settings_repo=settings_repo,
+        secrets_store=secrets_store,
+        doctor_service=create_autospec(DependencyDoctorService, instance=True),
+        process_runner=SilentProcessRunner(),
+    )
+    window.settings_view._webhook_service_factory = _UnresponsiveWebhookService
+    window.settings_view._discord_edit.setText(
+        "https://discord.com/api/webhooks/123456/unresponsive-token"
+    )
+    window.settings_view.test_discord_webhook()
+    assert started.wait(timeout=1.5)
+
+    try:
+        with patch("src.ui.main_window.WORKER_SHUTDOWN_TIMEOUT_MS", 120):
+            close_ev = QCloseEvent()
+            window.closeEvent(close_ev)
+            assert close_ev.isAccepted()
+
+        assert window.settings_view._shutting_down is True
+        assert window.settings_view._webhook_thread is None
+        assert len(worker_lifecycle._DETACHED_THREADS) >= 1
+    finally:
+        release.set()
+        assert _wait_until(
+            qapp, lambda: len(worker_lifecycle._DETACHED_THREADS) == 0, timeout_s=3.0
+        )
+
+
+def test_main_window_on_settings_saved_refreshes_scanner_credentials_and_status_bar(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    """MainWindow.on_settings_saved() refreshes ScannerView credential badges and retains QStatusBar notice."""
+    window, _catalog_service, _catalog_repo, real_scanner_view = _build_cross_wired_window(
+        tmp_path
+    )
+    try:
+        with patch.object(
+            real_scanner_view, "refresh_credential_status"
+        ) as mock_refresh_creds:
+            new_settings = AppSettings(paths=WorkspacePaths.default(tmp_path))
+            window.on_settings_saved(new_settings)
+
+        mock_refresh_creds.assert_called_once()
+        assert window.statusBar().currentMessage() == ui_strings.SHELL_STATUS_SETTINGS_SAVED
     finally:
         window.close()

@@ -565,6 +565,7 @@ class MainWindow(QMainWindow):
         if self._scanner_view is not None:
             self._scanner_view.apply_theme(settings.theme)
             self._scanner_view.reload_databases()
+            self._scanner_view.refresh_credential_status()
         self.refresh_missing_binary_banner()
         self._status_bar.showMessage(ui_strings.SHELL_STATUS_SETTINGS_SAVED, 3000)
 
@@ -575,7 +576,12 @@ class MainWindow(QMainWindow):
 
         views = [
             view
-            for view in (self._harvester_view, self._catalog_view, self._scanner_view)
+            for view in (
+                self._harvester_view,
+                self._catalog_view,
+                self._scanner_view,
+                self._settings_view,
+            )
             if view is not None
         ]
 

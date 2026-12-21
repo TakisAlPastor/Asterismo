@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
+import threading
+import time
 from unittest.mock import MagicMock, patch
 
 from PySide6.QtCore import QUrl
@@ -162,18 +165,35 @@ def _make_settings_view(
     memory_db: DatabaseManager,
     tmp_path: Path,
     secrets: SecretCredentials | None = None,
+    webhook_service_factory: object | None = None,
 ) -> tuple[SettingsView, SettingsRepository, SecretsStore]:
     """Create a SettingsView backed by in-memory SQLite and a temporary secrets file."""
     settings_repo = SettingsRepository(memory_db, base_dir=tmp_path)
     secrets_store = SecretsStore(tmp_path / ".secrets.json")
     if secrets is not None:
         secrets_store.save(secrets)
+    kwargs: dict[str, object] = {}
+    if webhook_service_factory is not None:
+        kwargs["webhook_service_factory"] = webhook_service_factory
     view = SettingsView(
         settings_repo=settings_repo,
         secrets_store=secrets_store,
         base_dir=tmp_path,
+        **kwargs,  # type: ignore[arg-type]
     )
     return view, settings_repo, secrets_store
+
+
+def _wait_until(qapp: QApplication, predicate: object, timeout_s: float = 2.0) -> bool:
+    """Pump Qt events until predicate returns True or timeout_s elapses."""
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        qapp.processEvents()
+        if callable(predicate) and predicate():
+            return True
+        time.sleep(0.01)
+    qapp.processEvents()
+    return bool(callable(predicate) and predicate())
 
 
 def test_settings_view_initial_load_is_clean_with_hidden_topbar_pill(
@@ -459,3 +479,175 @@ def test_settings_view_credentials_grid_uses_aligned_four_column_layout_and_dedi
     ]
     assert view._test_webhook_btn in row3_widgets
     assert view._webhook_feedback_pill in row3_widgets
+
+
+def test_settings_view_empty_webhook_shows_inline_warning_without_spawning_thread(
+    qapp: QApplication,
+    memory_db: DatabaseManager,
+    tmp_path: Path,
+) -> None:
+    """Empty or whitespace Discord webhook URL shows pill-warn and logs notice without spawning a thread."""
+    factory = MagicMock()
+    view, _, _ = _make_settings_view(
+        memory_db, tmp_path, webhook_service_factory=factory
+    )
+    logs: list[str] = []
+    view.log_requested.connect(logs.append)
+
+    view._discord_edit.setText("   ")
+    view.test_discord_webhook()
+
+    assert view._webhook_thread is None
+    assert factory.call_count == 0
+    assert view._test_webhook_btn.isEnabled() is True
+    assert view._test_webhook_btn.text() == ui_strings.SETTINGS_BTN_TEST_WEBHOOK
+    assert not view._webhook_feedback_pill.isHidden()
+    assert view._webhook_feedback_pill.property("class") == "pill-warn"
+    assert view._webhook_feedback_pill.text() == ui_strings.SETTINGS_WEBHOOK_EMPTY_WARNING
+    assert ui_strings.SETTINGS_LOG_WEBHOOK_EMPTY in logs
+
+
+def test_settings_view_async_webhook_success_overlapping_guard_edit_clear_and_consecutive_runs(
+    qapp: QApplication,
+    memory_db: DatabaseManager,
+    tmp_path: Path,
+) -> None:
+    """Async webhook test disables button, ignores overlap, shows verified pill, clears on edit, and supports consecutive runs."""
+    started = threading.Event()
+    release = threading.Event()
+    call_count = 0
+
+    class _FakeSuccessService:
+        def __init__(self, url: str) -> None:
+            self.url = url
+
+        async def send_test_notification(self) -> tuple[bool, str]:
+            nonlocal call_count
+            call_count += 1
+            started.set()
+            while not release.is_set():
+                await asyncio.sleep(0.01)
+            return True, "Test notification delivered."
+
+    view, _, _ = _make_settings_view(
+        memory_db, tmp_path, webhook_service_factory=_FakeSuccessService
+    )
+    logs: list[str] = []
+    view.log_requested.connect(logs.append)
+
+    webhook_url = "https://discord.com/api/webhooks/111222/token-abc"
+    view._discord_edit.setText(webhook_url)
+
+    # First run
+    view.test_discord_webhook()
+    assert view._test_webhook_btn.isEnabled() is False
+    assert view._test_webhook_btn.text() == ui_strings.SETTINGS_BTN_TESTING_WEBHOOK
+    assert view._webhook_feedback_pill.isHidden()
+    assert started.wait(timeout=1.5)
+
+    # Overlapping click while active must be ignored
+    view.test_discord_webhook()
+    assert call_count == 1
+
+    # Release worker and wait for completion + teardown
+    release.set()
+    assert _wait_until(
+        qapp,
+        lambda: view._test_webhook_btn.isEnabled() and view._webhook_thread is None,
+    )
+    assert view._test_webhook_btn.text() == ui_strings.SETTINGS_BTN_TEST_WEBHOOK
+    assert not view._webhook_feedback_pill.isHidden()
+    assert view._webhook_feedback_pill.property("class") == "pill-ok"
+    assert view._webhook_feedback_pill.text() == ui_strings.SETTINGS_WEBHOOK_VERIFIED
+    assert any("Test notification delivered." in entry for entry in logs)
+
+    # Editing URL immediately hides stale feedback pill and clears tooltip
+    view._discord_edit.setText(f"{webhook_url}-edited")
+    assert view._webhook_feedback_pill.isHidden()
+    assert view._webhook_feedback_pill.toolTip() == ""
+
+    # Consecutive second run must succeed without deleted-QThread errors
+    started.clear()
+    view.test_discord_webhook()
+    assert _wait_until(
+        qapp,
+        lambda: call_count == 2
+        and view._test_webhook_btn.isEnabled()
+        and view._webhook_thread is None,
+    )
+    assert not view._webhook_feedback_pill.isHidden()
+    assert view._webhook_feedback_pill.property("class") == "pill-ok"
+
+
+def test_settings_view_async_webhook_failure_redacts_url_in_tooltip_and_log(
+    qapp: QApplication,
+    memory_db: DatabaseManager,
+    tmp_path: Path,
+) -> None:
+    """Webhook failure renders pill-error with secret-redacted tooltip and log entry."""
+    raw_url = "https://discord.com/api/webhooks/555666/top-secret-token"
+
+    class _FakeFailureService:
+        def __init__(self, url: str) -> None:
+            self.url = url
+
+        async def send_test_notification(self) -> tuple[bool, str]:
+            return False, f"Network timeout posting to {self.url}"
+
+    view, _, _ = _make_settings_view(
+        memory_db, tmp_path, webhook_service_factory=_FakeFailureService
+    )
+    logs: list[str] = []
+    view.log_requested.connect(logs.append)
+
+    view._discord_edit.setText(raw_url)
+    view.test_discord_webhook()
+    assert _wait_until(
+        qapp,
+        lambda: view._test_webhook_btn.isEnabled() and view._webhook_thread is None,
+    )
+
+    assert not view._webhook_feedback_pill.isHidden()
+    assert view._webhook_feedback_pill.property("class") == "pill-error"
+    assert view._webhook_feedback_pill.text() == ui_strings.SETTINGS_WEBHOOK_FAILED
+    assert raw_url not in view._webhook_feedback_pill.toolTip()
+    assert REDACTED_SECRET_PLACEHOLDER in view._webhook_feedback_pill.toolTip()
+    assert len(logs) == 1
+    assert raw_url not in logs[0]
+    assert REDACTED_SECRET_PLACEHOLDER in logs[0]
+
+
+def test_settings_view_request_cancel_and_shutdown_worker_stop_timer_and_active_worker(
+    qapp: QApplication,
+    memory_db: DatabaseManager,
+    tmp_path: Path,
+) -> None:
+    """request_cancel() / shutdown_worker() stop save-feedback timer and cancel active webhook worker cleanly."""
+    started = threading.Event()
+
+    class _FakeBlockingService:
+        def __init__(self, url: str) -> None:
+            self.url = url
+
+        async def send_test_notification(self) -> tuple[bool, str]:
+            started.set()
+            await asyncio.sleep(30.0)
+            return True, "Should never finish"
+
+    view, _, _ = _make_settings_view(
+        memory_db, tmp_path, webhook_service_factory=_FakeBlockingService
+    )
+    view._discord_edit.setText("https://discord.com/api/webhooks/777888/blocking-token")
+    view.save_data()
+    assert view._saved_feedback_timer.isActive()
+
+    view.test_discord_webhook()
+    assert started.wait(timeout=1.5)
+
+    stopped = view.shutdown_worker(timeout_ms=2000)
+    assert stopped is True
+    assert not view._saved_feedback_timer.isActive()
+    assert view._shutting_down is True
+    assert view._webhook_thread is None
+    assert view._webhook_worker is None
+    assert view._webhook_feedback_pill.isHidden()
