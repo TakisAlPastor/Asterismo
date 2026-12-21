@@ -12,9 +12,13 @@ from src.core.config.constants import (
     DISCORD_EMBED_COLOR_HIGH_CONFIDENCE,
     DISCORD_EMBED_COLOR_MEDIUM_CONFIDENCE,
     DISCORD_MAX_RETRIES,
+    REDACTED_SECRET_PLACEHOLDER,
 )
 from src.core.config.models import ScanMatchRecord
-from src.core.notifications.discord_webhook import DiscordWebhookService
+from src.core.notifications.discord_webhook import (
+    DiscordWebhookService,
+    redact_webhook_url,
+)
 
 
 @pytest.fixture
@@ -299,3 +303,108 @@ def test_build_match_embed_medium_confidence_and_zero_offset() -> None:
     fields_by_name = {f["name"]: f["value"] for f in embed["fields"]}
     assert "Time Offset" not in fields_by_name
     assert fields_by_name["Confidence / Hashes"] == "65%"
+
+
+def test_redact_webhook_url_handles_exact_and_discord_patterns() -> None:
+    """Verify redact_webhook_url scrubs exact URLs and Discord webhook URL regex patterns."""
+    secret_url = "https://discord.com/api/webhooks/123456789/super_secret_token_xyz"
+    legacy_url = "https://discordapp.com/api/webhooks/987654321/legacy_secret_abc?wait=true"
+    subdomain_url = "https://canary.discord.com/api/webhooks/555/canary_token_999"
+    custom_proxy_url = "https://relay.example.internal/hooks/opaque_secret_42"
+
+    # Exact custom URL match (non-Discord host)
+    redacted_custom = redact_webhook_url(
+        f"POST failed for '{custom_proxy_url}': connection reset",
+        webhook_url=f"  {custom_proxy_url}  ",
+    )
+    assert custom_proxy_url not in redacted_custom
+    assert "opaque_secret_42" not in redacted_custom
+    assert REDACTED_SECRET_PLACEHOLDER in redacted_custom
+
+    # Discord & discordapp & subdomain regex matches without passing webhook_url
+    raw_multi = (
+        f"Primary {secret_url}, legacy ({legacy_url}), canary '{subdomain_url}'"
+    )
+    redacted_multi = redact_webhook_url(raw_multi)
+    for leaked in (
+        "super_secret_token_xyz",
+        "legacy_secret_abc",
+        "canary_token_999",
+        "discord.com/api/webhooks",
+        "discordapp.com/api/webhooks",
+    ):
+        assert leaked not in redacted_multi
+    assert redacted_multi.count(REDACTED_SECRET_PLACEHOLDER) == 3
+
+    # Safe text without secrets remains unchanged
+    plain = "Temporary DNS resolution failure"
+    assert redact_webhook_url(plain, webhook_url=secret_url) == plain
+    assert redact_webhook_url("", webhook_url=secret_url) == ""
+
+
+def test_send_test_notification_redacts_url_in_request_error() -> None:
+    """Verify httpx.RequestError messages embedding the webhook URL are redacted."""
+    secret_url = "https://discord.com/api/webhooks/111222/secret_req_token"
+    custom_url = "https://hooks.internal.local/notify/private_key_777"
+
+    async def _run() -> None:
+        for target_url, secret_fragment in (
+            (secret_url, "secret_req_token"),
+            (custom_url, "private_key_777"),
+        ):
+            mock_client = MagicMock(spec=httpx.AsyncClient)
+            mock_client.is_closed = False
+            mock_client.post = AsyncMock(
+                side_effect=httpx.ConnectError(
+                    f"Connection failed for URL '{target_url}' (timeout)"
+                )
+            )
+
+            service = DiscordWebhookService(
+                webhook_url=target_url,
+                client=mock_client,
+            )
+            with patch(
+                "src.core.notifications.discord_webhook.asyncio.sleep",
+                new_callable=AsyncMock,
+            ):
+                ok, err_msg = await service.send_test_notification()
+
+            assert ok is False
+            assert target_url not in err_msg
+            assert secret_fragment not in err_msg
+            assert REDACTED_SECRET_PLACEHOLDER in err_msg
+
+    asyncio.run(_run())
+
+
+def test_send_test_notification_redacts_url_in_http_error_response() -> None:
+    """Verify HTTP 4xx/5xx response bodies echoing a webhook URL are redacted."""
+    secret_url = "https://discord.com/api/webhooks/333444/secret_http_token"
+    echoed_legacy = "https://discordapp.com/api/webhooks/333444/other_secret_token"
+
+    async def _run() -> None:
+        mock_client = MagicMock(spec=httpx.AsyncClient)
+        mock_client.is_closed = False
+        resp_500 = MagicMock(spec=httpx.Response)
+        resp_500.status_code = 502
+        resp_500.is_error = True
+        resp_500.text = (
+            f"Bad Gateway forwarding {secret_url} (fallback {echoed_legacy})"
+        )
+        mock_client.post = AsyncMock(return_value=resp_500)
+
+        service = DiscordWebhookService(
+            webhook_url=secret_url,
+            client=mock_client,
+        )
+
+        ok, err_msg = await service.send_test_notification()
+        assert ok is False
+        assert "502" in err_msg
+        assert secret_url not in err_msg
+        assert "secret_http_token" not in err_msg
+        assert "other_secret_token" not in err_msg
+        assert REDACTED_SECRET_PLACEHOLDER in err_msg
+
+    asyncio.run(_run())

@@ -14,6 +14,7 @@ from src.ui.workers.catalog_worker import (
 from src.ui.workers.doctor_worker import DoctorWorker
 from src.ui.workers.harvester_worker import HarvesterWorker
 from src.ui.workers.matcher_worker import LocalMatcherWorker
+from src.ui.workers.webhook_worker import WebhookTestWorker
 
 __all__ = [
     "CandidateIngestWorker",
@@ -25,4 +26,5 @@ __all__ = [
     "DoctorWorker",
     "HarvesterWorker",
     "LocalMatcherWorker",
+    "WebhookTestWorker",
 ]

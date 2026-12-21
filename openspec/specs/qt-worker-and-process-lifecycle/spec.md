@@ -30,15 +30,15 @@ Defines shared `SilentProcessRunner` and `BinaryLocator` dependency wiring acros
 - **THEN** it SHALL receive a dedicated `SilentProcessRunner` distinct from the Harvester/Scanner `process_runner` so closing `DependencyDoctorDialog` cannot kill unrelated Harvester/Scanner subprocesses, while `MainWindow.closeEvent()` terminates both runners if distinct.
 
 ### Requirement: Bounded Graceful QThread Shutdown on Window and Dialog Close
-`MainWindow.closeEvent()`, `DependencyDoctorDialog`, `SilentProcessRunner.terminate_all()`, and all `QThread`-owning views (including multi-worker lifecycles in `DatabaseCatalogView` and `ScannerView` via `src/ui/workers/lifecycle.py`) SHALL execute cooperative cancellation, lock-free bounded subprocess termination, and bounded `QThread` waiting within `WORKER_SHUTDOWN_TIMEOUT_MS` without hanging or PySide6 GC `SIGABRT`.
+`MainWindow.closeEvent()`, `DependencyDoctorDialog`, `SilentProcessRunner.terminate_all()`, and all `QThread`-owning views (including `HarvesterView`, `DatabaseCatalogView`, `ScannerView`, and `SettingsView` via `src/ui/workers/lifecycle.py`) SHALL execute cooperative cancellation, lock-free bounded subprocess termination, and bounded `QThread` waiting within `WORKER_SHUTDOWN_TIMEOUT_MS` without hanging or PySide6 GC `SIGABRT`.
 
 #### Scenario: MainWindow close stops active workers in deterministic cancel-terminate-wait order within shared deadline
-- **GIVEN** a `MainWindow` with active background `QThread` workers in `HarvesterView`, `DatabaseCatalogView` (reconciliation and/or track-loader, including a queued pending track request), or `ScannerView` (scan and/or candidate-reconciler) and multiple active subprocesses in `SilentProcessRunner`
+- **GIVEN** a `MainWindow` with active background `QThread` workers in `HarvesterView`, `DatabaseCatalogView` (reconciliation and/or track-loader, including a queued pending track request), `ScannerView` (scan and/or candidate-reconciler), or `SettingsView` (webhook test worker) and multiple active subprocesses in `SilentProcessRunner`
 - **WHEN** `MainWindow.closeEvent()` executes on Windows, Linux, or macOS
-- **THEN** it SHALL start the `WORKER_SHUTDOWN_TIMEOUT_MS` monotonic deadline, first set `_shutting_down = True` / clear pending requests and request cooperative cancellation on ALL active workers across all views (blocking any late track-loader spawns), then invoke `terminate_all()` (which snapshots and clears `_active_processes` under `self._lock`, releases the lock, terminates all processes in pass 1, waits against a single shared grace period, and kills/reaps survivors), and wait boundedly on every running `QThread` within the remaining shared deadline so cooperative threads exit with `isRunning() == False` before accepting close.
+- **THEN** it SHALL start the `WORKER_SHUTDOWN_TIMEOUT_MS` monotonic deadline, first set `_shutting_down = True` / clear pending requests and request cooperative cancellation on ALL active workers across all views (blocking any late track-loader or webhook spawns), then invoke `terminate_all()` (which snapshots and clears `_active_processes` under `self._lock`, releases the lock, terminates all processes in pass 1, waits against a single shared grace period, and kills/reaps survivors), and wait boundedly on every running `QThread` within the remaining shared deadline so cooperative threads exit with `isRunning() == False` before accepting close.
 
 #### Scenario: Unresponsive worker detaches safely into retention set without PySide6 SIGABRT on GC
-- **GIVEN** a `MainWindow` or view with a background `QThread` (including a track-loader or candidate-reconciler worker) that does not exit within `WORKER_SHUTDOWN_TIMEOUT_MS`
+- **GIVEN** a `MainWindow` or view with a background `QThread` (including a track-loader, candidate-reconciler, or webhook test worker) that does not exit within `WORKER_SHUTDOWN_TIMEOUT_MS`
 - **WHEN** `shutdown_qthread()` times out and the closing view/window is garbage-collected
 - **THEN** it SHALL log a warning, disconnect view-bound signals (with error handlers implemented as `@Slot` methods rather than lambdas), call `thread.setParent(None)`, and retain `(thread, worker)` in a module-level `_DETACHED_THREADS` set until `thread.finished` removes the entry and calls `deleteLater()`, avoiding `QThread.terminate()` and preventing `SIGABRT` (`QThread: Destroyed while thread is still running`).
 
@@ -51,3 +51,8 @@ Defines shared `SilentProcessRunner` and `BinaryLocator` dependency wiring acros
 - **GIVEN** a `MainWindow` or `DependencyDoctorDialog` with no active worker threads or where a `QThread` has already finished and been deleted
 - **WHEN** `closeEvent()`, `done()`, or `shutdown_worker()` is called (including repeatedly)
 - **THEN** `is_thread_running()` / `shutdown_qthread()` SHALL guard deleted C++ wrappers (`shiboken6.isValid` / `RuntimeError`) and return immediately without raising or blocking.
+
+#### Scenario: Closing MainWindow during an active webhook test cancels and shuts down SettingsView worker cleanly
+- **GIVEN** a `MainWindow` with an active `SettingsView` webhook test worker in flight and/or an active save-feedback auto-clear timer
+- **WHEN** `MainWindow.closeEvent()` runs on Windows, Linux, or macOS
+- **THEN** `SettingsView.request_cancel()` SHALL stop the save-feedback timer, set `_shutting_down = True`, and signal cooperative cancellation on the active webhook worker, and `SettingsView.shutdown_worker(remaining_ms)` SHALL disconnect worker signals and join or safely detach the `QThread` within the remaining shared deadline without `SIGABRT` or late UI updates.
