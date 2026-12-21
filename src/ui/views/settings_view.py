@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
+import hashlib
 from pathlib import Path
-from PySide6.QtCore import Qt, QUrl, Signal, Slot
+from PySide6.QtCore import Qt, QTimer, QUrl, Signal, Slot
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
-    QCheckBox,
     QComboBox,
     QFileDialog,
     QFrame,
@@ -25,8 +25,9 @@ from PySide6.QtWidgets import (
 from src.core.config.constants import (
     DEFAULT_LONG_SCAN_SEMITONE_STEPS,
     DEFAULT_LONG_SCAN_SPEED_DRIFT_STEPS,
-    DEFAULT_MAX_CONCURRENT_DOWNLOADS,
     MIN_POSITIVE_INT,
+    REDACTED_SECRET_PLACEHOLDER,
+    SETTINGS_SAVED_FEEDBACK_DURATION_MS,
 )
 from src.core.config.models import (
     AppSettings,
@@ -38,19 +39,37 @@ from src.core.config.models import (
 from src.core.config.secrets_store import SecretsStore
 from src.core.database.settings_repository import SettingsRepository
 from src.core.notifications import DiscordWebhookService
+from src.core.notifications.discord_webhook import redact_webhook_url
 from src.core.process.dependency_doctor import DependencyDoctorService
 from src.ui import strings as ui_strings
 from src.ui.theme import (
-
-    CARD_BORDER_RADIUS,
-    FONT_SIZE_BODY,
-    FONT_SIZE_HEADER,
-    FONT_SIZE_SMALL,
-    FONT_SIZE_SUBHEADER,
-    FONT_SIZE_TITLE,
     LAYOUT_MARGIN_STD,
     LAYOUT_SPACING_STD,
 )
+
+
+def _hash_secret(value: str) -> str:
+    """Return a SHA-256 hex digest of a trimmed secret so snapshots avoid retaining plaintext."""
+    return hashlib.sha256(value.strip().encode("utf-8")).hexdigest()
+
+
+@dataclass(frozen=True)
+class _SettingsFormSnapshot:
+    """Normalized snapshot of editable SettingsView fields for dirty-state detection."""
+
+    db_dir: str
+    archive_dir: str
+    output_dir: str
+    logs_dir: str
+    theme: str
+    scan_mode: str
+    max_concurrent_downloads: int
+    fp_worker_count: int
+    long_scan_semitones: str
+    long_scan_speed_drifts: str
+    acoustid_hash: str
+    audiotag_hash: str
+    discord_webhook_hash: str
 
 
 def _parse_float_sequence(text: str, default: tuple[float, ...]) -> tuple[float, ...]:
@@ -88,7 +107,16 @@ class SettingsView(QWidget):
         self._base_dir = base_dir
         self._doctor_service = doctor_service
 
+        self._suppress_dirty_tracking: bool = False
+        self._saved_snapshot: _SettingsFormSnapshot | None = None
+
+        self._saved_feedback_timer = QTimer(self)
+        self._saved_feedback_timer.setSingleShot(True)
+        self._saved_feedback_timer.setInterval(SETTINGS_SAVED_FEEDBACK_DURATION_MS)
+        self._saved_feedback_timer.timeout.connect(self._on_saved_feedback_timeout)
+
         self._init_ui()
+        self._connect_dirty_tracking_signals()
         self.load_data()
 
     def _init_ui(self) -> None:
@@ -107,6 +135,10 @@ class SettingsView(QWidget):
         title_label.setProperty("class", "title")
         top_layout.addWidget(title_label)
         top_layout.addStretch(1)
+
+        self._save_status_pill = QLabel("", topbar)
+        self._save_status_pill.setVisible(False)
+        top_layout.addWidget(self._save_status_pill)
 
         self._reset_btn = QPushButton(ui_strings.SETTINGS_BTN_RESET, topbar)
         self._reset_btn.clicked.connect(self.reset_defaults)
@@ -152,26 +184,32 @@ class SettingsView(QWidget):
         opts_grid.setHorizontalSpacing(14)
         opts_grid.setVerticalSpacing(10)
 
-        opts_grid.addWidget(QLabel("Interface Theme", opts_panel), 0, 0)
+        opts_grid.addWidget(QLabel(ui_strings.SETTINGS_LABEL_THEME, opts_panel), 0, 0)
         self._theme_combo = QComboBox(opts_panel)
         self._theme_combo.addItems(
             [ThemeMode.DARK.value, ThemeMode.LIGHT.value, ThemeMode.SYSTEM.value]
         )
         opts_grid.addWidget(self._theme_combo, 0, 1)
 
-        opts_grid.addWidget(QLabel("Default Scan Mode", opts_panel), 0, 2)
+        opts_grid.addWidget(
+            QLabel(ui_strings.SETTINGS_LABEL_SCAN_MODE, opts_panel), 0, 2
+        )
         self._scan_combo = QComboBox(opts_panel)
         self._scan_combo.addItems(
             [ScanMode.QUICK.value, ScanMode.LONG.value, ScanMode.BOTH.value]
         )
         opts_grid.addWidget(self._scan_combo, 0, 3)
 
-        opts_grid.addWidget(QLabel("Max Concurrent Downloads", opts_panel), 1, 0)
+        opts_grid.addWidget(
+            QLabel(ui_strings.SETTINGS_LABEL_MAX_DOWNLOADS, opts_panel), 1, 0
+        )
         self._downloads_spin = QSpinBox(opts_panel)
         self._downloads_spin.setRange(MIN_POSITIVE_INT, 16)
         opts_grid.addWidget(self._downloads_spin, 1, 1)
 
-        opts_grid.addWidget(QLabel("Fingerprint Workers", opts_panel), 1, 2)
+        opts_grid.addWidget(
+            QLabel(ui_strings.SETTINGS_LABEL_FP_WORKERS, opts_panel), 1, 2
+        )
         self._workers_spin = QSpinBox(opts_panel)
         self._workers_spin.setRange(MIN_POSITIVE_INT, 32)
         opts_grid.addWidget(self._workers_spin, 1, 3)
@@ -217,12 +255,12 @@ class SettingsView(QWidget):
         long_scan_layout.setContentsMargins(16, 14, 16, 16)
         long_scan_layout.setSpacing(10)
 
-        long_scan_title = QLabel("Long Scan Acoustic Variations", long_scan_panel)
+        long_scan_title = QLabel(ui_strings.SETTINGS_SECTION_LONG_SCAN, long_scan_panel)
         long_scan_title.setProperty("class", "section-label")
         long_scan_layout.addWidget(long_scan_title)
 
         long_scan_desc = QLabel(
-            "Configure pitch shifts (semitones) and coupled analog speed drift percentages applied during Long Scan.",
+            ui_strings.SETTINGS_LONG_SCAN_DESC,
             long_scan_panel,
         )
         long_scan_desc.setProperty("class", "muted")
@@ -234,21 +272,21 @@ class SettingsView(QWidget):
         long_scan_grid.setVerticalSpacing(8)
 
         long_scan_grid.addWidget(
-            QLabel("Semitone Shifts", long_scan_panel), 0, 0
+            QLabel(ui_strings.SETTINGS_LABEL_SEMITONES, long_scan_panel), 0, 0
         )
         self._semitones_edit = QLineEdit(long_scan_panel)
-        self._semitones_edit.setPlaceholderText("-2.0, -1.0, -0.5, 0.5, 1.0, 2.0")
-        self._semitones_edit.setToolTip(
-            "Semitone offsets for independent pitch shifts (rubberband/atempo)."
-        )
+        self._semitones_edit.setPlaceholderText(ui_strings.SETTINGS_SEMITONES_PLACEHOLDER)
+        self._semitones_edit.setToolTip(ui_strings.SETTINGS_SEMITONES_TOOLTIP)
         long_scan_grid.addWidget(self._semitones_edit, 0, 1)
 
-        long_scan_grid.addWidget(QLabel("Speed Drift (%)", long_scan_panel), 1, 0)
-        self._speed_drifts_edit = QLineEdit(long_scan_panel)
-        self._speed_drifts_edit.setPlaceholderText("-4.0, -2.0, 2.0, 4.167")
-        self._speed_drifts_edit.setToolTip(
-            "Coupled speed drift percentages (asetrate/aresample, e.g. -4.0, -2.0, 2.0, 4.167)."
+        long_scan_grid.addWidget(
+            QLabel(ui_strings.SETTINGS_LABEL_SPEED_DRIFTS, long_scan_panel), 1, 0
         )
+        self._speed_drifts_edit = QLineEdit(long_scan_panel)
+        self._speed_drifts_edit.setPlaceholderText(
+            ui_strings.SETTINGS_SPEED_DRIFTS_PLACEHOLDER
+        )
+        self._speed_drifts_edit.setToolTip(ui_strings.SETTINGS_SPEED_DRIFTS_TOOLTIP)
         long_scan_grid.addWidget(self._speed_drifts_edit, 1, 1)
 
         long_scan_layout.addLayout(long_scan_grid)
@@ -265,35 +303,42 @@ class SettingsView(QWidget):
         secrets_title.setProperty("class", "section-label")
         secrets_layout.addWidget(secrets_title)
 
-        sec_grid = QGridLayout()
-        sec_grid.setHorizontalSpacing(8)
-        sec_grid.setVerticalSpacing(8)
+        self._secrets_grid = QGridLayout()
+        self._secrets_grid.setHorizontalSpacing(10)
+        self._secrets_grid.setVerticalSpacing(8)
+        self._secrets_grid.setColumnStretch(2, 1)
 
-        self._acoustid_edit = self._create_secret_row(
-            "AcoustID API Key", 0, sec_grid, secrets_panel
+        self._acoustid_edit, self._acoustid_status_pill = self._create_secret_row(
+            ui_strings.SETTINGS_LABEL_ACOUSTID, 0, self._secrets_grid, secrets_panel
         )
-        self._audiotag_edit = self._create_secret_row(
-            "AudioTag API Key", 1, sec_grid, secrets_panel
+        self._audiotag_edit, self._audiotag_status_pill = self._create_secret_row(
+            ui_strings.SETTINGS_LABEL_AUDIOTAG, 1, self._secrets_grid, secrets_panel
+        )
+        self._discord_edit, self._discord_status_pill = self._create_secret_row(
+            ui_strings.SETTINGS_LABEL_DISCORD_WEBHOOK,
+            2,
+            self._secrets_grid,
+            secrets_panel,
         )
 
-        sec_grid.addWidget(QLabel("Discord Webhook URL", secrets_panel), 2, 0)
-        self._discord_edit = QLineEdit(secrets_panel)
-        self._discord_edit.setEchoMode(QLineEdit.EchoMode.Password)
-        sec_grid.addWidget(self._discord_edit, 2, 1)
-
-        toggle_discord_btn = QPushButton(ui_strings.SETTINGS_BTN_SHOW, secrets_panel)
-        toggle_discord_btn.clicked.connect(
-            lambda: self._toggle_echo(self._discord_edit, toggle_discord_btn)
-        )
-        sec_grid.addWidget(toggle_discord_btn, 2, 2)
+        webhook_action_row = QHBoxLayout()
+        webhook_action_row.setContentsMargins(0, 2, 0, 0)
+        webhook_action_row.setSpacing(LAYOUT_SPACING_STD)
 
         self._test_webhook_btn = QPushButton(
             ui_strings.SETTINGS_BTN_TEST_WEBHOOK, secrets_panel
         )
         self._test_webhook_btn.clicked.connect(self.test_discord_webhook)
-        sec_grid.addWidget(self._test_webhook_btn, 2, 3)
+        webhook_action_row.addWidget(self._test_webhook_btn)
 
-        secrets_layout.addLayout(sec_grid)
+        self._webhook_feedback_pill = QLabel("", secrets_panel)
+        self._webhook_feedback_pill.setVisible(False)
+        webhook_action_row.addWidget(self._webhook_feedback_pill)
+        webhook_action_row.addStretch(1)
+
+        self._secrets_grid.addLayout(webhook_action_row, 3, 2, 1, 2)
+
+        secrets_layout.addLayout(self._secrets_grid)
         container_layout.addWidget(secrets_panel)
 
         # Section 5: External Binaries (Dependency Doctor)
@@ -345,20 +390,130 @@ class SettingsView(QWidget):
         grid.addWidget(open_btn, row, 3)
         return edit
 
-    def _create_secret_row(self, label_text: str, row: int, grid: QGridLayout, parent: QWidget) -> QLineEdit:
+    def _create_secret_row(
+        self, label_text: str, row: int, grid: QGridLayout, parent: QWidget
+    ) -> tuple[QLineEdit, QLabel]:
         grid.addWidget(QLabel(label_text, parent), row, 0)
+
+        status_pill = QLabel(ui_strings.SETTINGS_CREDENTIAL_NOT_SET, parent)
+        status_pill.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._set_pill_class(status_pill, "pill-neutral")
+        grid.addWidget(status_pill, row, 1)
+
         edit = QLineEdit(parent)
         edit.setEchoMode(QLineEdit.EchoMode.Password)
-        grid.addWidget(edit, row, 1)
+        grid.addWidget(edit, row, 2)
 
-        toggle_btn = QPushButton("Show", parent)
+        toggle_btn = QPushButton(ui_strings.SETTINGS_BTN_SHOW, parent)
         toggle_btn.clicked.connect(lambda: self._toggle_echo(edit, toggle_btn))
-        grid.addWidget(toggle_btn, row, 2)
-        return edit
+        grid.addWidget(toggle_btn, row, 3)
+        return edit, status_pill
+
+    def _refresh_credential_pills(self, secrets: SecretCredentials) -> None:
+        """Update persisted per-credential status pills without exposing secret values."""
+        entries = (
+            (self._acoustid_status_pill, secrets.acoustid_api_key),
+            (self._audiotag_status_pill, secrets.audiotag_api_key),
+            (self._discord_status_pill, secrets.discord_webhook_url),
+        )
+        for pill, raw_value in entries:
+            is_configured = bool(raw_value and raw_value.strip())
+            pill.setToolTip("")
+            if is_configured:
+                pill.setText(ui_strings.SETTINGS_CREDENTIAL_CONFIGURED)
+                self._set_pill_class(pill, "pill-ok")
+            else:
+                pill.setText(ui_strings.SETTINGS_CREDENTIAL_NOT_SET)
+                self._set_pill_class(pill, "pill-neutral")
+
+    @staticmethod
+    def _set_pill_class(label: QLabel, pill_class: str) -> None:
+        """Update a QLabel's dynamic QSS pill class and force style repolish."""
+        label.setStyleSheet("")
+        label.setProperty("class", pill_class)
+        label.style().unpolish(label)
+        label.style().polish(label)
+
+    def _connect_dirty_tracking_signals(self) -> None:
+        """Connect change signals from all editable form controls to dirty-state evaluation."""
+        self._theme_combo.currentTextChanged.connect(self._on_form_field_changed)
+        self._scan_combo.currentTextChanged.connect(self._on_form_field_changed)
+        self._downloads_spin.valueChanged.connect(self._on_form_field_changed)
+        self._workers_spin.valueChanged.connect(self._on_form_field_changed)
+        for line_edit in (
+            self._db_dir_edit,
+            self._archive_dir_edit,
+            self._output_dir_edit,
+            self._logs_dir_edit,
+            self._semitones_edit,
+            self._speed_drifts_edit,
+            self._acoustid_edit,
+            self._audiotag_edit,
+            self._discord_edit,
+        ):
+            line_edit.textChanged.connect(self._on_form_field_changed)
+
+    def _capture_form_snapshot(self) -> _SettingsFormSnapshot:
+        """Capture a normalized snapshot of all editable controls in the form."""
+        return _SettingsFormSnapshot(
+            db_dir=self._db_dir_edit.text().strip(),
+            archive_dir=self._archive_dir_edit.text().strip(),
+            output_dir=self._output_dir_edit.text().strip(),
+            logs_dir=self._logs_dir_edit.text().strip(),
+            theme=self._theme_combo.currentText(),
+            scan_mode=self._scan_combo.currentText(),
+            max_concurrent_downloads=self._downloads_spin.value(),
+            fp_worker_count=self._workers_spin.value(),
+            long_scan_semitones=self._semitones_edit.text().strip(),
+            long_scan_speed_drifts=self._speed_drifts_edit.text().strip(),
+            acoustid_hash=_hash_secret(self._acoustid_edit.text()),
+            audiotag_hash=_hash_secret(self._audiotag_edit.text()),
+            discord_webhook_hash=_hash_secret(self._discord_edit.text()),
+        )
+
+    @property
+    def is_dirty(self) -> bool:
+        """Return True when current normalized form values differ from the last saved snapshot."""
+        if self._saved_snapshot is None:
+            return False
+        return self._capture_form_snapshot() != self._saved_snapshot
+
+    def _update_dirty_state(self) -> None:
+        """Synchronize the topbar status pill with the current dirty state."""
+        self._saved_feedback_timer.stop()
+        if self.is_dirty:
+            self._save_status_pill.setText(ui_strings.SETTINGS_STATUS_UNSAVED)
+            self._set_pill_class(self._save_status_pill, "pill-warn")
+            self._save_status_pill.setVisible(True)
+        else:
+            self._save_status_pill.setVisible(False)
+
+    @Slot()
+    def _on_form_field_changed(self) -> None:
+        """Handle edits to any form control unless programmatic population is suppressed."""
+        if self._suppress_dirty_tracking:
+            return
+        self._update_dirty_state()
+
+    @Slot()
+    def _on_saved_feedback_timeout(self) -> None:
+        """Auto-hide the temporary 'Settings saved' pill if the form is still clean."""
+        if not self.is_dirty:
+            self._save_status_pill.setVisible(False)
+
+    @staticmethod
+    def _sanitize_save_error(error_text: str, secrets: SecretCredentials) -> str:
+        """Strip any raw webhook URL or API key tokens from persistence error diagnostics."""
+        sanitized = redact_webhook_url(error_text, secrets.discord_webhook_url)
+        for secret in (secrets.acoustid_api_key, secrets.audiotag_api_key):
+            if secret:
+                sanitized = sanitized.replace(secret, REDACTED_SECRET_PLACEHOLDER)
+        return sanitized
 
     def _browse_folder(self, target_edit: QLineEdit) -> None:
         chosen = QFileDialog.getExistingDirectory(
-            self, "Select Directory", target_edit.text())
+            self, ui_strings.SETTINGS_DIALOG_SELECT_DIR, target_edit.text()
+        )
         if chosen:
             target_edit.setText(chosen)
 
@@ -376,32 +531,36 @@ class SettingsView(QWidget):
     def _toggle_echo(self, edit: QLineEdit, button: QPushButton) -> None:
         if edit.echoMode() == QLineEdit.EchoMode.Password:
             edit.setEchoMode(QLineEdit.EchoMode.Normal)
-            button.setText("Hide")
+            button.setText(ui_strings.SETTINGS_BTN_HIDE)
         else:
             edit.setEchoMode(QLineEdit.EchoMode.Password)
-            button.setText("Show")
+            button.setText(ui_strings.SETTINGS_BTN_SHOW)
 
     @Slot()
     def test_discord_webhook(self) -> tuple[bool, str]:
         """Dispatch a test notification to verify Discord webhook connectivity."""
         url = self._discord_edit.text().strip()
         if not url:
-            msg = "Discord Webhook URL is empty."
-            self.log_requested.emit(f"[!] {msg}")
-            return False, msg
+            self.log_requested.emit(ui_strings.SETTINGS_LOG_WEBHOOK_EMPTY)
+            return False, ui_strings.SETTINGS_WEBHOOK_EMPTY_WARNING
 
         service = DiscordWebhookService(url)
         try:
             ok, msg = service.send_test_notification_sync()
             if ok:
-                self.log_requested.emit(f"[+] Discord Webhook Test: {msg}")
+                self.log_requested.emit(
+                    ui_strings.SETTINGS_LOG_WEBHOOK_SUCCESS_FMT.format(message=msg)
+                )
             else:
                 self.log_requested.emit(
-                    f"[!] Discord Webhook Test Failed: {msg}")
+                    ui_strings.SETTINGS_LOG_WEBHOOK_FAILED_FMT.format(message=msg)
+                )
             return ok, msg
         except Exception as exc:
-            msg = str(exc)
-            self.log_requested.emit(f"[!] Discord Webhook Test Error: {msg}")
+            msg = redact_webhook_url(str(exc), url)
+            self.log_requested.emit(
+                ui_strings.SETTINGS_LOG_WEBHOOK_ERROR_FMT.format(message=msg)
+            )
             return False, msg
 
     @Slot()
@@ -410,24 +569,35 @@ class SettingsView(QWidget):
         settings = self._settings_repo.load()
         secrets = self._secrets_store.load()
 
-        self._db_dir_edit.setText(str(settings.paths.db_dir))
-        self._output_dir_edit.setText(str(settings.paths.output_dir))
-        self._logs_dir_edit.setText(str(settings.paths.logs_dir))
-        self._archive_dir_edit.setText(str(settings.paths.archive_dir))
+        self._suppress_dirty_tracking = True
+        try:
+            self._db_dir_edit.setText(str(settings.paths.db_dir))
+            self._output_dir_edit.setText(str(settings.paths.output_dir))
+            self._logs_dir_edit.setText(str(settings.paths.logs_dir))
+            self._archive_dir_edit.setText(str(settings.paths.archive_dir))
 
-        self._theme_combo.setCurrentText(settings.theme.value)
-        self._scan_combo.setCurrentText(settings.scan_mode.value)
-        self._downloads_spin.setValue(settings.max_concurrent_downloads)
-        self._workers_spin.setValue(settings.fp_worker_count)
+            self._theme_combo.setCurrentText(settings.theme.value)
+            self._scan_combo.setCurrentText(settings.scan_mode.value)
+            self._downloads_spin.setValue(settings.max_concurrent_downloads)
+            self._workers_spin.setValue(settings.fp_worker_count)
 
-        self._semitones_edit.setText(
-            ", ".join(str(s) for s in settings.long_scan_semitones))
-        self._speed_drifts_edit.setText(
-            ", ".join(str(d) for d in settings.long_scan_speed_drifts))
+            self._semitones_edit.setText(
+                ", ".join(str(s) for s in settings.long_scan_semitones)
+            )
+            self._speed_drifts_edit.setText(
+                ", ".join(str(d) for d in settings.long_scan_speed_drifts)
+            )
 
-        self._acoustid_edit.setText(secrets.acoustid_api_key)
-        self._audiotag_edit.setText(secrets.audiotag_api_key)
-        self._discord_edit.setText(secrets.discord_webhook_url)
+            self._acoustid_edit.setText(secrets.acoustid_api_key)
+            self._audiotag_edit.setText(secrets.audiotag_api_key)
+            self._discord_edit.setText(secrets.discord_webhook_url)
+        finally:
+            self._suppress_dirty_tracking = False
+
+        self._saved_feedback_timer.stop()
+        self._saved_snapshot = self._capture_form_snapshot()
+        self._refresh_credential_pills(secrets)
+        self._save_status_pill.setVisible(False)
 
     @Slot()
     def save_data(self) -> None:
@@ -468,40 +638,63 @@ class SettingsView(QWidget):
             discord_webhook_url=self._discord_edit.text().strip(),
         )
 
-        # Persist and ensure directories
-        paths.ensure_directories()
-        self._settings_repo.save(settings)
-        self._secrets_store.save(secrets)
+        try:
+            paths.ensure_directories()
+            self._settings_repo.save(settings)
+            self._secrets_store.save(secrets)
+        except Exception as exc:
+            self._saved_feedback_timer.stop()
+            self._save_status_pill.setText(ui_strings.SETTINGS_STATUS_SAVE_FAILED)
+            self._set_pill_class(self._save_status_pill, "pill-error")
+            self._save_status_pill.setVisible(True)
+            safe_error = self._sanitize_save_error(str(exc), secrets)
+            self.log_requested.emit(
+                ui_strings.SETTINGS_LOG_SAVE_FAILED_FMT.format(error=safe_error)
+            )
+            return
 
-        self.log_requested.emit(
-            "Application settings and secret credentials saved successfully.")
+        self._saved_snapshot = self._capture_form_snapshot()
+        self._refresh_credential_pills(secrets)
+        self._save_status_pill.setText(ui_strings.SETTINGS_STATUS_SAVED)
+        self._set_pill_class(self._save_status_pill, "pill-ok")
+        self._save_status_pill.setVisible(True)
+        self._saved_feedback_timer.start(SETTINGS_SAVED_FEEDBACK_DURATION_MS)
+
+        self.log_requested.emit(ui_strings.SETTINGS_LOG_SAVED)
         self.settings_saved.emit(settings)
 
     @Slot()
     def reset_defaults(self) -> None:
-        """Reset inputs to standard base_dir defaults."""
+        """Reset non-secret inputs to standard base_dir defaults."""
         defaults = AppSettings.default(self._base_dir)
-        self._db_dir_edit.setText(str(defaults.paths.db_dir))
-        self._output_dir_edit.setText(str(defaults.paths.output_dir))
-        self._logs_dir_edit.setText(str(defaults.paths.logs_dir))
-        self._archive_dir_edit.setText(str(defaults.paths.archive_dir))
+        self._suppress_dirty_tracking = True
+        try:
+            self._db_dir_edit.setText(str(defaults.paths.db_dir))
+            self._output_dir_edit.setText(str(defaults.paths.output_dir))
+            self._logs_dir_edit.setText(str(defaults.paths.logs_dir))
+            self._archive_dir_edit.setText(str(defaults.paths.archive_dir))
 
-        self._theme_combo.setCurrentText(defaults.theme.value)
-        self._scan_combo.setCurrentText(defaults.scan_mode.value)
-        self._downloads_spin.setValue(defaults.max_concurrent_downloads)
-        self._workers_spin.setValue(defaults.fp_worker_count)
+            self._theme_combo.setCurrentText(defaults.theme.value)
+            self._scan_combo.setCurrentText(defaults.scan_mode.value)
+            self._downloads_spin.setValue(defaults.max_concurrent_downloads)
+            self._workers_spin.setValue(defaults.fp_worker_count)
 
-        self._semitones_edit.setText(
-            ", ".join(str(s) for s in defaults.long_scan_semitones))
-        self._speed_drifts_edit.setText(
-            ", ".join(str(d) for d in defaults.long_scan_speed_drifts))
+            self._semitones_edit.setText(
+                ", ".join(str(s) for s in defaults.long_scan_semitones)
+            )
+            self._speed_drifts_edit.setText(
+                ", ".join(str(d) for d in defaults.long_scan_speed_drifts)
+            )
+        finally:
+            self._suppress_dirty_tracking = False
+
+        self._update_dirty_state()
 
     @Slot()
     def open_dependency_doctor(self) -> None:
         """Open the modal DependencyDoctorDialog on demand."""
         if self._doctor_service is None:
-            self.log_requested.emit(
-                "Dependency Doctor service is unavailable.")
+            self.log_requested.emit(ui_strings.SETTINGS_LOG_DOCTOR_UNAVAILABLE)
             return
 
         from src.ui.views.dependency_doctor_view import DependencyDoctorDialog
