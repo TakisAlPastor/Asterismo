@@ -48,7 +48,7 @@ The Database Catalog view SHALL replace its single archive folder textbox with a
 - **THEN** `Remove from Catalog` (and `Delete`) SHALL remove only the catalog record without deleting the file on disk, `Reveal in File Manager` SHALL open the enclosing directory cross-platform, and `Copy to Built-in Library` SHALL be enabled only for external entries and execute asynchronously off the Qt main thread.
 
 ### Requirement: Simplified Storage Settings and Design System Parity
-The Settings view SHALL remove the `Input Audio` directory field, present storage locations with both `Browse...` and `Open` buttons, and all new UI copy, icons, and dropzone/source-chip styles SHALL use centralized strings, vector icons, and Light/Dark theme tokens.
+The Settings view SHALL remove the `Input Audio` directory field, present storage locations with both `Browse...` and `Open` buttons, render inline save, persisted credential, and webhook verification feedback pills in an aligned Operate-mode layout, and route all new and touched UI copy, icons, and styles through centralized strings, vector icons, and Light/Dark theme tokens.
 
 #### Scenario: Settings view exposes simplified storage paths without Input Audio
 - **GIVEN** the Settings view opened by a user
@@ -59,3 +59,8 @@ The Settings view SHALL remove the `Input Audio` directory field, present storag
 - **GIVEN** the updated Scanner, Database Catalog, Settings, and Harvester views
 - **WHEN** switching between Dark and Light themes
 - **THEN** all dropzones, drag-active borders, source chips, and SVG icons SHALL adapt cleanly to the active palette tokens in `src/ui/theme.py` and `src/ui/icons.py`, and all new user-facing labels and prompts SHALL be sourced from `src/ui/strings.py`.
+
+#### Scenario: Settings inline feedback and credential controls preserve centralized strings and theme parity
+- **GIVEN** `SettingsView` rendered in Dark or Light theme at or above the minimum window size (`1120x740`) on Windows, Linux, or macOS
+- **WHEN** the topbar save-status pill, the aligned Cloud Recognition & Notifications credential status pills, and the Discord webhook test action row render
+- **THEN** all user-facing `SettingsView` labels, tooltips, buttons, and feedback copy SHALL come from `src/ui/strings.py`, semantic status pills SHALL reuse Light/Dark `pill-*` tokens from `src/ui/theme.py` with explicit text labels, disabled controls (including `Testing...`) SHALL drop the primary accent to neutral disabled styling, and the layout SHALL avoid nested bordered cards and horizontal overflow.

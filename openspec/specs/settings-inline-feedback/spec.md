@@ -1,10 +1,10 @@
-# Spec Delta
+# settings-inline-feedback Specification
 
 ## Purpose
 
 Defines inline dirty/saved status confirmation, persisted per-credential configuration indicators, and non-blocking Discord webhook verification with secret-safe error reporting in the Settings view.
 
-## ADDED Requirements
+## Requirements
 
 ### Requirement: Settings Dirty State and Inline Save Confirmation
 `SettingsView` SHALL track unsaved form edits via a normalized snapshot and render an inline semantic status pill in the Settings topbar next to `Save Settings` for dirty, saved, and save-error states while retaining `QStatusBar` confirmation.
