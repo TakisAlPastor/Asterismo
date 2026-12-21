@@ -226,22 +226,30 @@ jobs:
           sha256sum Asterismo-* > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
-      - name: Create GitHub Release
+      # release-please normally creates the Release (with its changelog) before the
+      # tag triggers this workflow, so assets are attached to it. Manually pushed
+      # tags have no Release yet and fall back to creating one.
+      - name: Publish release assets
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_VERSION: ${{ needs.validate.outputs.release_version }}
           IS_PRERELEASE: ${{ needs.validate.outputs.is_prerelease }}
         run: |
           set -euo pipefail
-          release_args=(
-            "${RELEASE_VERSION}"
-            release-assets/*
-            --repo "${GITHUB_REPOSITORY}"
-            --title "Asterismo ${RELEASE_VERSION}"
-            --verify-tag
-            --generate-notes
-          )
-          if [[ "${IS_PRERELEASE}" == "true" ]]; then
-            release_args+=(--prerelease)
+          if gh release view "${RELEASE_VERSION}" --repo "${GITHUB_REPOSITORY}" > /dev/null 2>&1; then
+            gh release upload "${RELEASE_VERSION}" release-assets/* \
+              --repo "${GITHUB_REPOSITORY}" --clobber
+          else
+            release_args=(
+              "${RELEASE_VERSION}"
+              release-assets/*
+              --repo "${GITHUB_REPOSITORY}"
+              --title "Asterismo ${RELEASE_VERSION}"
+              --verify-tag
+              --generate-notes
+            )
+            if [[ "${IS_PRERELEASE}" == "true" ]]; then
+              release_args+=(--prerelease)
+            fi
+            gh release create "${release_args[@]}"
           fi
-          gh release create "${release_args[@]}"
