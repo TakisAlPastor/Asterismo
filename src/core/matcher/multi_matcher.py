@@ -24,6 +24,8 @@ from src.core.config.models import (
     ScanCandidateRecord,
     ScanMatchRecord,
     ScanMode,
+    ScanPhase,
+    ScanProgressUpdate,
 )
 from src.core.database.candidate_repository import CandidateRepository
 from src.core.matcher.adapters.base import (
@@ -37,6 +39,10 @@ from src.core.matcher.local_matcher import (
     BatchQueryItem,
     LocalMatcherCancelledError,
     LocalMatcherService,
+)
+from src.core.matcher.progress import (
+    ScanProgressTracker,
+    count_nonzero_variations,
 )
 from src.core.process.binary_locator import BinaryLocator
 from src.core.process.runner import SilentProcessRunner
@@ -179,6 +185,21 @@ class MultiEngineMatcherService:
                 )
         return persisted_hits
 
+    def _count_available_cloud_adapters(
+        self,
+        options: MatchOptions,
+        adapter_map: dict[str, RecognitionEngine],
+        cloud_order: tuple[str, ...],
+    ) -> int:
+        """Count enabled and available cloud adapters for upfront progress budgeting."""
+        return sum(
+            1
+            for engine_name in cloud_order
+            if engine_name in options.enabled_engines
+            and engine_name in adapter_map
+            and adapter_map[engine_name].is_available
+        )
+
     async def _run_cloud_cascade(
         self,
         candidate: ScanCandidateRecord,
@@ -191,6 +212,8 @@ class MultiEngineMatcherService:
         add_engine: Callable[[str], None],
         on_engine_finished: Callable[[str, Sequence[ScanMatchRecord]], None] | None,
         on_engine_error: Callable[[str, str], None] | None,
+        on_cloud_query_started: Callable[[str], None] | None = None,
+        on_cloud_query_completed: Callable[[str], None] | None = None,
     ) -> tuple[list[ScanMatchRecord], bool]:
         """Run sequential cloud adapters for a single candidate target audio file."""
         target_matches: list[ScanMatchRecord] = []
@@ -213,6 +236,8 @@ class MultiEngineMatcherService:
                 continue
 
             add_engine(engine_name)
+            if on_cloud_query_started is not None:
+                on_cloud_query_started(engine_name)
             try:
                 cloud_hits = await adapter.identify(
                     target_path,
@@ -233,6 +258,9 @@ class MultiEngineMatcherService:
                 cloud_hits = ()
                 if on_engine_error is not None:
                     on_engine_error(engine_name, str(exc))
+
+            if on_cloud_query_completed is not None:
+                on_cloud_query_completed(engine_name)
 
             engine_matches = self._persist_target_hits(
                 candidate=candidate,
@@ -260,6 +288,7 @@ class MultiEngineMatcherService:
             str, Sequence[ScanMatchRecord]], None] | None = None,
         on_engine_error: Callable[[str, str], None] | None = None,
         on_variation_started: Callable[[str], None] | None = None,
+        on_step_progress: Callable[[ScanProgressUpdate], None] | None = None,
     ) -> MultiEngineCandidateResult:
         """Execute tiered identification cascade (Quick, Long, Both) for a single candidate."""
         if cancel_token and cancel_token.is_set():
@@ -288,11 +317,40 @@ class MultiEngineMatcherService:
             ENGINE_NAME_ACOUSTID,
             ENGINE_NAME_AUDIOTAG,
         )
+        has_local = (
+            ENGINE_NAME_AUDFPRINT in options.enabled_engines
+            and self._local_matcher is not None
+            and bool(options.target_databases)
+        )
+        has_cloud = any(
+            e in options.enabled_engines
+            for e in (ENGINE_NAME_SHAZAM, ENGINE_NAME_ACOUSTID, ENGINE_NAME_AUDIOTAG)
+        )
+        cloud_engine_count = self._count_available_cloud_adapters(
+            options, adapter_map, cloud_order
+        )
+        variation_count = count_nonzero_variations(
+            options.semitone_steps, options.speed_drift_steps
+        )
+        tracker = ScanProgressTracker(
+            candidate_count=1,
+            database_count=len(options.target_databases),
+            cloud_engine_count=cloud_engine_count,
+            scan_mode=options.scan_mode,
+            local_enabled=has_local,
+            variation_count=variation_count,
+            allow_cloud_long_scan=options.allow_cloud_long_scan,
+            on_progress=on_step_progress,
+        )
 
         async def _scan_target(
             target_path: Path,
             variation_label: str,
             allow_cloud: bool,
+            *,
+            cloud_phase: ScanPhase = ScanPhase.CLOUD_QUERY,
+            cloud_phase_offset: int = 0,
+            cloud_phase_total: int | None = None,
         ) -> tuple[list[ScanMatchRecord], bool]:
             target_matches: list[ScanMatchRecord] = []
 
@@ -317,16 +375,61 @@ class MultiEngineMatcherService:
                     else candidate.file_size_bytes,
                     id=candidate.id,
                 )
+                prev_local_steps = 0
+
+                def _bridge_local_progress(local_update: ScanProgressUpdate) -> None:
+                    nonlocal prev_local_steps
+                    delta = max(0, local_update.completed_steps - prev_local_steps)
+                    prev_local_steps = max(prev_local_steps, local_update.completed_steps)
+                    if delta > 0:
+                        tracker.advance(
+                            delta,
+                            phase=local_update.phase,
+                            phase_current=local_update.phase_current,
+                            phase_total=local_update.phase_total,
+                            detail_label=local_update.detail_label,
+                            candidate_name=local_update.candidate_name,
+                        )
+                    else:
+                        tracker.report(
+                            local_update.phase,
+                            phase_current=local_update.phase_current,
+                            phase_total=local_update.phase_total,
+                            detail_label=local_update.detail_label,
+                            candidate_name=local_update.candidate_name,
+                        )
+
                 try:
-                    local_res = self._local_matcher.match_single_candidate(
-                        candidate=target_cand,
-                        target_databases=options.target_databases,
-                        options=options,
-                        cancel_event=cancel_token,
-                        persist=False,
-                    )
+                    if on_step_progress is not None:
+                        local_res = self._local_matcher.match_single_candidate(
+                            candidate=target_cand,
+                            target_databases=options.target_databases,
+                            options=options,
+                            cancel_event=cancel_token,
+                            persist=False,
+                            on_progress=_bridge_local_progress,
+                        )
+                    else:
+                        local_res = self._local_matcher.match_single_candidate(
+                            candidate=target_cand,
+                            target_databases=options.target_databases,
+                            options=options,
+                            cancel_event=cancel_token,
+                            persist=False,
+                        )
                 except LocalMatcherCancelledError as exc:
                     raise RecognitionEngineCancelledError(str(exc)) from exc
+
+                expected_local_steps = tracker.quick_extract_units + tracker.quick_db_units
+                if prev_local_steps < expected_local_steps:
+                    tracker.credit_skipped(
+                        expected_local_steps - prev_local_steps,
+                        phase=ScanPhase.MATCHING_DB,
+                        phase_current=len(options.target_databases),
+                        phase_total=len(options.target_databases),
+                        candidate_name=candidate.file_name,
+                        emit=False,
+                    )
 
                 local_matches = self._persist_target_hits(
                     candidate=candidate,
@@ -342,10 +445,60 @@ class MultiEngineMatcherService:
                         (m.aligned_hashes for m in local_matches), default=0
                     )
                     if top_hit >= options.early_stop_threshold:
+                        if allow_cloud and cloud_engine_count > 0:
+                            tracker.credit_skipped(
+                                cloud_engine_count,
+                                phase=cloud_phase,
+                                phase_current=(
+                                    cloud_phase_total
+                                    if cloud_phase_total is not None
+                                    else cloud_engine_count
+                                ),
+                                phase_total=(
+                                    cloud_phase_total
+                                    if cloud_phase_total is not None
+                                    else cloud_engine_count
+                                ),
+                                candidate_name=candidate.file_name,
+                                emit=False,
+                            )
                         return target_matches, True
 
             # 2. Sequential cloud cascade (if enabled and permitted for target)
             if allow_cloud:
+                effective_cloud_total = (
+                    cloud_phase_total
+                    if cloud_phase_total is not None
+                    else cloud_engine_count
+                )
+                target_cloud_done = 0
+
+                def _cloud_detail(eng: str) -> str:
+                    if variation_label != RAW_AUDIO_VARIATION_LABEL:
+                        return f"{eng} ({variation_label})"
+                    return eng
+
+                def _on_cloud_started(eng: str) -> None:
+                    tracker.report(
+                        cloud_phase,
+                        phase_current=cloud_phase_offset + target_cloud_done + 1,
+                        phase_total=effective_cloud_total,
+                        detail_label=_cloud_detail(eng),
+                        candidate_name=candidate.file_name,
+                    )
+
+                def _on_cloud_completed(eng: str) -> None:
+                    nonlocal target_cloud_done
+                    target_cloud_done += 1
+                    tracker.advance(
+                        1,
+                        phase=cloud_phase,
+                        phase_current=cloud_phase_offset + target_cloud_done,
+                        phase_total=effective_cloud_total,
+                        detail_label=_cloud_detail(eng),
+                        candidate_name=candidate.file_name,
+                    )
+
                 cloud_matches, cloud_early_stop = await self._run_cloud_cascade(
                     candidate=candidate,
                     target_path=target_path,
@@ -357,7 +510,21 @@ class MultiEngineMatcherService:
                     add_engine=_add_engine,
                     on_engine_finished=on_engine_finished,
                     on_engine_error=on_engine_error,
+                    on_cloud_query_started=(
+                        _on_cloud_started if on_step_progress is not None else None
+                    ),
+                    on_cloud_query_completed=(
+                        _on_cloud_completed if on_step_progress is not None else None
+                    ),
                 )
+                if cloud_early_stop and target_cloud_done < cloud_engine_count:
+                    tracker.credit_skipped(
+                        cloud_engine_count - target_cloud_done,
+                        phase=cloud_phase,
+                        phase_current=cloud_phase_offset + cloud_engine_count,
+                        phase_total=effective_cloud_total,
+                        candidate_name=candidate.file_name,
+                    )
                 target_matches.extend(cloud_matches)
                 return target_matches, cloud_early_stop
 
@@ -372,6 +539,9 @@ class MultiEngineMatcherService:
                 candidate.file_path,
                 variation_label=RAW_AUDIO_VARIATION_LABEL,
                 allow_cloud=True,
+                cloud_phase=ScanPhase.CLOUD_QUERY,
+                cloud_phase_offset=0,
+                cloud_phase_total=cloud_engine_count,
             )
             all_matches.extend(quick_hits)
             if candidate.id is not None:
@@ -380,16 +550,6 @@ class MultiEngineMatcherService:
         # Step B: Long Scan (Pitch/tempo permutations)
         should_run_long = scan_mode == ScanMode.LONG or (
             scan_mode == ScanMode.BOTH and not early_stopped
-        )
-
-        has_local = (
-            ENGINE_NAME_AUDFPRINT in options.enabled_engines
-            and self._local_matcher is not None
-            and bool(options.target_databases)
-        )
-        has_cloud = any(
-            e in options.enabled_engines
-            for e in (ENGINE_NAME_SHAZAM, ENGINE_NAME_ACOUSTID, ENGINE_NAME_AUDIOTAG)
         )
 
         if should_run_long:
@@ -409,6 +569,13 @@ class MultiEngineMatcherService:
 
         if should_run_long:
             if has_local and self._local_matcher is not None:
+                tracker.report(
+                    ScanPhase.SYNTHESIZING,
+                    phase_current=0,
+                    phase_total=variation_count,
+                    detail_label=candidate.file_name,
+                    candidate_name=candidate.file_name,
+                )
                 try:
                     pcm_variations = self._synthesizer.synthesize_variations_pcm_parallel(
                         input_path=candidate.file_path,
@@ -421,14 +588,32 @@ class MultiEngineMatcherService:
 
                 var_query_items: list[BatchQueryItem] = []
                 var_labels: list[str] = []
-                for pcm_bytes, var_label in pcm_variations:
+                synth_total = max(variation_count, len(pcm_variations))
+                for var_idx, (pcm_bytes, var_label) in enumerate(
+                    pcm_variations, start=1
+                ):
                     if cancel_token and cancel_token.is_set():
                         raise RecognitionEngineCancelledError(
                             "Scan cancelled during Long Scan."
                         )
                     if on_variation_started is not None:
                         on_variation_started(var_label)
+                    tracker.report(
+                        ScanPhase.SYNTHESIZING,
+                        phase_current=var_idx,
+                        phase_total=synth_total,
+                        detail_label=var_label,
+                        candidate_name=candidate.file_name,
+                    )
                     var_hashes = self._local_matcher.extract_hashes_from_pcm(pcm_bytes)
+                    tracker.advance(
+                        1,
+                        phase=ScanPhase.SYNTHESIZING,
+                        phase_current=var_idx,
+                        phase_total=synth_total,
+                        detail_label=var_label,
+                        candidate_name=candidate.file_name,
+                    )
                     var_query_items.append(
                         BatchQueryItem(
                             item_key=var_label,
@@ -439,17 +624,79 @@ class MultiEngineMatcherService:
                     )
                     var_labels.append(var_label)
 
+                if len(pcm_variations) < variation_count:
+                    tracker.credit_skipped(
+                        variation_count - len(pcm_variations),
+                        phase=ScanPhase.SYNTHESIZING,
+                        phase_current=variation_count,
+                        phase_total=variation_count,
+                        candidate_name=candidate.file_name,
+                        emit=False,
+                    )
+
                 if var_query_items:
                     _add_engine(ENGINE_NAME_AUDFPRINT)
-                    try:
-                        matches_by_var = self._local_matcher.match_batch_against_databases(
-                            query_items=var_query_items,
-                            target_databases=options.target_databases,
-                            options=options,
-                            cancel_event=cancel_token,
+                    long_dbs_completed = 0
+
+                    def _on_long_db_started(
+                        db_idx: int, db_total: int, db_path: Path
+                    ) -> None:
+                        tracker.report(
+                            ScanPhase.LONG_MATCHING_DB,
+                            phase_current=db_idx,
+                            phase_total=db_total,
+                            detail_label=db_path.name,
+                            candidate_name=candidate.file_name,
                         )
+
+                    def _on_long_db_completed(
+                        db_idx: int, db_total: int, db_path: Path
+                    ) -> None:
+                        nonlocal long_dbs_completed
+                        long_dbs_completed += 1
+                        tracker.advance(
+                            tracker.db_weight,
+                            phase=ScanPhase.LONG_MATCHING_DB,
+                            phase_current=db_idx,
+                            phase_total=db_total,
+                            detail_label=db_path.name,
+                            candidate_name=candidate.file_name,
+                        )
+
+                    try:
+                        if on_step_progress is not None:
+                            matches_by_var = (
+                                self._local_matcher.match_batch_against_databases(
+                                    query_items=var_query_items,
+                                    target_databases=options.target_databases,
+                                    options=options,
+                                    cancel_event=cancel_token,
+                                    on_database_started=_on_long_db_started,
+                                    on_database_completed=_on_long_db_completed,
+                                )
+                            )
+                        else:
+                            matches_by_var = (
+                                self._local_matcher.match_batch_against_databases(
+                                    query_items=var_query_items,
+                                    target_databases=options.target_databases,
+                                    options=options,
+                                    cancel_event=cancel_token,
+                                )
+                            )
                     except LocalMatcherCancelledError as exc:
                         raise RecognitionEngineCancelledError(str(exc)) from exc
+
+                    remaining_long_dbs = len(options.target_databases) - long_dbs_completed
+                    if remaining_long_dbs > 0:
+                        tracker.credit_skipped(
+                            remaining_long_dbs * tracker.db_weight,
+                            phase=ScanPhase.LONG_MATCHING_DB,
+                            phase_current=len(options.target_databases),
+                            phase_total=len(options.target_databases),
+                            candidate_name=candidate.file_name,
+                            emit=False,
+                        )
 
                     for var_label in var_labels:
                         raw_hits = matches_by_var.get(var_label, [])
@@ -471,6 +718,8 @@ class MultiEngineMatcherService:
 
                 # Cloud Long Scan runs on 44.1 kHz WAVs only if permitted and not early-stopped locally
                 if options.allow_cloud_long_scan and has_cloud and not early_stopped:
+                    long_cloud_total = max(1, variation_count * cloud_engine_count)
+                    long_cloud_done = 0
                     for var in self._synthesizer.iterate_ephemeral_variations(
                         input_path=candidate.file_path,
                         semitone_steps=options.semitone_steps,
@@ -481,6 +730,35 @@ class MultiEngineMatcherService:
                             raise RecognitionEngineCancelledError(
                                 "Scan cancelled during Long Scan."
                             )
+
+                        var_cloud_done = 0
+
+                        def _on_long_cloud_started(
+                            eng: str, v_label: str = var.label
+                        ) -> None:
+                            tracker.report(
+                                ScanPhase.LONG_CLOUD_QUERY,
+                                phase_current=long_cloud_done + 1,
+                                phase_total=long_cloud_total,
+                                detail_label=f"{eng} ({v_label})",
+                                candidate_name=candidate.file_name,
+                            )
+
+                        def _on_long_cloud_completed(
+                            eng: str, v_label: str = var.label
+                        ) -> None:
+                            nonlocal long_cloud_done, var_cloud_done
+                            long_cloud_done += 1
+                            var_cloud_done += 1
+                            tracker.advance(
+                                1,
+                                phase=ScanPhase.LONG_CLOUD_QUERY,
+                                phase_current=long_cloud_done,
+                                phase_total=long_cloud_total,
+                                detail_label=f"{eng} ({v_label})",
+                                candidate_name=candidate.file_name,
+                            )
+
                         cloud_hits, stop_now = await self._run_cloud_cascade(
                             candidate=candidate,
                             target_path=var.variation_path,
@@ -492,12 +770,24 @@ class MultiEngineMatcherService:
                             add_engine=_add_engine,
                             on_engine_finished=on_engine_finished,
                             on_engine_error=on_engine_error,
+                            on_cloud_query_started=(
+                                _on_long_cloud_started
+                                if on_step_progress is not None
+                                else None
+                            ),
+                            on_cloud_query_completed=(
+                                _on_long_cloud_completed
+                                if on_step_progress is not None
+                                else None
+                            ),
                         )
                         all_matches.extend(cloud_hits)
                         if stop_now and options.stop_on_first_match:
                             early_stopped = True
                             break
             else:
+                long_cloud_total = max(1, variation_count * cloud_engine_count)
+                long_cloud_offset = 0
                 for var in self._synthesizer.iterate_ephemeral_variations(
                     input_path=candidate.file_path,
                     semitone_steps=options.semitone_steps,
@@ -516,7 +806,11 @@ class MultiEngineMatcherService:
                         target_path=var.variation_path,
                         variation_label=var.label,
                         allow_cloud=options.allow_cloud_long_scan,
+                        cloud_phase=ScanPhase.LONG_CLOUD_QUERY,
+                        cloud_phase_offset=long_cloud_offset,
+                        cloud_phase_total=long_cloud_total,
                     )
+                    long_cloud_offset += cloud_engine_count
                     all_matches.extend(var_hits)
                     if stop_now and options.stop_on_first_match:
                         early_stopped = True
@@ -524,6 +818,9 @@ class MultiEngineMatcherService:
 
             if candidate.id is not None:
                 self._repo.record_long_scan(candidate.id)
+
+        if tracker.completed_steps < tracker.total_steps:
+            tracker.complete(candidate_name=candidate.file_name)
 
         elapsed = round(time.monotonic() - t0, 3)
         return MultiEngineCandidateResult(
@@ -550,6 +847,7 @@ class MultiEngineMatcherService:
             ScanCandidateRecord, str], None] | None = None,
         on_candidate_completed: Callable[[
             MultiEngineCandidateResult], None] | None = None,
+        on_step_progress: Callable[[ScanProgressUpdate], None] | None = None,
     ) -> list[MultiEngineCandidateResult]:
         """Execute two-phase outer-DB O(D) multi-engine identification across a batch of candidates."""
         if cancel_token and cancel_token.is_set():
@@ -576,6 +874,22 @@ class MultiEngineMatcherService:
         has_cloud = any(
             e in options.enabled_engines
             for e in (ENGINE_NAME_SHAZAM, ENGINE_NAME_ACOUSTID, ENGINE_NAME_AUDIOTAG)
+        )
+        cloud_engine_count = self._count_available_cloud_adapters(
+            options, adapter_map, cloud_order
+        )
+        variation_count = count_nonzero_variations(
+            options.semitone_steps, options.speed_drift_steps
+        )
+        tracker = ScanProgressTracker(
+            candidate_count=total,
+            database_count=len(options.target_databases),
+            cloud_engine_count=cloud_engine_count,
+            scan_mode=options.scan_mode,
+            local_enabled=has_local,
+            variation_count=variation_count,
+            allow_cloud_long_scan=options.allow_cloud_long_scan,
+            on_progress=on_step_progress,
         )
 
         matches_by_idx: dict[int, list[ScanMatchRecord]] = {i: [] for i in range(total)}
@@ -620,11 +934,73 @@ class MultiEngineMatcherService:
         # Phase A: Quick Scan (Raw audio)
         if scan_mode in (ScanMode.QUICK, ScanMode.BOTH):
             if has_local and self._local_matcher is not None:
-                try:
-                    raw_hashes = self._local_matcher.extract_hashes_parallel(
-                        [c.file_path for c in candidates],
-                        cancel_event=cancel_token,
+                extracted_emitted = 0
+                quick_dbs_completed = 0
+
+                def _on_quick_extracted(
+                    done_count: int, item_total: int, path: Path
+                ) -> None:
+                    nonlocal extracted_emitted
+                    extracted_emitted += 1
+                    tracker.advance(
+                        1,
+                        phase=ScanPhase.EXTRACTING,
+                        phase_current=done_count,
+                        phase_total=item_total,
+                        detail_label=path.name,
+                        candidate_name=path.name,
                     )
+
+                def _on_quick_db_started(
+                    db_idx: int, db_total: int, db_path: Path
+                ) -> None:
+                    tracker.report(
+                        ScanPhase.MATCHING_DB,
+                        phase_current=db_idx,
+                        phase_total=db_total,
+                        detail_label=db_path.name,
+                    )
+
+                def _on_quick_db_completed(
+                    db_idx: int, db_total: int, db_path: Path
+                ) -> None:
+                    nonlocal quick_dbs_completed
+                    quick_dbs_completed += 1
+                    tracker.advance(
+                        tracker.db_weight,
+                        phase=ScanPhase.MATCHING_DB,
+                        phase_current=db_idx,
+                        phase_total=db_total,
+                        detail_label=db_path.name,
+                    )
+
+                tracker.report(
+                    ScanPhase.EXTRACTING,
+                    phase_current=0,
+                    phase_total=total,
+                    detail_label=candidates[0].file_name,
+                    candidate_name=candidates[0].file_name,
+                )
+                try:
+                    if on_step_progress is not None:
+                        raw_hashes = self._local_matcher.extract_hashes_parallel(
+                            [c.file_path for c in candidates],
+                            cancel_event=cancel_token,
+                            on_item_extracted=_on_quick_extracted,
+                        )
+                    else:
+                        raw_hashes = self._local_matcher.extract_hashes_parallel(
+                            [c.file_path for c in candidates],
+                            cancel_event=cancel_token,
+                        )
+                    if extracted_emitted < tracker.quick_extract_units:
+                        tracker.credit_skipped(
+                            tracker.quick_extract_units - extracted_emitted,
+                            phase=ScanPhase.EXTRACTING,
+                            phase_current=total,
+                            phase_total=total,
+                            emit=False,
+                        )
                     quick_items = [
                         BatchQueryItem(
                             item_key=str(idx),
@@ -634,14 +1010,38 @@ class MultiEngineMatcherService:
                         )
                         for idx, cand in enumerate(candidates)
                     ]
-                    quick_local_hits = self._local_matcher.match_batch_against_databases(
-                        query_items=quick_items,
-                        target_databases=options.target_databases,
-                        options=options,
-                        cancel_event=cancel_token,
-                    )
+                    if on_step_progress is not None:
+                        quick_local_hits = (
+                            self._local_matcher.match_batch_against_databases(
+                                query_items=quick_items,
+                                target_databases=options.target_databases,
+                                options=options,
+                                cancel_event=cancel_token,
+                                on_database_started=_on_quick_db_started,
+                                on_database_completed=_on_quick_db_completed,
+                            )
+                        )
+                    else:
+                        quick_local_hits = (
+                            self._local_matcher.match_batch_against_databases(
+                                query_items=quick_items,
+                                target_databases=options.target_databases,
+                                options=options,
+                                cancel_event=cancel_token,
+                            )
+                        )
                 except LocalMatcherCancelledError as exc:
                     raise RecognitionEngineCancelledError(str(exc)) from exc
+
+                remaining_quick_dbs = len(options.target_databases) - quick_dbs_completed
+                if remaining_quick_dbs > 0:
+                    tracker.credit_skipped(
+                        remaining_quick_dbs * tracker.db_weight,
+                        phase=ScanPhase.MATCHING_DB,
+                        phase_current=len(options.target_databases),
+                        phase_total=len(options.target_databases),
+                        emit=False,
+                    )
 
                 for idx, cand in enumerate(candidates):
                     _ensure_cleared(idx)
@@ -667,14 +1067,53 @@ class MultiEngineMatcherService:
                                 early_stopped_indices.add(idx)
 
             if has_cloud:
+                quick_cloud_total = total * cloud_engine_count
+                quick_cloud_done = 0
                 for idx, cand in enumerate(candidates):
                     if idx in early_stopped_indices:
+                        if cloud_engine_count > 0:
+                            quick_cloud_done += cloud_engine_count
+                            tracker.credit_skipped(
+                                cloud_engine_count,
+                                phase=ScanPhase.CLOUD_QUERY,
+                                phase_current=quick_cloud_done,
+                                phase_total=quick_cloud_total,
+                                candidate_name=cand.file_name,
+                            )
                         continue
                     if cancel_token and cancel_token.is_set():
                         raise RecognitionEngineCancelledError(
                             "Batch scan cancelled during Quick Scan cloud cascade."
                         )
                     _ensure_cleared(idx)
+                    cand_cloud_done = 0
+
+                    def _on_batch_quick_cloud_started(
+                        eng: str, c_name: str = cand.file_name
+                    ) -> None:
+                        tracker.report(
+                            ScanPhase.CLOUD_QUERY,
+                            phase_current=quick_cloud_done + 1,
+                            phase_total=quick_cloud_total,
+                            detail_label=eng,
+                            candidate_name=c_name,
+                        )
+
+                    def _on_batch_quick_cloud_completed(
+                        eng: str, c_name: str = cand.file_name
+                    ) -> None:
+                        nonlocal quick_cloud_done, cand_cloud_done
+                        quick_cloud_done += 1
+                        cand_cloud_done += 1
+                        tracker.advance(
+                            1,
+                            phase=ScanPhase.CLOUD_QUERY,
+                            phase_current=quick_cloud_done,
+                            phase_total=quick_cloud_total,
+                            detail_label=eng,
+                            candidate_name=c_name,
+                        )
+
                     cloud_hits, cloud_early = await self._run_cloud_cascade(
                         candidate=cand,
                         target_path=cand.file_path,
@@ -696,7 +1135,27 @@ class MultiEngineMatcherService:
                             if on_engine_error is not None
                             else None
                         ),
+                        on_cloud_query_started=(
+                            _on_batch_quick_cloud_started
+                            if on_step_progress is not None
+                            else None
+                        ),
+                        on_cloud_query_completed=(
+                            _on_batch_quick_cloud_completed
+                            if on_step_progress is not None
+                            else None
+                        ),
                     )
+                    if cloud_early and cand_cloud_done < cloud_engine_count:
+                        skipped_cloud = cloud_engine_count - cand_cloud_done
+                        quick_cloud_done += skipped_cloud
+                        tracker.credit_skipped(
+                            skipped_cloud,
+                            phase=ScanPhase.CLOUD_QUERY,
+                            phase_current=quick_cloud_done,
+                            phase_total=quick_cloud_total,
+                            candidate_name=cand.file_name,
+                        )
                     matches_by_idx[idx].extend(cloud_hits)
                     if cloud_early:
                         early_stopped_indices.add(idx)
@@ -735,9 +1194,23 @@ class MultiEngineMatcherService:
                     )
 
         if should_run_long:
+            skipped_quick_candidates = total - len(remaining_indices)
+            if skipped_quick_candidates > 0 and variation_count > 0:
+                skipped_long_units = 0
+                if has_local:
+                    skipped_long_units += skipped_quick_candidates * variation_count
+                if options.allow_cloud_long_scan and cloud_engine_count > 0:
+                    skipped_long_units += (
+                        skipped_quick_candidates * variation_count * cloud_engine_count
+                    )
+                if skipped_long_units > 0:
+                    tracker.credit_skipped(skipped_long_units, emit=False)
+
             if has_local and self._local_matcher is not None:
                 long_query_items: list[BatchQueryItem] = []
                 item_meta: list[tuple[str, int, str]] = []
+                long_synth_total = len(remaining_indices) * variation_count
+                synth_done = 0
 
                 for idx in remaining_indices:
                     if cancel_token and cancel_token.is_set():
@@ -746,6 +1219,13 @@ class MultiEngineMatcherService:
                         )
                     cand = candidates[idx]
                     _ensure_cleared(idx)
+                    tracker.report(
+                        ScanPhase.SYNTHESIZING,
+                        phase_current=synth_done,
+                        phase_total=long_synth_total,
+                        detail_label=cand.file_name,
+                        candidate_name=cand.file_name,
+                    )
                     try:
                         pcm_variations = self._synthesizer.synthesize_variations_pcm_parallel(
                             input_path=cand.file_path,
@@ -763,7 +1243,24 @@ class MultiEngineMatcherService:
                             )
                         if on_variation_started is not None:
                             on_variation_started(cand, var_label)
+                        synth_done += 1
+                        effective_synth_total = max(synth_done, long_synth_total)
+                        tracker.report(
+                            ScanPhase.SYNTHESIZING,
+                            phase_current=synth_done,
+                            phase_total=effective_synth_total,
+                            detail_label=var_label,
+                            candidate_name=cand.file_name,
+                        )
                         var_hashes = self._local_matcher.extract_hashes_from_pcm(pcm_bytes)
+                        tracker.advance(
+                            1,
+                            phase=ScanPhase.SYNTHESIZING,
+                            phase_current=synth_done,
+                            phase_total=effective_synth_total,
+                            detail_label=var_label,
+                            candidate_name=cand.file_name,
+                        )
                         item_key = f"{idx}:{var_idx}"
                         long_query_items.append(
                             BatchQueryItem(
@@ -775,18 +1272,79 @@ class MultiEngineMatcherService:
                         )
                         item_meta.append((item_key, idx, var_label))
 
+                    if len(pcm_variations) < variation_count:
+                        tracker.credit_skipped(
+                            variation_count - len(pcm_variations),
+                            phase=ScanPhase.SYNTHESIZING,
+                            phase_current=synth_done,
+                            phase_total=long_synth_total,
+                            candidate_name=cand.file_name,
+                            emit=False,
+                        )
+
                 if long_query_items:
                     for idx in remaining_indices:
                         _add_engine(idx, ENGINE_NAME_AUDFPRINT)
-                    try:
-                        long_local_hits = self._local_matcher.match_batch_against_databases(
-                            query_items=long_query_items,
-                            target_databases=options.target_databases,
-                            options=options,
-                            cancel_event=cancel_token,
+                    long_dbs_completed = 0
+
+                    def _on_batch_long_db_started(
+                        db_idx: int, db_total: int, db_path: Path
+                    ) -> None:
+                        tracker.report(
+                            ScanPhase.LONG_MATCHING_DB,
+                            phase_current=db_idx,
+                            phase_total=db_total,
+                            detail_label=db_path.name,
                         )
+
+                    def _on_batch_long_db_completed(
+                        db_idx: int, db_total: int, db_path: Path
+                    ) -> None:
+                        nonlocal long_dbs_completed
+                        long_dbs_completed += 1
+                        tracker.advance(
+                            tracker.db_weight,
+                            phase=ScanPhase.LONG_MATCHING_DB,
+                            phase_current=db_idx,
+                            phase_total=db_total,
+                            detail_label=db_path.name,
+                        )
+
+                    try:
+                        if on_step_progress is not None:
+                            long_local_hits = (
+                                self._local_matcher.match_batch_against_databases(
+                                    query_items=long_query_items,
+                                    target_databases=options.target_databases,
+                                    options=options,
+                                    cancel_event=cancel_token,
+                                    on_database_started=_on_batch_long_db_started,
+                                    on_database_completed=_on_batch_long_db_completed,
+                                )
+                            )
+                        else:
+                            long_local_hits = (
+                                self._local_matcher.match_batch_against_databases(
+                                    query_items=long_query_items,
+                                    target_databases=options.target_databases,
+                                    options=options,
+                                    cancel_event=cancel_token,
+                                )
+                            )
                     except LocalMatcherCancelledError as exc:
                         raise RecognitionEngineCancelledError(str(exc)) from exc
+
+                    remaining_long_dbs = (
+                        len(options.target_databases) - long_dbs_completed
+                    )
+                    if remaining_long_dbs > 0:
+                        tracker.credit_skipped(
+                            remaining_long_dbs * tracker.db_weight,
+                            phase=ScanPhase.LONG_MATCHING_DB,
+                            phase_current=len(options.target_databases),
+                            phase_total=len(options.target_databases),
+                            emit=False,
+                        )
 
                     for item_key, idx, var_label in item_meta:
                         raw_hits = long_local_hits.get(item_key, [])
@@ -812,8 +1370,22 @@ class MultiEngineMatcherService:
                                 early_stopped_indices.add(idx)
 
             if options.allow_cloud_long_scan and has_cloud:
+                long_cloud_total = (
+                    len(remaining_indices) * variation_count * cloud_engine_count
+                )
+                long_cloud_done = 0
                 for idx in remaining_indices:
                     if idx in early_stopped_indices:
+                        skipped_cand_cloud = variation_count * cloud_engine_count
+                        if skipped_cand_cloud > 0:
+                            long_cloud_done += skipped_cand_cloud
+                            tracker.credit_skipped(
+                                skipped_cand_cloud,
+                                phase=ScanPhase.LONG_CLOUD_QUERY,
+                                phase_current=long_cloud_done,
+                                phase_total=long_cloud_total,
+                                candidate_name=candidates[idx].file_name,
+                            )
                         continue
                     if cancel_token and cancel_token.is_set():
                         raise RecognitionEngineCancelledError(
@@ -833,6 +1405,36 @@ class MultiEngineMatcherService:
                             )
                         if not has_local and on_variation_started is not None:
                             on_variation_started(cand, var.label)
+
+                        def _on_batch_long_cloud_started(
+                            eng: str,
+                            c_name: str = cand.file_name,
+                            v_label: str = var.label,
+                        ) -> None:
+                            tracker.report(
+                                ScanPhase.LONG_CLOUD_QUERY,
+                                phase_current=long_cloud_done + 1,
+                                phase_total=max(1, long_cloud_total),
+                                detail_label=f"{eng} ({v_label})",
+                                candidate_name=c_name,
+                            )
+
+                        def _on_batch_long_cloud_completed(
+                            eng: str,
+                            c_name: str = cand.file_name,
+                            v_label: str = var.label,
+                        ) -> None:
+                            nonlocal long_cloud_done
+                            long_cloud_done += 1
+                            tracker.advance(
+                                1,
+                                phase=ScanPhase.LONG_CLOUD_QUERY,
+                                phase_current=long_cloud_done,
+                                phase_total=max(1, long_cloud_total),
+                                detail_label=f"{eng} ({v_label})",
+                                candidate_name=c_name,
+                            )
+
                         cloud_hits, cloud_early = await self._run_cloud_cascade(
                             candidate=cand,
                             target_path=var.variation_path,
@@ -854,6 +1456,16 @@ class MultiEngineMatcherService:
                                 if on_engine_error is not None
                                 else None
                             ),
+                            on_cloud_query_started=(
+                                _on_batch_long_cloud_started
+                                if on_step_progress is not None
+                                else None
+                            ),
+                            on_cloud_query_completed=(
+                                _on_batch_long_cloud_completed
+                                if on_step_progress is not None
+                                else None
+                            ),
                         )
                         matches_by_idx[idx].extend(cloud_hits)
                         if cloud_early and options.stop_on_first_match:
@@ -871,6 +1483,9 @@ class MultiEngineMatcherService:
             for idx in remaining_indices:
                 _ensure_cleared(idx)
                 _emit_completed(idx)
+
+        if tracker.completed_steps < tracker.total_steps:
+            tracker.complete()
 
         return [completed_results[idx] for idx in range(total)]
 

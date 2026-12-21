@@ -29,9 +29,13 @@ from src.core.config.models import (
     MatchOptions,
     ScanCandidateRecord,
     ScanMatchRecord,
+    ScanMode,
+    ScanPhase,
+    ScanProgressUpdate,
 )
 from src.core.database.candidate_repository import CandidateRepository
 from src.core.fingerprinter.builder import ensure_audfprint_importable
+from src.core.matcher.progress import ScanProgressTracker
 from src.core.process.binary_locator import BinaryLocator
 from src.core.process.env_utils import prepend_path_dir
 from src.core.process.runner import SilentProcessRunner
@@ -126,6 +130,7 @@ class LocalMatcherService:
         density: float = AUDFPRINT_DEFAULT_DENSITY,
         max_workers: int | None = None,
         cancel_event: threading.Event | None = None,
+        on_item_extracted: Callable[[int, int, Path], None] | None = None,
     ) -> list[np.ndarray]:
         """Extract acoustic landmark hashes for multiple recordings with bounded non-blocking parallelism."""
         if cancel_event is not None and cancel_event.is_set():
@@ -137,14 +142,21 @@ class LocalMatcherService:
         # Prepare PATH and ASTERISMO_FFMPEG_BIN once before worker threads spawn FFmpeg decoders
         self._ensure_environment()
 
-        if len(audio_paths) == 1:
-            return [self._extract_hashes_without_env_check(audio_paths[0], density=density)]
+        total_items = len(audio_paths)
+        if total_items == 1:
+            single_hashes = self._extract_hashes_without_env_check(
+                audio_paths[0], density=density
+            )
+            if on_item_extracted is not None:
+                on_item_extracted(1, 1, audio_paths[0])
+            return [single_hashes]
 
         default_workers = min(DEFAULT_FP_WORKER_COUNT, os.cpu_count() or 1)
         requested_workers = max_workers if max_workers is not None else default_workers
-        effective_workers = max(1, min(requested_workers, len(audio_paths)))
+        effective_workers = max(1, min(requested_workers, total_items))
 
-        results: list[np.ndarray | None] = [None] * len(audio_paths)
+        results: list[np.ndarray | None] = [None] * total_items
+        completed_count = 0
         # Manage executor manually so cancellation does not block in shutdown(wait=True)
         pool = concurrent.futures.ThreadPoolExecutor(max_workers=effective_workers)
         try:
@@ -171,6 +183,9 @@ class LocalMatcherService:
                 for fut in done:
                     idx = future_to_idx[fut]
                     results[idx] = fut.result()
+                    completed_count += 1
+                    if on_item_extracted is not None:
+                        on_item_extracted(completed_count, total_items, audio_paths[idx])
         except LocalMatcherCancelledError:
             pool.shutdown(wait=False, cancel_futures=True)
             self._terminate_active_audio_read_decoders()
@@ -371,6 +386,8 @@ class LocalMatcherService:
             [Path, dict[str, list[ScanMatchRecord]]], None
         ] | None = None,
         density: float = AUDFPRINT_DEFAULT_DENSITY,
+        on_database_started: Callable[[int, int, Path], None] | None = None,
+        on_database_completed: Callable[[int, int, Path], None] | None = None,
     ) -> dict[str, list[ScanMatchRecord]]:
         """Match pre-extracted query items against target .pklz databases in O(D) outer-DB order.
 
@@ -396,8 +413,9 @@ class LocalMatcherService:
         analyzer = audfprint_analyze.Analyzer(density=density)
         hop_time = analyzer.n_hop / float(analyzer.target_sr)
         early_stopped_candidates: set[str] = set()
+        total_dbs = len(target_databases)
 
-        for db_path in target_databases:
+        for db_index, db_path in enumerate(target_databases, start=1):
             if cancel_event is not None and cancel_event.is_set():
                 raise LocalMatcherCancelledError("Batch scan cancelled by user.")
 
@@ -410,11 +428,16 @@ class LocalMatcherService:
             if not active_items:
                 break
 
+            if on_database_started is not None:
+                on_database_started(db_index, total_dbs, db_path)
+
             resolved_db = db_path.resolve()
             if not resolved_db.is_file():
                 logger.warning(
                     "Target database file not found, skipping: %s", resolved_db
                 )
+                if on_database_completed is not None:
+                    on_database_completed(db_index, total_dbs, db_path)
                 continue
 
             ht = None
@@ -457,6 +480,9 @@ class LocalMatcherService:
             finally:
                 del ht
 
+            if on_database_completed is not None:
+                on_database_completed(db_index, total_dbs, db_path)
+
         return results_by_item
 
     def match_single_candidate(
@@ -468,6 +494,7 @@ class LocalMatcherService:
         on_database_checked: Callable[[
             Path, list[ScanMatchRecord]], None] | None = None,
         persist: bool = True,
+        on_progress: Callable[[ScanProgressUpdate], None] | None = None,
     ) -> LocalMatchResult:
         """Execute identification matching for a single audio candidate across target databases.
 
@@ -480,7 +507,42 @@ class LocalMatcherService:
         if cancel_event is not None and cancel_event.is_set():
             raise LocalMatcherCancelledError("Scan cancelled by user.")
 
+        total_dbs = len(target_databases)
+        tracker = ScanProgressTracker(
+            candidate_count=1,
+            database_count=total_dbs,
+            cloud_engine_count=0,
+            scan_mode=ScanMode.QUICK,
+            local_enabled=True,
+            on_progress=on_progress,
+        )
+        tracker.report(
+            ScanPhase.EXTRACTING,
+            phase_current=0,
+            phase_total=1,
+            detail_label=candidate.file_name,
+            candidate_name=candidate.file_name,
+        )
+
         query_hashes = self.extract_hashes(candidate.file_path)
+        if total_dbs > 0:
+            tracker.advance(
+                1,
+                phase=ScanPhase.EXTRACTING,
+                phase_current=1,
+                phase_total=1,
+                detail_label=candidate.file_name,
+                candidate_name=candidate.file_name,
+            )
+        else:
+            tracker.complete(
+                phase=ScanPhase.EXTRACTING,
+                phase_current=1,
+                phase_total=1,
+                detail_label=candidate.file_name,
+                candidate_name=candidate.file_name,
+            )
+
         all_matches: list[ScanMatchRecord] = []
         early_stopped = False
         dbs_searched = 0
@@ -489,9 +551,17 @@ class LocalMatcherService:
         if persist and candidate.id is not None:
             self._repo.clear_matches_for_candidate(candidate.id)
 
-        for db_path in target_databases:
+        for db_index, db_path in enumerate(target_databases, start=1):
             if cancel_event is not None and cancel_event.is_set():
                 raise LocalMatcherCancelledError("Scan cancelled by user.")
+
+            tracker.report(
+                ScanPhase.MATCHING_DB,
+                phase_current=db_index,
+                phase_total=total_dbs,
+                detail_label=db_path.name,
+                candidate_name=candidate.file_name,
+            )
 
             resolved_db = db_path.resolve()
             if not resolved_db.is_file():
@@ -499,6 +569,14 @@ class LocalMatcherService:
                     "Target database file not found, skipping: %s", resolved_db)
                 if on_database_checked is not None:
                     on_database_checked(db_path, [])
+                tracker.advance(
+                    1,
+                    phase=ScanPhase.MATCHING_DB,
+                    phase_current=db_index,
+                    phase_total=total_dbs,
+                    detail_label=db_path.name,
+                    candidate_name=candidate.file_name,
+                )
                 continue
 
             dbs_searched += 1
@@ -535,11 +613,30 @@ class LocalMatcherService:
             if on_database_checked is not None:
                 on_database_checked(db_path, db_matches)
 
+            tracker.advance(
+                1,
+                phase=ScanPhase.MATCHING_DB,
+                phase_current=db_index,
+                phase_total=total_dbs,
+                detail_label=db_path.name,
+                candidate_name=candidate.file_name,
+            )
+
             # Evaluate early stopping condition
             if opts.stop_on_first_match and db_matches:
                 top_hit = max(m.aligned_hashes for m in db_matches)
                 if top_hit >= opts.early_stop_threshold:
                     early_stopped = True
+                    remaining = tracker.total_steps - tracker.completed_steps
+                    if remaining > 0:
+                        tracker.credit_skipped(
+                            remaining,
+                            phase=ScanPhase.MATCHING_DB,
+                            phase_current=total_dbs,
+                            phase_total=total_dbs,
+                            detail_label=db_path.name,
+                            candidate_name=candidate.file_name,
+                        )
                     break
 
         if persist and candidate.id is not None:
@@ -563,6 +660,7 @@ class LocalMatcherService:
         cancel_event: threading.Event | None = None,
         progress_callback: Callable[[
             int, int, ScanCandidateRecord, LocalMatchResult], None] | None = None,
+        on_step_progress: Callable[[ScanProgressUpdate], None] | None = None,
     ) -> list[LocalMatchResult]:
         """Orchestrate outer-DB O(D) matching across a sequence of candidate tracks."""
         if cancel_event is not None and cancel_event.is_set():
@@ -574,11 +672,35 @@ class LocalMatcherService:
 
         opts = options or MatchOptions()
         t0 = time.monotonic()
+        total_dbs = len(target_databases)
+        tracker = ScanProgressTracker(
+            candidate_count=total_candidates,
+            database_count=total_dbs,
+            cloud_engine_count=0,
+            scan_mode=ScanMode.QUICK,
+            local_enabled=True,
+            on_progress=on_step_progress,
+        )
+        tracker.report(
+            ScanPhase.EXTRACTING,
+            phase_current=0,
+            phase_total=total_candidates,
+            detail_label=candidates[0].file_name,
+            candidate_name=candidates[0].file_name,
+        )
 
         # Pre-extract query hashes across candidates concurrently before loading any .pklz
         extracted_hashes = self.extract_hashes_parallel(
             [cand.file_path for cand in candidates],
             cancel_event=cancel_event,
+            on_item_extracted=lambda completed, total, path: tracker.advance(
+                1 if total_dbs > 0 else 0,
+                phase=ScanPhase.EXTRACTING,
+                phase_current=completed,
+                phase_total=total,
+                detail_label=path.name,
+                candidate_name=path.name,
+            ),
         )
 
         query_items = [
@@ -614,7 +736,27 @@ class LocalMatcherService:
             options=opts,
             cancel_event=cancel_event,
             on_database_matched=_on_db_matched,
+            on_database_started=lambda db_idx, db_total, db_path: tracker.report(
+                ScanPhase.MATCHING_DB,
+                phase_current=db_idx,
+                phase_total=db_total,
+                detail_label=db_path.name,
+            ),
+            on_database_completed=lambda db_idx, db_total, db_path: tracker.advance(
+                tracker.db_weight,
+                phase=ScanPhase.MATCHING_DB,
+                phase_current=db_idx,
+                phase_total=db_total,
+                detail_label=db_path.name,
+            ),
         )
+        if tracker.completed_steps < tracker.total_steps:
+            tracker.credit_skipped(
+                tracker.total_steps - tracker.completed_steps,
+                phase=ScanPhase.MATCHING_DB if total_dbs > 0 else ScanPhase.EXTRACTING,
+                phase_current=total_dbs if total_dbs > 0 else total_candidates,
+                phase_total=total_dbs if total_dbs > 0 else total_candidates,
+            )
 
         elapsed = round(time.monotonic() - t0, 3)
         results: list[LocalMatchResult] = []
