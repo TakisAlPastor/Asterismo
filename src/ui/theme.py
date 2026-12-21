@@ -14,6 +14,7 @@ WINDOW_MIN_HEIGHT: int = 740
 SIDEBAR_FIXED_WIDTH: int = 220
 TOPBAR_HEIGHT: int = 56
 STATUSBAR_HEIGHT: int = 32
+SLIM_PROGRESS_HEIGHT: int = 4
 LOG_CONSOLE_DEFAULT_HEIGHT: int = 200
 LOG_CONSOLE_MIN_HEIGHT: int = 110
 LOG_CONSOLE_MAX_BLOCKS: int = 2000
@@ -241,6 +242,12 @@ def build_stylesheet(theme: ThemeMode) -> str:
         background-color: {pal.bg_surface};
         border: none;
         border-bottom: 1px solid {pal.border};
+    }}
+
+    QFrame[class="scan-status-bar"] {{
+        background-color: {pal.bg_surface};
+        border: none;
+        border-bottom: 1px solid {pal.border_subtle};
     }}
 
     /* Surfaces & Panels (flat, hairline bordered, no nested cards) */
@@ -661,6 +668,23 @@ def build_stylesheet(theme: ThemeMode) -> str:
     QProgressBar::chunk {{
         background-color: {pal.accent};
         border-radius: 3px;
+    }}
+
+    QProgressBar[class="slim-progress"] {{
+        background-color: {pal.bg_surface_alt};
+        border: none;
+        border-radius: 0px;
+        margin: 0px;
+        padding: 0px;
+        min-height: {SLIM_PROGRESS_HEIGHT}px;
+        max-height: {SLIM_PROGRESS_HEIGHT}px;
+    }}
+
+    QProgressBar[class="slim-progress"]::chunk {{
+        background-color: {pal.accent};
+        border: none;
+        border-radius: 0px;
+        margin: 0px;
     }}
 
     /* Log Console */

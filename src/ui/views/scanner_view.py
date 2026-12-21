@@ -29,6 +29,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QProgressBar,
     QPushButton,
+    QSizePolicy,
     QSplitter,
     QStackedWidget,
     QTableWidget,
@@ -60,6 +61,7 @@ from src.core.config.models import (
     ScanCandidateStatus,
     ScanMatchRecord,
     ScanMode,
+    ScanProgressUpdate,
     ThemeMode,
 )
 from src.core.config.secrets_store import SecretsStore
@@ -90,6 +92,7 @@ from src.ui.theme import (
     LAYOUT_MARGIN_STD,
     LAYOUT_SPACING_SMALL,
     LAYOUT_SPACING_STD,
+    SLIM_PROGRESS_HEIGHT,
     get_palette,
 )
 from src.ui.workers.candidate_worker import (
@@ -102,7 +105,10 @@ from src.ui.workers.lifecycle import (
     is_thread_running,
     shutdown_qthread,
 )
-from src.ui.workers.matcher_worker import MatcherWorker
+from src.ui.workers.matcher_worker import (
+    MatcherWorker,
+    format_scan_progress_status,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -237,11 +243,14 @@ class ScannerView(QWidget):
         # 1. Top Action Bar & Progressive-Disclosure Advanced Drawer
         self._init_header(root_layout)
         self._init_controls_card(root_layout)
+        self._init_scan_status_strip(root_layout)
 
-        # Slim non-intrusive progress bar directly beneath topbar/drawer
+        # Slim borderless progress rail directly beneath the active-scan status strip
         self._progress_bar = QProgressBar(self)
+        self._progress_bar.setProperty("class", "slim-progress")
+        self._progress_bar.setRange(0, 100)
         self._progress_bar.setVisible(False)
-        self._progress_bar.setFixedHeight(4)
+        self._progress_bar.setFixedHeight(SLIM_PROGRESS_HEIGHT)
         self._progress_bar.setTextVisible(False)
         root_layout.addWidget(self._progress_bar)
 
@@ -550,8 +559,6 @@ class ScannerView(QWidget):
         title.setProperty("class", "title")
         top_layout.addWidget(title)
 
-        self._status_label = QLabel("Scanner ready", topbar)
-        self._status_label.setVisible(False)
         top_layout.addStretch(1)
 
         # Segmented Scan Mode Toggle (Quick / Long / Both)
@@ -693,6 +700,42 @@ class ScannerView(QWidget):
         layout.addLayout(guard_row)
 
         parent_layout.addWidget(self._advanced_drawer)
+
+    def _init_scan_status_strip(self, parent_layout: QVBoxLayout) -> None:
+        """Build the collapsible active-scan status strip paired with the slim progress rail."""
+        self._scan_status_bar = QFrame(self)
+        self._scan_status_bar.setProperty("class", "scan-status-bar")
+        self._scan_status_bar.setVisible(False)
+
+        strip_layout = QHBoxLayout(self._scan_status_bar)
+        strip_layout.setContentsMargins(LAYOUT_MARGIN_STD, 5, LAYOUT_MARGIN_STD, 5)
+        strip_layout.setSpacing(LAYOUT_SPACING_STD)
+
+        self._status_label = QLabel(ui_strings.SCANNER_STATUS_READY, self._scan_status_bar)
+        self._status_label.setProperty("class", "muted")
+        self._status_label.setMinimumWidth(0)
+        self._status_label.setWordWrap(False)
+        self._status_label.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred
+        )
+        strip_layout.addWidget(self._status_label, 1)
+
+        self._progress_metric_label = QLabel("", self._scan_status_bar)
+        self._progress_metric_label.setProperty("class", "mono")
+        self._progress_metric_label.setAlignment(
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+        )
+        self._progress_metric_label.setSizePolicy(
+            QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Preferred
+        )
+        strip_layout.addWidget(self._progress_metric_label, 0)
+
+        parent_layout.addWidget(self._scan_status_bar)
+
+    def _set_scan_status_text(self, text: str) -> None:
+        """Update active-scan status label text and full-text tooltip together."""
+        self._status_label.setText(text)
+        self._status_label.setToolTip(text)
 
     def apply_theme(self, theme: ThemeMode) -> None:
         """Refresh icon tints and palette-driven colors on theme change."""
@@ -1795,8 +1838,15 @@ class ScannerView(QWidget):
 
         self._btn_start_scan.setEnabled(False)
         self._btn_cancel_scan.setEnabled(True)
-        self._progress_bar.setVisible(True)
+        self._set_scan_status_text(
+            ui_strings.SCANNER_STATUS_STARTING_FMT.format(total=len(selected_candidates))
+        )
+        self._progress_metric_label.setText(
+            ui_strings.SCANNER_PROGRESS_PCT_FMT.format(percent=0)
+        )
+        self._scan_status_bar.setVisible(True)
         self._progress_bar.setValue(0)
+        self._progress_bar.setVisible(True)
 
         matcher_to_use = self._get_active_matcher_service()
 
@@ -1823,7 +1873,8 @@ class ScannerView(QWidget):
         self._worker.moveToThread(self._worker_thread)
 
         self._worker_thread.started.connect(self._worker.run)
-        self._worker.status_changed.connect(self._status_label.setText)
+        self._worker.status_changed.connect(self._on_worker_status_changed)
+        self._worker.step_progress.connect(self._on_step_progress)
         self._worker.progress_updated.connect(self._on_worker_progress)
         self._worker.variation_progress.connect(self._on_variation_progress)
         self._worker.log_emitted.connect(self.log_requested)
@@ -1839,7 +1890,7 @@ class ScannerView(QWidget):
     def cancel_scan(self) -> None:
         if self._worker is not None:
             self._worker.cancel()
-            self._status_label.setText("Cancelling scan...")
+            self._set_scan_status_text(ui_strings.SCANNER_STATUS_CANCELLING)
 
     def request_cancel(self) -> None:
         """Request cooperative cancellation of scan, candidate, and catalog workers."""
@@ -1865,7 +1916,8 @@ class ScannerView(QWidget):
         def _disconnect_scan() -> None:
             if worker is not None:
                 for sig, slot in (
-                    (worker.status_changed, self._status_label.setText),
+                    (worker.status_changed, self._on_worker_status_changed),
+                    (worker.step_progress, self._on_step_progress),
                     (worker.progress_updated, self._on_worker_progress),
                     (worker.variation_progress, self._on_variation_progress),
                     (worker.log_emitted, self.log_requested),
@@ -1891,6 +1943,9 @@ class ScannerView(QWidget):
         )
         self._worker = None
         self._worker_thread = None
+        self._scan_status_bar.setVisible(False)
+        self._progress_bar.setVisible(False)
+        self._progress_metric_label.clear()
 
         # 2. CandidateVerifyWorker / CandidateIngestWorker
         cand_thread = self._cand_thread
@@ -1960,15 +2015,37 @@ class ScannerView(QWidget):
 
         return stopped_scan and stopped_cand and stopped_cat
 
+    @Slot(str)
+    def _on_worker_status_changed(self, text: str) -> None:
+        self._set_scan_status_text(text)
+
+    @Slot(object)
+    def _on_step_progress(self, update: object) -> None:
+        if not isinstance(update, ScanProgressUpdate):
+            return
+        status_text, metric_text = format_scan_progress_status(update)
+        self._set_scan_status_text(status_text)
+        self._progress_metric_label.setText(metric_text)
+        self._progress_bar.setValue(max(self._progress_bar.value(), update.percent))
+
     @Slot(str, str)
     def _on_variation_progress(self, filename: str, variation_label: str) -> None:
-        self._status_label.setText(f"Scanning '{filename}' [{variation_label}]...")
+        self._set_scan_status_text(
+            ui_strings.SCANNER_STATUS_VARIATION_FMT.format(
+                candidate=filename,
+                variation=variation_label,
+            )
+        )
 
     @Slot(int, int, str)
     def _on_worker_progress(self, current: int, total: int, filename: str) -> None:
         if total > 0:
-            pct = int((current / total) * 100)
-            self._progress_bar.setValue(pct)
+            pct = max(0, min(100, int((current / total) * 100)))
+            self._progress_bar.setValue(max(self._progress_bar.value(), pct))
+            if not self._progress_metric_label.text():
+                self._progress_metric_label.setText(
+                    ui_strings.SCANNER_PROGRESS_PCT_FMT.format(percent=pct)
+                )
 
     @Slot(object)
     def _on_candidate_completed(self, result: object) -> None:
@@ -1977,7 +2054,9 @@ class ScannerView(QWidget):
     @Slot(list)
     def _on_scan_completed(self, results: list) -> None:
         self.refresh_candidates_from_db()
-        self._status_label.setText(f"Scan finished. Processed {len(results)} tracks.")
+        self._set_scan_status_text(
+            ui_strings.SCANNER_STATUS_FINISHED_FMT.format(count=len(results))
+        )
 
     @Slot()
     def _on_worker_teardown(self) -> None:
@@ -1989,5 +2068,7 @@ class ScannerView(QWidget):
         del worker
         self._btn_start_scan.setEnabled(True)
         self._btn_cancel_scan.setEnabled(False)
+        self._scan_status_bar.setVisible(False)
         self._progress_bar.setVisible(False)
+        self._progress_metric_label.clear()
         self.refresh_credential_status()

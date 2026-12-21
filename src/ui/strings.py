@@ -195,6 +195,37 @@ SCANNER_VERIFYING_CANDIDATES = "Verifying candidate files..."
 SCANNER_RECONCILE_COMPLETE_FMT = "Candidates refreshed ({total} files)."
 SCANNER_RECONCILE_ERROR_FMT = "Error reconciling candidates: {error}"
 
+SCANNER_STATUS_READY = "Scanner ready"
+SCANNER_STATUS_STARTING_FMT = "Starting identification scan ({total} candidates)..."
+SCANNER_STATUS_SCANNING_SINGLE_FMT = "Scanning (1/1): {candidate}"
+SCANNER_STATUS_SCANNING_BATCH_FMT = "Scanning batch ({total} candidates)..."
+SCANNER_STATUS_VARIATION_FMT = "Scanning '{candidate}' [{variation}]..."
+SCANNER_STATUS_CANCELLING = "Cancelling scan..."
+SCANNER_STATUS_CANCELLED = "Scan cancelled."
+SCANNER_STATUS_COMPLETED = "Scan completed successfully."
+SCANNER_STATUS_FINISHED_FMT = "Scan finished. Processed {count} tracks."
+
+SCANNER_PHASE_EXTRACTING = "Extracting fingerprints"
+SCANNER_PHASE_EXTRACTING_FMT = "Extracting fingerprints: {detail}"
+SCANNER_PHASE_MATCHING_DB = "Matching database"
+SCANNER_PHASE_MATCHING_DB_FMT = "Matching database: {detail}"
+SCANNER_PHASE_CLOUD_QUERY = "Querying cloud engine"
+SCANNER_PHASE_CLOUD_QUERY_FMT = "Querying {detail}"
+SCANNER_PHASE_CLOUD_QUERY_CANDIDATE_FMT = "Querying {detail}: {candidate}"
+SCANNER_PHASE_SYNTHESIZING = "Synthesizing variations"
+SCANNER_PHASE_SYNTHESIZING_FMT = "Synthesizing {detail}"
+SCANNER_PHASE_SYNTHESIZING_CANDIDATE_FMT = "Synthesizing {candidate} [{detail}]"
+SCANNER_PHASE_LONG_MATCHING_DB = "Long Scan matching database"
+SCANNER_PHASE_LONG_MATCHING_DB_FMT = "Long Scan matching: {detail}"
+SCANNER_PHASE_LONG_CLOUD_QUERY = "Long Scan cloud query"
+SCANNER_PHASE_LONG_CLOUD_QUERY_FMT = "Long Scan querying {detail}"
+SCANNER_PHASE_LONG_CLOUD_QUERY_CANDIDATE_FMT = "Long Scan querying {detail}: {candidate}"
+
+SCANNER_PROGRESS_PCT_FMT = "{percent}%"
+SCANNER_PROGRESS_DB_METRIC_FMT = "DB {current}/{total} · {percent}%"
+SCANNER_PROGRESS_VAR_METRIC_FMT = "Var {current}/{total} · {percent}%"
+SCANNER_PROGRESS_COUNTER_METRIC_FMT = "{current}/{total} · {percent}%"
+
 # ---------------------------------------------------------------------------
 # Media Harvester View
 # ---------------------------------------------------------------------------
