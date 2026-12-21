@@ -1,10 +1,10 @@
-# Spec Delta
+# workbench-ingestion-ux Specification
 
 ## Purpose
 
 Defines the Operate-mode desktop workbench UX for adding audio candidates, managing linked `.pklz` library sources, handling smart drag-and-drop, exporting reports via native Save As dialogs, and simplifying storage settings with full Light and Dark theme parity.
 
-## ADDED Requirements
+## Requirements
 
 ### Requirement: Scanner Explicit Queue, Actionable Empty States, and Smart Drag-and-Drop
 The Multi-Engine Scanner view SHALL provide direct file/folder ingestion controls, keyboard shortcuts, actionable empty dropzones for both Candidates and Target Databases, smart drag-and-drop routing, context actions, and native Save As report export without depending on an internal `input` folder.

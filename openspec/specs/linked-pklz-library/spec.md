@@ -1,10 +1,10 @@
-# Spec Delta
+# linked-pklz-library Specification
 
 ## Purpose
 
 Provides a persistent multi-source `.pklz` fingerprint library that links external files and folders in place without copying gigabytes, preserves offline entries, keeps Asterismo's built-in library transparent, supports optional atomic copy-to-library, and classifies dropped filesystem paths cleanly.
 
-## ADDED Requirements
+## Requirements
 
 ### Requirement: Persistent Multi-Source Library Registry
 The SQLite state store SHALL maintain a `library_sources` table (schema V5) recording linked `.pklz` folders, standalone linked `.pklz` files, and a single protected built-in library folder, with backwards-compatible upgrade from V4 and clean rollback to V4.

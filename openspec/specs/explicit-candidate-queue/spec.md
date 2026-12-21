@@ -1,10 +1,10 @@
-# Spec Delta
+# explicit-candidate-queue Specification
 
 ## Purpose
 
 Replaces the fixed internal input directory with an explicit, persistent audio candidate queue that accepts files and folders from any filesystem location, verifies file availability non-destructively, and isolates Harvester staging in the archive directory.
 
-## ADDED Requirements
+## Requirements
 
 ### Requirement: Removal of Internal Input Directory and Backwards-Compatible Settings
 Workspace configuration SHALL NOT require or create an internal `input` directory, SHALL ignore legacy `input_dir` keys when loading persisted settings, SHALL stage temporary Harvester downloads inside the archive directory, and SHALL leave the Harvester local-folder compiler path empty by default.
