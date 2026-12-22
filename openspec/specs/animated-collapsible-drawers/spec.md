@@ -1,10 +1,10 @@
-# Spec Delta
+# animated-collapsible-drawers Specification
 
 ## Purpose
 
 Provides reusable, interruptible height-animated progressive-disclosure drawers with synchronized directional chevron indicators, hidden-at-rest focus hygiene, and cross-platform Light and Dark theme parity for secondary option panels.
 
-## ADDED Requirements
+## Requirements
 
 ### Requirement: Interruptible Height-Animated Progressive-Disclosure Drawer
 Progressive-disclosure option drawers SHALL support smooth height-animated expansion (180 ms decelerating curve) and faster collapse (140 ms ease-in-out curve), maintain a synchronous logical expanded state with immediate state-change notifications, hide when settled in the collapsed state, release height constraints once expanded, handle mid-flight interruption cleanly, and support an instant zero-duration transition mode.
