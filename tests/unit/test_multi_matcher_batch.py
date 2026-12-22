@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 from pathlib import Path
 import threading
 from unittest.mock import AsyncMock, MagicMock
+import weakref
 
 import numpy as np
 import pytest
@@ -28,7 +30,7 @@ from src.core.matcher.adapters.base import (
     RecognitionQuotaExhaustedError,
 )
 from src.core.matcher.adapters.shazam_adapter import ShazamAdapter
-from src.core.matcher.local_matcher import LocalMatcherService
+from src.core.matcher.local_matcher import LocalMatcherError, LocalMatcherService
 from src.core.matcher.multi_matcher import MultiEngineMatcherService
 from src.core.synthesizer import VariationSynthesizerService
 
@@ -168,9 +170,9 @@ def test_batch_match_two_phase_both_mode_skips_quick_matched_and_emits_determini
     mock_local.match_batch_against_databases.side_effect = _match_batch
 
     mock_synth = MagicMock(spec=VariationSynthesizerService)
-    mock_synth.synthesize_variations_pcm_parallel.return_value = [
-        (b"\x01\x00" * 256, "Speed Drift (+4.17%)")
-    ]
+    mock_synth.iter_variations_pcm_parallel.return_value = iter([
+        (bytearray(b"\x01\x00" * 256), "Speed Drift (+4.17%)")
+    ])
 
     service = MultiEngineMatcherService(
         candidate_repo=candidate_repo,
@@ -205,8 +207,8 @@ def test_batch_match_two_phase_both_mode_skips_quick_matched_and_emits_determini
 
         assert [r.candidate_path.name for r in results] == ["cand_a.mp3", "cand_b.mp3"]
         assert completed_order == ["cand_a.mp3", "cand_b.mp3"]
-        mock_synth.synthesize_variations_pcm_parallel.assert_called_once()
-        synth_call_kwargs = mock_synth.synthesize_variations_pcm_parallel.call_args.kwargs
+        mock_synth.iter_variations_pcm_parallel.assert_called_once()
+        synth_call_kwargs = mock_synth.iter_variations_pcm_parallel.call_args.kwargs
         assert synth_call_kwargs["input_path"] == cand_b.file_path
         assert variation_events == [("cand_b.mp3", "Speed Drift (+4.17%)")]
         assert engine_finished_events == [
@@ -356,9 +358,9 @@ def test_batch_match_on_step_progress_both_mode_early_stop_and_cloud_quota(
     mock_shazam.identify = AsyncMock(side_effect=RecognitionQuotaExhaustedError("quota"))
 
     mock_synth = MagicMock(spec=VariationSynthesizerService)
-    mock_synth.synthesize_variations_pcm_parallel.return_value = [
-        (b"\x01\x00" * 128, "Speed Drift (+2.00%)")
-    ]
+    mock_synth.iter_variations_pcm_parallel.return_value = iter([
+        (bytearray(b"\x01\x00" * 128), "Speed Drift (+2.00%)")
+    ])
     mock_synth.iterate_ephemeral_variations.return_value = iter(
         [MagicMock(variation_path=var_path, label="Speed Drift (+2.00%)")]
     )
@@ -401,3 +403,155 @@ def test_batch_match_on_step_progress_both_mode_early_stop_and_cloud_quota(
     assert [u.completed_steps for u in updates] == sorted(u.completed_steps for u in updates)
     assert updates[-1].completed_steps == updates[-1].total_steps
     assert updates[-1].percent == 100
+
+
+def test_batch_match_local_long_scan_releases_pcm_before_db_matching(
+    candidate_repo: CandidateRepository,
+    tmp_path: Path,
+) -> None:
+    """batch_match streams PCM variations and drops all PCM buffers before outer-DB matching."""
+    class _TrackablePCM(bytearray):
+        pass
+
+    f1 = tmp_path / "c1.mp3"
+    f2 = tmp_path / "c2.mp3"
+    f1.write_bytes(b"1")
+    f2.write_bytes(b"2")
+    cand1 = candidate_repo.upsert_candidate(f1, "c1.mp3", "c1.mp3", 1)
+    cand2 = candidate_repo.upsert_candidate(f2, "c2.mp3", "c2.mp3", 1)
+
+    db_path = tmp_path / "catalog.pklz"
+    db_path.write_bytes(b"PKLZ")
+
+    pcm_refs: list[weakref.ref[_TrackablePCM]] = []
+    live_during_extract: list[int] = []
+    live_during_db_match: list[int] = []
+
+    def _stream_variations(**_kwargs):
+        for idx, label in enumerate(("Speed Drift (+2.00%)", "Pitch Shift (+1.0 st)")):
+            buf = _TrackablePCM(bytes([idx + 1]) * 1024)
+            pcm_refs.append(weakref.ref(buf))
+            yield buf, label
+            del buf
+
+    mock_synth = MagicMock(spec=VariationSynthesizerService)
+    mock_synth.iter_variations_pcm_parallel.side_effect = _stream_variations
+
+    class _StubLocalMatcher:
+        def extract_hashes_from_pcm(self, pcm_buf):
+            gc.collect()
+            live_during_extract.append(sum(1 for ref in pcm_refs if ref() is not None))
+            return np.array([[10, len(pcm_buf)]], dtype=np.int32)
+
+        def match_batch_against_databases(self, query_items, **_kwargs):
+            gc.collect()
+            live_during_db_match.append(sum(1 for ref in pcm_refs if ref() is not None))
+            return {item.item_key: [] for item in query_items}
+
+    service = MultiEngineMatcherService(
+        candidate_repo=candidate_repo,
+        local_matcher=_StubLocalMatcher(),  # type: ignore[arg-type]
+        cloud_adapters=(),
+        synthesizer=mock_synth,
+    )
+
+    async def _run() -> None:
+        results = await service.batch_match(
+            candidates=[cand1, cand2],
+            options=MatchOptions(
+                target_databases=(db_path,),
+                scan_mode=ScanMode.LONG,
+                allow_cloud_long_scan=False,
+                enabled_engines=(ENGINE_NAME_AUDFPRINT,),
+            ),
+        )
+        assert len(results) == 2
+
+    asyncio.run(_run())
+
+    assert len(pcm_refs) == 4
+    assert live_during_extract == [1, 1, 1, 1]
+    assert live_during_db_match == [0]
+
+
+def test_batch_match_local_long_scan_closes_stream_on_cancel_and_extraction_error(
+    candidate_repo: CandidateRepository,
+    tmp_path: Path,
+) -> None:
+    """batch_match deterministically closes the PCM variation stream on cancel or extraction error."""
+    f1 = tmp_path / "c1.mp3"
+    f1.write_bytes(b"1")
+    cand1 = candidate_repo.upsert_candidate(f1, "c1.mp3", "c1.mp3", 1)
+
+    db_path = tmp_path / "catalog.pklz"
+    db_path.write_bytes(b"PKLZ")
+
+    async def _run() -> None:
+        # Part A: cancel during extraction closes generator
+        closed_on_cancel = False
+
+        def _gen_cancel(**_kwargs):
+            nonlocal closed_on_cancel
+            try:
+                yield bytearray(b"\x01\x00" * 64), "Speed Drift (+2.00%)"
+                yield bytearray(b"\x02\x00" * 64), "Speed Drift (+4.17%)"
+            finally:
+                closed_on_cancel = True
+
+        cancel_token = threading.Event()
+        mock_synth = MagicMock(spec=VariationSynthesizerService)
+        mock_synth.iter_variations_pcm_parallel.side_effect = _gen_cancel
+        mock_local = MagicMock(spec=LocalMatcherService)
+
+        def _extract_then_cancel(_pcm):
+            cancel_token.set()
+            return np.array([[1, 2]], dtype=np.int32)
+
+        mock_local.extract_hashes_from_pcm.side_effect = _extract_then_cancel
+        service = MultiEngineMatcherService(
+            candidate_repo=candidate_repo,
+            local_matcher=mock_local,
+            cloud_adapters=(),
+            synthesizer=mock_synth,
+        )
+
+        with pytest.raises(RecognitionEngineCancelledError):
+            await service.batch_match(
+                candidates=[cand1],
+                options=MatchOptions(
+                    target_databases=(db_path,),
+                    scan_mode=ScanMode.LONG,
+                    allow_cloud_long_scan=False,
+                    enabled_engines=(ENGINE_NAME_AUDFPRINT,),
+                ),
+                cancel_token=cancel_token,
+            )
+        assert closed_on_cancel is True
+
+        # Part B: LocalMatcherError during extraction closes generator
+        closed_on_error = False
+
+        def _gen_error(**_kwargs):
+            nonlocal closed_on_error
+            try:
+                yield bytearray(b"\x01\x00" * 64), "Speed Drift (+2.00%)"
+                yield bytearray(b"\x02\x00" * 64), "Speed Drift (+4.17%)"
+            finally:
+                closed_on_error = True
+
+        mock_synth.iter_variations_pcm_parallel.side_effect = _gen_error
+        mock_local.extract_hashes_from_pcm.side_effect = LocalMatcherError("corrupt batch pcm")
+
+        with pytest.raises(LocalMatcherError, match="corrupt batch pcm"):
+            await service.batch_match(
+                candidates=[cand1],
+                options=MatchOptions(
+                    target_databases=(db_path,),
+                    scan_mode=ScanMode.LONG,
+                    allow_cloud_long_scan=False,
+                    enabled_engines=(ENGINE_NAME_AUDFPRINT,),
+                ),
+            )
+        assert closed_on_error is True
+
+    asyncio.run(_run())
