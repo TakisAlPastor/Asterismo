@@ -17,8 +17,8 @@
 
 ## 4. Cross-Module Integration & Regression Verification
 
-- [ ] 4.1 Add an end-to-end local scanning integration check in `tests/unit/test_local_matcher.py` exercising real gzip-compressed `.pklz` loading through `LocalMatcherService.batch_match()` (verifying `O(D)` outer-DB loading, bounded gzip reads, exact hit matching, and unchanged `ScanMatchRecord` scores/offsets/dominance/early-stop); verify via `.venv/bin/pytest tests/unit/test_local_matcher.py`.
-- [ ] 4.2 Run the full unit test suite (`.venv/bin/pytest`) and verify zero regressions across all suites, including `AUDFPRINT_INTEGRITY_MARKERS`, `test_pklz_safety.py`, `test_vendored_audfprint.py`, `test_local_matcher.py`, `test_fingerprint_builder.py`, and `test_catalog_service.py`.
+- [x] 4.1 Add an end-to-end local scanning integration check in `tests/unit/test_local_matcher.py` exercising real gzip-compressed `.pklz` loading through `LocalMatcherService.batch_match()` (verifying `O(D)` outer-DB loading, bounded gzip reads, exact hit matching, and unchanged `ScanMatchRecord` scores/offsets/dominance/early-stop); verify via `.venv/bin/pytest tests/unit/test_local_matcher.py`.
+- [x] 4.2 Run the full unit test suite (`.venv/bin/pytest`) and verify zero regressions across all suites, including `AUDFPRINT_INTEGRITY_MARKERS`, `test_pklz_safety.py`, `test_vendored_audfprint.py`, `test_local_matcher.py`, `test_fingerprint_builder.py`, and `test_catalog_service.py`.
 
 ## Workflow follow-up
 
