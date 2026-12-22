@@ -479,3 +479,142 @@ class TestSilentProcessRunner:
         _, kwargs = mock_popen.call_args
         assert kwargs["env"]["LD_LIBRARY_PATH"] == "/usr/local/lib"
         assert kwargs["env"]["PYINSTALLER_RESET_ENVIRONMENT"] == "1"
+
+    def test_run_binary_returns_bytearray_directly_without_join_duplication(self) -> None:
+        """Verify run_binary accumulates stdout into a bytearray and returns it directly."""
+        runner = SilentProcessRunner()
+        script = (
+            "import sys\n"
+            "chunk = bytes(range(256)) * 256\n"
+            "for _ in range(4):\n"
+            "    sys.stdout.buffer.write(chunk)\n"
+            "sys.stdout.buffer.flush()\n"
+            "sys.stderr.write('diag_line\\n')\n"
+        )
+        expected = bytes(range(256)) * 256 * 4
+
+        result = runner.run_binary([sys.executable, "-c", script], timeout=10.0)
+
+        assert isinstance(result, BinaryProcessResult)
+        assert result.is_success is True
+        assert isinstance(result.stdout, bytearray)
+        assert result.stdout == expected
+        assert "diag_line" in result.stderr
+        assert len(runner._active_processes) == 0
+
+    @patch("subprocess.Popen")
+    def test_run_binary_cancel_returns_bytearray_when_reader_thread_finished(
+        self, mock_popen: MagicMock
+    ) -> None:
+        """Verify cancelled run_binary returns bytearray directly once stdout reader has unwound."""
+        runner = SilentProcessRunner()
+        cancel_event = threading.Event()
+        unblock_read = threading.Event()
+        first_chunk_sent = threading.Event()
+
+        class _ClosableStdout:
+            def __init__(self) -> None:
+                self._calls = 0
+
+            def read(self, _size: int = -1) -> bytes:
+                self._calls += 1
+                if self._calls == 1:
+                    first_chunk_sent.set()
+                    return b"prefix_pcm"
+                unblock_read.wait(timeout=2.0)
+                return b""
+
+        mock_proc = MagicMock()
+        mock_proc.pid = 8810
+        mock_proc.stdout = _ClosableStdout()
+        mock_proc.stderr = io.BytesIO(b"stderr_before_cancel\n")
+        mock_proc.returncode = -15
+        mock_proc.terminate.side_effect = unblock_read.set
+        mock_popen.return_value = mock_proc
+
+        def _trigger_cancel() -> None:
+            first_chunk_sent.wait(timeout=2.0)
+            cancel_event.set()
+
+        canceller = threading.Thread(target=_trigger_cancel, daemon=True)
+        canceller.start()
+        try:
+            result = runner.run_binary(
+                ["dummy_ffmpeg"], cancel_event=cancel_event, timeout=5.0
+            )
+        finally:
+            unblock_read.set()
+            canceller.join(timeout=2.0)
+
+        assert isinstance(result.stdout, bytearray)
+        assert result.stdout == b"prefix_pcm"
+        assert "stderr_before_cancel" in result.stderr
+        assert len(runner._active_processes) == 0
+
+    @patch("subprocess.Popen")
+    def test_run_binary_cancel_copies_to_bytes_if_reader_thread_still_alive(
+        self, mock_popen: MagicMock
+    ) -> None:
+        """Verify cancelled run_binary snapshots bytes when stdout reader thread outlives join timeout."""
+        runner = SilentProcessRunner()
+        cancel_event = threading.Event()
+        release_stuck_read = threading.Event()
+        first_chunk_sent = threading.Event()
+        late_chunk_returned = threading.Event()
+
+        class _StuckStdout:
+            def __init__(self) -> None:
+                self._calls = 0
+
+            def read(self, _size: int = -1) -> bytes:
+                self._calls += 1
+                if self._calls == 1:
+                    first_chunk_sent.set()
+                    return b"safe_prefix"
+                if self._calls == 2:
+                    release_stuck_read.wait(timeout=2.0)
+                    late_chunk_returned.set()
+                    return b"_late_mutation"
+                return b""
+
+        mock_proc = MagicMock()
+        mock_proc.pid = 8811
+        mock_proc.stdout = _StuckStdout()
+        mock_proc.stderr = io.BytesIO(b"")
+        mock_proc.returncode = -9
+        mock_popen.return_value = mock_proc
+
+        def _fast_terminate_and_drain(
+            proc: MagicMock,
+            stdout_thread: threading.Thread,
+            stderr_thread: threading.Thread,
+        ) -> None:
+            runner._kill_process(proc)
+            stdout_thread.join(timeout=0.05)
+            stderr_thread.join(timeout=0.05)
+
+        def _trigger_cancel() -> None:
+            first_chunk_sent.wait(timeout=2.0)
+            cancel_event.set()
+
+        canceller = threading.Thread(target=_trigger_cancel, daemon=True)
+        canceller.start()
+        try:
+            with patch.object(
+                runner, "_terminate_and_drain", side_effect=_fast_terminate_and_drain
+            ):
+                result = runner.run_binary(
+                    ["dummy_ffmpeg"], cancel_event=cancel_event, timeout=5.0
+                )
+            assert isinstance(result.stdout, bytes)
+            assert result.stdout == b"safe_prefix"
+            # Unblock the stuck reader and confirm late writes cannot mutate returned stdout
+            release_stuck_read.set()
+            late_chunk_returned.wait(timeout=2.0)
+            time.sleep(0.02)
+            assert result.stdout == b"safe_prefix"
+        finally:
+            release_stuck_read.set()
+            canceller.join(timeout=2.0)
+
+        assert len(runner._active_processes) == 0

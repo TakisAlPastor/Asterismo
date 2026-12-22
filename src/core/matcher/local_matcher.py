@@ -42,6 +42,8 @@ from src.core.process.runner import SilentProcessRunner
 
 logger = logging.getLogger(__name__)
 
+_PCM_S16_FULL_SCALE = np.float32(32768.0)
+
 
 class LocalMatcherError(Exception):
     """Base exception for local identification matcher errors."""
@@ -214,11 +216,11 @@ class LocalMatcherService:
 
     def extract_hashes_from_pcm(
         self,
-        pcm_bytes: bytes,
+        pcm_bytes: bytes | bytearray | memoryview,
         sample_rate: int = AUDFPRINT_DEFAULT_SAMPLERATE,
         density: float = AUDFPRINT_DEFAULT_DENSITY,
     ) -> np.ndarray:
-        """Extract deduplicated acoustic landmark hashes directly from mono s16le PCM bytes."""
+        """Extract deduplicated acoustic landmark hashes directly from mono s16le PCM buffers."""
         if len(pcm_bytes) < 2:
             return np.empty((0, 2), dtype=np.int32)
 
@@ -226,8 +228,12 @@ class LocalMatcherService:
         import audfprint_analyze  # type: ignore[import-not-found]
 
         try:
-            even_bytes = pcm_bytes[: len(pcm_bytes) & ~1]
-            samples = np.frombuffer(even_bytes, dtype="<i2").astype(np.float32) / 32768.0
+            with (
+                memoryview(pcm_bytes) as pcm_view,
+                pcm_view[: len(pcm_view) & ~1] as even_view,
+            ):
+                samples = np.frombuffer(even_view, dtype="<i2").astype(np.float32)
+            samples /= _PCM_S16_FULL_SCALE
 
             analyzer = audfprint_analyze.Analyzer(density=density)
             analyzer.target_sr = sample_rate
