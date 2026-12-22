@@ -555,3 +555,278 @@ def test_batch_match_local_long_scan_closes_stream_on_cancel_and_extraction_erro
         assert closed_on_error is True
 
     asyncio.run(_run())
+
+
+def _synthesize_test_pcm_s16le(
+    seed: int,
+    base_freq: float,
+    duration_s: float = 5.0,
+    sr: int = 11025,
+) -> bytes:
+    """Create deterministic 11,025 Hz mono s16le PCM with multi-harmonic transients."""
+    n_samples = int(duration_s * sr)
+    t = np.arange(n_samples, dtype=np.float64) / sr
+    sig = (
+        0.30 * np.sin(2.0 * np.pi * (base_freq + 20.0 * np.sin(2.0 * np.pi * 0.6 * t)) * t)
+        + 0.22 * np.sin(2.0 * np.pi * (base_freq * 2.0 + 35.0 * np.cos(2.0 * np.pi * 0.4 * t)) * t)
+        + 0.16 * np.sin(2.0 * np.pi * (base_freq * 3.5 + 50.0 * np.sin(2.0 * np.pi * 0.9 * t)) * t)
+    )
+    rng = np.random.default_rng(seed)
+    for idx in range(1, int(duration_s * 4)):
+        start = int(idx * sr / 4)
+        burst_len = min(int(0.06 * sr), n_samples - start)
+        if burst_len <= 0:
+            break
+        bt = np.arange(burst_len, dtype=np.float64) / sr
+        freq = base_freq * 1.5 + (idx % 5) * 280.0
+        sig[start : start + burst_len] += 0.35 * np.exp(-bt / 0.018) * np.sin(2.0 * np.pi * freq * bt)
+    sig += 0.01 * rng.standard_normal(n_samples)
+    sig = sig / np.max(np.abs(sig)) * 0.85
+    pcm_i16 = np.clip(np.round(sig * 32767.0), -32768, 32767).astype("<i2")
+    return pcm_i16.tobytes()
+
+
+def test_e2e_local_long_scan_streams_bytearray_compact_stft_and_outer_db_matching(
+    candidate_repo: CandidateRepository,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """End-to-end Long Scan exercises SilentProcessRunner(bytearray) -> iter_variations_pcm_parallel
+    -> extract_hashes_from_pcm (float32/bool STFT) -> O(D) match_batch_against_databases."""
+    import dataclasses
+    import json
+    import subprocess
+    import sys
+    from unittest.mock import patch
+
+    from src.core.fingerprinter.builder import ensure_audfprint_importable
+    from src.core.matcher.local_matcher import BatchQueryItem
+    from src.core.process.binary_locator import BinaryLocator
+    from src.core.process.runner import SilentProcessRunner
+
+    ensure_audfprint_importable()
+    import audfprint_analyze
+    import hash_table
+
+    # 1. Build two real .pklz databases: db1 contains Target Track, db2 contains Unrelated Track
+    target_pcm = _synthesize_test_pcm_s16le(seed=101, base_freq=260.0, duration_s=5.0)
+    decoy_pcm = _synthesize_test_pcm_s16le(seed=202, base_freq=610.0, duration_s=5.0)
+    other_db_pcm = _synthesize_test_pcm_s16le(seed=303, base_freq=410.0, duration_s=5.0)
+
+    target_pcm_file = tmp_path / "target.pcm"
+    decoy_pcm_file = tmp_path / "decoy.pcm"
+    target_pcm_file.write_bytes(target_pcm)
+    decoy_pcm_file.write_bytes(decoy_pcm)
+
+    real_runner = SilentProcessRunner()
+    fake_ffmpeg_bin = tmp_path / "fake_ffmpeg"
+    fake_ffmpeg_bin.write_text("# stub\n", encoding="utf-8")
+
+    locator = MagicMock(spec=BinaryLocator)
+    locator.locate.return_value = fake_ffmpeg_bin
+
+    local_matcher = LocalMatcherService(
+        candidate_repo=candidate_repo,
+        locator=locator,
+        runner=real_runner,
+    )
+
+    target_hashes = local_matcher.extract_hashes_from_pcm(target_pcm)
+    other_hashes = local_matcher.extract_hashes_from_pcm(other_db_pcm)
+    assert len(target_hashes) > 30
+    assert len(other_hashes) > 30
+
+    db1_path = tmp_path / "db1.pklz"
+    db2_path = tmp_path / "db2.pklz"
+    ht1 = hash_table.HashTable(hashbits=20, depth=100, maxtime=16384)
+    ht1.store("Lost Media Track (4.17% Drift)", target_hashes)
+    ht1.save(str(db1_path), compresslevel=0)
+
+    ht2 = hash_table.HashTable(hashbits=20, depth=100, maxtime=16384)
+    ht2.store("Unrelated Archive Track", other_hashes)
+    ht2.save(str(db2_path), compresslevel=0)
+
+    # Baseline score for direct matching against db1/db2
+    baseline_matches = local_matcher.match_batch_against_databases(
+        query_items=[
+            BatchQueryItem(
+                item_key="baseline",
+                candidate_key="cand_base",
+                candidate_id=None,
+                query_hashes=target_hashes,
+            )
+        ],
+        target_databases=(db1_path, db2_path),
+        options=MatchOptions(
+            target_databases=(db1_path, db2_path),
+            stop_on_first_match=False,
+        ),
+    )["baseline"]
+    assert len(baseline_matches) == 1
+    expected_aligned_hashes = baseline_matches[0].aligned_hashes
+    expected_confidence = baseline_matches[0].confidence
+    assert expected_aligned_hashes >= 15
+
+    # 2. Fake ffmpeg Python helper executed via real OS subprocess pipes in SilentProcessRunner
+    helper_script = tmp_path / "fake_ffmpeg_helper.py"
+    helper_script.write_text(
+        "\n".join(
+            [
+                "import sys",
+                "from pathlib import Path",
+                "args = sys.argv[1:]",
+                "if '-filters' in args:",
+                "    sys.stdout.write(' T.. aresample\\n')",
+                "    sys.exit(0)",
+                "af_expr = ''",
+                "for flag in ('-filter:a', '-af'):",
+                "    if flag in args:",
+                "        af_expr = args[args.index(flag) + 1]",
+                "        break",
+                f"target_path = Path({str(target_pcm_file)!r})",
+                f"decoy_path = Path({str(decoy_pcm_file)!r})",
+                "payload = target_path.read_bytes() if 'asetrate=11484' in af_expr else decoy_path.read_bytes()",
+                "sys.stderr.buffer.write(b'ffmpeg-sim: rendered pcm variation\\n')",
+                "sys.stderr.buffer.flush()",
+                "sys.stdout.buffer.write(payload)",
+                "sys.stdout.buffer.flush()",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    real_popen = subprocess.Popen
+
+    def _redirect_fake_ffmpeg_popen(cmd, *args, **kwargs):
+        cmd_list = list(cmd)
+        if cmd_list and Path(cmd_list[0]) == fake_ffmpeg_bin:
+            cmd_list = [sys.executable, str(helper_script), *cmd_list[1:]]
+        return real_popen(cmd_list, *args, **kwargs)
+
+    # 3. Spy on SilentProcessRunner.run_binary, Analyzer._decaying_threshold_fwd_prune, and HashTable load
+    class _TrackableBytearray(bytearray):
+        pass
+
+    runner_stdout_types: list[type] = []
+    pcm_refs: list[weakref.ref[_TrackableBytearray]] = []
+    real_run_binary = real_runner.run_binary
+
+    def _spy_run_binary(*args, **kwargs):
+        res = real_run_binary(*args, **kwargs)
+        runner_stdout_types.append(type(res.stdout))
+        tracked = _TrackableBytearray(res.stdout)
+        pcm_refs.append(weakref.ref(tracked))
+        return dataclasses.replace(res, stdout=tracked)
+
+    observed_sgram_dtypes: list[np.dtype] = []
+    observed_peaks_dtypes: list[np.dtype] = []
+    real_fwd_prune = audfprint_analyze.Analyzer._decaying_threshold_fwd_prune
+
+    def _spy_fwd_prune(self_analyzer, sgram, a_dec):
+        observed_sgram_dtypes.append(sgram.dtype)
+        peaks = real_fwd_prune(self_analyzer, sgram, a_dec)
+        observed_peaks_dtypes.append(peaks.dtype)
+        return peaks
+
+    loaded_dbs: list[str] = []
+    live_pcm_on_db_load: list[int] = []
+    real_ht_load = hash_table.HashTable.load
+
+    def _spy_ht_load(self_ht, name):
+        gc.collect()
+        loaded_dbs.append(Path(name).name)
+        live_pcm_on_db_load.append(sum(1 for ref in pcm_refs if ref() is not None))
+        return real_ht_load(self_ht, name)
+
+    # 4. Run full MultiEngineMatcherService.batch_match in local Long Scan mode
+    audio_file = tmp_path / "mystery_tape.mp3"
+    audio_file.write_bytes(b"FAKE_MP3")
+    cand = candidate_repo.upsert_candidate(
+        file_path=audio_file,
+        file_name="mystery_tape.mp3",
+        relative_path="mystery_tape.mp3",
+        file_size_bytes=audio_file.stat().st_size,
+        duration_seconds=5.0,
+    )
+    assert cand.id is not None
+
+    synthesizer = VariationSynthesizerService(
+        runner=real_runner,
+        locator=locator,
+        workspace_temp_dir=tmp_path / "synth_tmp",
+    )
+    service = MultiEngineMatcherService(
+        candidate_repo=candidate_repo,
+        local_matcher=local_matcher,
+        cloud_adapters=(),
+        synthesizer=synthesizer,
+    )
+
+    variation_events: list[str] = []
+    progress_updates: list[ScanProgressUpdate] = []
+
+    monkeypatch.setattr("src.core.process.runner.subprocess.Popen", _redirect_fake_ffmpeg_popen)
+    with (
+        patch.object(real_runner, "run_binary", side_effect=_spy_run_binary),
+        patch.object(audfprint_analyze.Analyzer, "_decaying_threshold_fwd_prune", _spy_fwd_prune),
+        patch.object(hash_table.HashTable, "load", _spy_ht_load),
+    ):
+        results = asyncio.run(
+            service.batch_match(
+                candidates=[cand],
+                options=MatchOptions(
+                    target_databases=(db1_path, db2_path),
+                    scan_mode=ScanMode.LONG,
+                    speed_drift_steps=(-2.0, 4.167),
+                    semitone_steps=(1.0,),
+                    allow_cloud_long_scan=False,
+                    stop_on_first_match=False,
+                    enabled_engines=(ENGINE_NAME_AUDFPRINT,),
+                ),
+                on_variation_started=lambda _c, label: variation_events.append(label),
+                on_step_progress=progress_updates.append,
+            )
+        )
+
+    # Verify SilentProcessRunner returned bytearray directly for all 3 variations
+    assert len(runner_stdout_types) == 3
+    assert all(t is bytearray for t in runner_stdout_types)
+    assert variation_events == [
+        "Speed Drift (-2.00%)",
+        "Speed Drift (+4.17%)",
+        "Pitch Shift (+1.0 st)",
+    ]
+
+    # Verify compact float32/bool STFT ran for every variation
+    assert len(observed_sgram_dtypes) == 3
+    assert all(dt == np.float32 for dt in observed_sgram_dtypes)
+    assert all(dt == np.bool_ for dt in observed_peaks_dtypes)
+
+    # Verify O(D) outer-DB loading (each .pklz loaded once) with ZERO live PCM buffers during load
+    assert loaded_dbs == ["db1.pklz", "db2.pklz"]
+    assert live_pcm_on_db_load == [0, 0]
+
+    # Verify match score, variation provenance metadata, persistence, and monotonic progress
+    assert len(results) == 1
+    assert len(results[0].matches) == 1
+    match = results[0].matches[0]
+    assert match.matched_track == "Lost Media Track (4.17% Drift)"
+    assert match.matched_database == "db1.pklz"
+    assert match.engine == ENGINE_NAME_AUDFPRINT
+    details = json.loads(match.details_json)
+    assert details.get("variation") == "Speed Drift (+4.17%)"
+    assert match.aligned_hashes == expected_aligned_hashes
+    assert match.confidence == pytest.approx(expected_confidence)
+
+    persisted_matches = candidate_repo.get_matches_for_candidate(cand.id)
+    assert len(persisted_matches) == 1
+    persisted_details = json.loads(persisted_matches[0].details_json)
+    assert persisted_details.get("variation") == "Speed Drift (+4.17%)"
+    assert persisted_matches[0].aligned_hashes == expected_aligned_hashes
+
+    assert [u.completed_steps for u in progress_updates] == sorted(
+        u.completed_steps for u in progress_updates
+    )
+    assert progress_updates[-1].percent == 100
+

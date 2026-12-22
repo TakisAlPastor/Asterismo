@@ -206,7 +206,7 @@ class Analyzer(object):
         )
         # Store sthresh at each column, for debug
         # thr = np.zeros((srows, scols))
-        peaks = np.zeros((srows, scols))
+        peaks = np.zeros((srows, scols), dtype=bool)
         # optimization of mask update
         __sp_pts = len(sthresh)
         __sp_v = self.__sp_vals
@@ -226,7 +226,7 @@ class Analyzer(object):
                 sthresh = np.maximum(sthresh,
                                      val * __sp_v[(__sp_pts - peakpos):
                                                   (2 * __sp_pts - peakpos)])
-                peaks[peakpos, col] = 1
+                peaks[peakpos, col] = True
             sthresh *= a_dec
         return peaks
 
@@ -245,10 +245,10 @@ class Analyzer(object):
                                                width=self.f_sd)
                     # Delete any following peak (threshold should, but be sure)
                     if col < scols:
-                        peaks[peakpos, col] = 0
+                        peaks[peakpos, col] = False
                 else:
                     # delete the peak
-                    peaks[peakpos, col - 1] = 0
+                    peaks[peakpos, col - 1] = False
             sthresh = a_dec * sthresh
         return peaks
 
@@ -272,28 +272,30 @@ class Analyzer(object):
         """
         if len(d) == 0:
             return []
+        d = np.asarray(d, dtype=np.float32)
 
         # masking envelope decay constant
         a_dec = (1 - 0.01 * (self.density *
                  np.sqrt(self.n_hop / 352.8) / 35)) ** (1 / OVERSAMP)
-        # Take spectrogram
-        mywin = np.hanning(self.n_fft + 2)[1:-1]
-        sgram = np.abs(stft.stft(d, n_fft=self.n_fft,
-                                 hop_length=self.n_hop,
-                                 window=mywin))
+        # Take spectrogram directly as float32 magnitude to avoid complex64 intermediate
+        mywin = np.hanning(self.n_fft + 2)[1:-1].astype(np.float32)
+        sgram = stft.stft_magnitude(d, n_fft=self.n_fft,
+                                    hop_length=self.n_hop,
+                                    window=mywin)
         sgrammax = np.max(sgram)
         if sgrammax > 0.0:
-            sgram = np.log(np.maximum(sgram, np.max(sgram) / 1e6))
-            sgram = sgram - np.mean(sgram)
+            np.maximum(sgram, sgrammax / np.float32(1e6), out=sgram)
+            np.log(sgram, out=sgram)
+            sgram -= np.mean(sgram)
         else:
             # The sgram is identically zero, i.e., the input signal was identically
             # zero.  Not good, but let's let it through for now.
             print("find_peaks: Warning: input signal is identically zero.")
-        # High-pass filter onset emphasis
-        # [:-1,] discards top bin (nyquist) of sgram so bins fit in 8 bits
-        sgram = np.array([scipy.signal.lfilter([1, -1],
-                                               [1, -HPF_POLE ** (1 / OVERSAMP)], s_row)
-                          for s_row in sgram])[:-1, ]
+        # High-pass filter onset emphasis in float32 along time axis;
+        # [:-1, :] discards top bin (nyquist) of sgram so bins fit in 8 bits
+        hpf_b = np.array([1.0, -1.0], dtype=np.float32)
+        hpf_a = np.array([1.0, -(HPF_POLE ** (1 / OVERSAMP))], dtype=np.float32)
+        sgram = scipy.signal.lfilter(hpf_b, hpf_a, sgram[:-1, :], axis=1)
         # Prune to keep only local maxima in spectrum that appear above an online,
         # decaying threshold
         peaks = self._decaying_threshold_fwd_prune(sgram, a_dec)
