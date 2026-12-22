@@ -265,21 +265,24 @@ class Matcher(object):
         if not hits.size:
             # No hits found, return empty results
             return results
-        # Sort hits into time_in_original order - needed for _calc_time_range
-        sorted_hits = hits[hits[:, 3].argsort()]
-        allids = sorted_hits[:, 0].astype(int)
-        alltimes = sorted_hits[:, 1].astype(int)
-        # Make sure every value in alltimes is >=0 for bincount
-        mintime = np.amin(alltimes)
-        alltimes -= mintime
+        # Sort hits into time_in_original order only when _calculate_time_ranges needs it
+        work_hits = hits[hits[:, 3].argsort()] if self.find_time_range else hits
+        allids = work_hits[:, 0]
+        alltimes = work_hits[:, 1]
         nresults = 0
         min_time = 0
         max_time = 0
         for urank, (id, rawcount) in enumerate(zip(ids, rawcounts)):
-            # Make sure id is an int64 before shifting it up.
+            # Make sure id is a Python int for indexing/results
             id = int(id)
+            id_times = alltimes[allids == id]
+            if not id_times.size:
+                continue
+            # Normalize per candidate ID on the small sliced subset without mutating hits
+            id_mintime = int(np.amin(id_times))
+            shifted_times = id_times.astype(np.int64, copy=False) - id_mintime
             # Select the subrange of bincounts corresponding to this id
-            bincounts = np.bincount(alltimes[allids == id])
+            bincounts = np.bincount(shifted_times)
             still_looking = True
             # Only consider legit local maxima in bincounts.
             filtered_bincounts = keep_local_maxes(bincounts)
@@ -292,10 +295,11 @@ class Matcher(object):
                     continue
                 count = np.sum(bincounts[max(0, mode - self.window):
                                          (mode + self.window + 1)])
+                mode_skew = int(mode) + id_mintime
                 if self.find_time_range:
                     min_time, max_time = self._calculate_time_ranges(
-                        sorted_hits, id, mode + mintime)
-                results[nresults, :] = [id, count, mode + mintime, rawcount,
+                        work_hits, id, mode_skew)
+                results[nresults, :] = [id, count, mode_skew, rawcount,
                                         urank, min_time, max_time]
                 nresults += 1
                 if nresults >= results.shape[0]:

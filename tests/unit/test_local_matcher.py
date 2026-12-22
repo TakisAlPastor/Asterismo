@@ -1125,3 +1125,52 @@ def test_batch_match_on_step_progress_weighted_and_early_stop(
     assert [u.completed_steps for u in updates] == sorted(u.completed_steps for u in updates)
     assert updates[-1].completed_steps == updates[-1].total_steps
     assert updates[-1].percent == 100
+
+
+def test_match_hashes_against_database_real_matcher_positive_zero_and_negative_skews(
+    memory_db: DatabaseManager,
+    tmp_path: Path,
+) -> None:
+    """Real HashTable + Matcher approximate matching preserves exact scores and signed offsets."""
+    from src.core.fingerprinter.builder import ensure_audfprint_importable
+
+    ensure_audfprint_importable()
+    import hash_table as bare_hash_table  # type: ignore[import-not-found]
+
+    db_path = tmp_path / "skews.pklz"
+    ht = bare_hash_table.HashTable(hashbits=8, depth=16, maxtime=4096)
+    # Positive skew (+50 frames), zero skew (0 frames), negative skew (-40 frames)
+    ht.store("Positive Skew Track", [(150 + i * 3, 10 + i) for i in range(10)])
+    ht.store("Zero Skew Track", [(100 + i * 3, 40 + i) for i in range(9)])
+    ht.store("Negative Skew Track", [(60 + i * 3, 70 + i) for i in range(8)])
+    ht.save(str(db_path))
+
+    query_hashes = np.array(
+        [(100 + i * 3, 10 + i) for i in range(10)]
+        + [(100 + i * 3, 40 + i) for i in range(9)]
+        + [(100 + i * 3, 70 + i) for i in range(8)],
+        dtype=np.int32,
+    )
+
+    repo = CandidateRepository(memory_db)
+    service = LocalMatcherService(candidate_repo=repo)
+    matches = service.match_hashes_against_database(
+        query_hashes=query_hashes,
+        database_path=db_path,
+        candidate_id=7,
+        min_aligned_hashes=5,
+    )
+
+    by_track = {m.matched_track: m for m in matches}
+    assert set(by_track.keys()) == {
+        "Positive Skew Track",
+        "Zero Skew Track",
+        "Negative Skew Track",
+    }
+    assert by_track["Positive Skew Track"].aligned_hashes == 10
+    assert by_track["Positive Skew Track"].offset_seconds == round(50 * 256 / 11025, 2)
+    assert by_track["Zero Skew Track"].aligned_hashes == 9
+    assert by_track["Zero Skew Track"].offset_seconds == 0.0
+    assert by_track["Negative Skew Track"].aligned_hashes == 8
+    assert by_track["Negative Skew Track"].offset_seconds == round(-40 * 256 / 11025, 2)
+
