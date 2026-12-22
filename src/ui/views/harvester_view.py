@@ -4,7 +4,7 @@ from __future__ import annotations
 import logging
 from dataclasses import replace
 from pathlib import Path
-from PySide6.QtCore import Qt, QThread, Signal, Slot
+from PySide6.QtCore import QSignalBlocker, QSize, Qt, QThread, Signal, Slot
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -30,12 +30,16 @@ from src.core.config.models import (
     BrowserCookieSource,
     HarvestTask,
     HarvestTaskStatus,
+    ThemeMode,
 )
 from src.core.database.settings_repository import SettingsRepository
 from src.core.harvester.service import HarvesterService, HarvestRunSummary
+from src.ui import icons
 from src.ui import strings as ui_strings
+from src.ui.components import CollapsibleDrawer
 from src.ui.theme import (
     CARD_BORDER_RADIUS,
+    DRAWER_CHEVRON_ICON_SIZE,
     FONT_SIZE_BODY,
     FONT_SIZE_HEADER,
     FONT_SIZE_SMALL,
@@ -44,6 +48,7 @@ from src.ui.theme import (
     LAYOUT_MARGIN_STD,
     LAYOUT_SPACING_SMALL,
     LAYOUT_SPACING_STD,
+    get_palette,
 )
 from src.core.config.constants import WORKER_SHUTDOWN_TIMEOUT_MS
 from src.ui.workers.harvester_worker import HarvesterWorker
@@ -75,7 +80,13 @@ class HarvesterView(QWidget):
         self._worker_thread: QThread | None = None
         self._worker: HarvesterWorker | None = None
 
+        settings = self._settings_repo.load() if self._settings_repo else None
+        self._theme: ThemeMode = (
+            settings.theme if isinstance(settings, AppSettings) else ThemeMode.DARK
+        )
+
         self._init_ui()
+        self.apply_theme(self._theme)
         self.refresh_queue_table()
 
     def _init_ui(self) -> None:
@@ -105,10 +116,13 @@ class HarvesterView(QWidget):
         top_layout.addWidget(self._backoff_banner)
         top_layout.addStretch(1)
 
-        self._options_toggle_btn = QPushButton("Harvest Options", topbar)
+        self._options_toggle_btn = QPushButton(ui_strings.HARVESTER_BTN_OPTIONS, topbar)
         self._options_toggle_btn.setProperty("class", "ghost")
         self._options_toggle_btn.setCheckable(True)
         self._options_toggle_btn.setChecked(False)
+        self._options_toggle_btn.setIconSize(
+            QSize(DRAWER_CHEVRON_ICON_SIZE, DRAWER_CHEVRON_ICON_SIZE)
+        )
         self._options_toggle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         top_layout.addWidget(self._options_toggle_btn)
 
@@ -137,19 +151,19 @@ class HarvesterView(QWidget):
         main_layout.addWidget(topbar)
 
         # 2. Progressive-Disclosure Harvest Options Drawer (collapsed by default)
-        self._options_drawer = QFrame(self)
-        self._options_drawer.setProperty("class", "drawer")
-        self._options_drawer.setVisible(False)
-        self._options_toggle_btn.toggled.connect(self._options_drawer.setVisible)
+        self._options_drawer = CollapsibleDrawer(self)
+        self._options_toggle_btn.toggled.connect(self._options_drawer.set_expanded)
+        self._options_drawer.expanded_changed.connect(self._on_options_drawer_toggled)
 
-        opts_row = QHBoxLayout(self._options_drawer)
+        opts_content = self._options_drawer.content_widget
+        opts_row = QHBoxLayout()
         opts_row.setContentsMargins(LAYOUT_MARGIN_STD, 10, LAYOUT_MARGIN_STD, 10)
         opts_row.setSpacing(LAYOUT_SPACING_STD)
 
-        cookie_lbl = QLabel("Browser Cookies:", self._options_drawer)
+        cookie_lbl = QLabel(ui_strings.HARVESTER_OPT_COOKIES_LABEL, opts_content)
         cookie_lbl.setProperty("class", "muted")
         opts_row.addWidget(cookie_lbl)
-        self._cookie_combo = QComboBox(self._options_drawer)
+        self._cookie_combo = QComboBox(opts_content)
         self._cookie_combo.addItems([e.value for e in BrowserCookieSource])
         self._cookie_combo.setCurrentText(settings.cookies_browser.value)
         self._cookie_combo.currentTextChanged.connect(
@@ -157,30 +171,34 @@ class HarvesterView(QWidget):
         )
         opts_row.addWidget(self._cookie_combo)
 
-        self._keep_cb = QCheckBox("Keep Downloaded Audio", self._options_drawer)
+        self._keep_cb = QCheckBox(ui_strings.HARVESTER_OPT_KEEP_AUDIO, opts_content)
         self._keep_cb.setChecked(settings.keep_downloaded_audio)
         self._keep_cb.toggled.connect(self.on_keep_audio_changed)
         opts_row.addWidget(self._keep_cb)
 
-        self._split_cb = QCheckBox("Split Long Audio", self._options_drawer)
+        self._split_cb = QCheckBox(ui_strings.HARVESTER_OPT_SPLIT_LONG, opts_content)
         self._split_cb.setChecked(settings.split_long_audio)
         self._split_cb.toggled.connect(self.on_split_option_changed)
         opts_row.addWidget(self._split_cb)
 
-        self._threshold_label = QLabel("Threshold (s):", self._options_drawer)
+        self._threshold_label = QLabel(
+            ui_strings.HARVESTER_OPT_THRESHOLD_LABEL, opts_content
+        )
         self._threshold_label.setProperty("class", "muted")
         opts_row.addWidget(self._threshold_label)
-        self._threshold_spin = QSpinBox(self._options_drawer)
+        self._threshold_spin = QSpinBox(opts_content)
         self._threshold_spin.setRange(MIN_POSITIVE_INT, 86400)
         self._threshold_spin.setValue(settings.split_threshold_seconds)
         self._threshold_spin.setEnabled(settings.split_long_audio)
         self._threshold_spin.valueChanged.connect(self.on_threshold_changed)
         opts_row.addWidget(self._threshold_spin)
 
-        self._segment_label = QLabel("Segment (s):", self._options_drawer)
+        self._segment_label = QLabel(
+            ui_strings.HARVESTER_OPT_SEGMENT_LABEL, opts_content
+        )
         self._segment_label.setProperty("class", "muted")
         opts_row.addWidget(self._segment_label)
-        self._segment_spin = QSpinBox(self._options_drawer)
+        self._segment_spin = QSpinBox(opts_content)
         self._segment_spin.setRange(MIN_POSITIVE_INT, 86400)
         self._segment_spin.setValue(settings.split_segment_seconds)
         self._segment_spin.setEnabled(settings.split_long_audio)
@@ -188,6 +206,7 @@ class HarvesterView(QWidget):
         opts_row.addWidget(self._segment_spin)
         opts_row.addStretch(1)
 
+        self._options_drawer.set_content_layout(opts_row)
         main_layout.addWidget(self._options_drawer)
 
         # Slim progress bar directly beneath topbar/drawer
@@ -741,3 +760,24 @@ class HarvesterView(QWidget):
         self._skip_btn.setEnabled(running)
         self._stop_btn.setEnabled(running)
         self._pause_btn.setText("Pause")
+
+    @Slot(bool)
+    def _on_options_drawer_toggled(self, expanded: bool) -> None:
+        """Keep the Harvest Options toggle button and chevron synced with drawer state."""
+        with QSignalBlocker(self._options_toggle_btn):
+            self._options_toggle_btn.setChecked(expanded)
+        self._sync_options_toggle_icon(expanded)
+
+    def _sync_options_toggle_icon(self, expanded: bool) -> None:
+        """Update the Harvest Options leading chevron icon and tint for the active theme."""
+        pal = get_palette(self._theme)
+        icon_name = "chevron_up" if expanded else "chevron_down"
+        icon_color = pal.text_primary if expanded else pal.text_secondary
+        self._options_toggle_btn.setIcon(
+            icons.get_icon(icon_name, icon_color, DRAWER_CHEVRON_ICON_SIZE)
+        )
+
+    def apply_theme(self, theme: ThemeMode) -> None:
+        """Refresh icon tints and palette-driven controls on theme change."""
+        self._theme = theme
+        self._sync_options_toggle_icon(self._options_drawer.is_expanded)

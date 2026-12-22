@@ -6,7 +6,18 @@ from datetime import datetime
 import logging
 from pathlib import Path
 import time
-from PySide6.QtCore import QEvent, QObject, QPoint, Qt, QThread, QTimer, Signal, Slot
+from PySide6.QtCore import (
+    QEvent,
+    QObject,
+    QPoint,
+    QSignalBlocker,
+    QSize,
+    Qt,
+    QThread,
+    QTimer,
+    Signal,
+    Slot,
+)
 from PySide6.QtGui import (
     QColor,
     QDragEnterEvent,
@@ -88,7 +99,9 @@ from src.core.process.env_utils import extract_crossplatform_filename
 from src.core.process.runner import SilentProcessRunner
 from src.ui import icons
 from src.ui import strings as ui_strings
+from src.ui.components import CollapsibleDrawer
 from src.ui.theme import (
+    DRAWER_CHEVRON_ICON_SIZE,
     LAYOUT_MARGIN_SMALL,
     LAYOUT_MARGIN_STD,
     LAYOUT_SPACING_SMALL,
@@ -599,6 +612,9 @@ class ScannerView(QWidget):
         self._btn_advanced_toggle.setProperty("class", "ghost")
         self._btn_advanced_toggle.setCheckable(True)
         self._btn_advanced_toggle.setChecked(False)
+        self._btn_advanced_toggle.setIconSize(
+            QSize(DRAWER_CHEVRON_ICON_SIZE, DRAWER_CHEVRON_ICON_SIZE)
+        )
         self._btn_advanced_toggle.setCursor(Qt.CursorShape.PointingHandCursor)
         top_layout.addWidget(self._btn_advanced_toggle)
 
@@ -638,48 +654,38 @@ class ScannerView(QWidget):
 
     def _init_controls_card(self, parent_layout: QVBoxLayout) -> None:
         """Build the progressive-disclosure Advanced Options drawer (collapsed by default)."""
-        self._advanced_drawer = QFrame(self)
-        self._advanced_drawer.setProperty("class", "drawer")
-        self._advanced_drawer.setVisible(False)
-        self._btn_advanced_toggle.toggled.connect(self._advanced_drawer.setVisible)
+        self._advanced_drawer = CollapsibleDrawer(self)
+        self._btn_advanced_toggle.toggled.connect(self._advanced_drawer.set_expanded)
+        self._advanced_drawer.expanded_changed.connect(self._on_advanced_drawer_toggled)
 
-        layout = QVBoxLayout(self._advanced_drawer)
+        content = self._advanced_drawer.content_widget
+        layout = QVBoxLayout()
         layout.setContentsMargins(LAYOUT_MARGIN_STD, 10, LAYOUT_MARGIN_STD, 10)
         layout.setSpacing(LAYOUT_SPACING_SMALL)
 
         # Row 1: Active Engines
         engines_row = QHBoxLayout()
         engines_row.setSpacing(LAYOUT_SPACING_STD)
-        engines_label = QLabel(
-            ui_strings.SCANNER_ADVANCED_ENGINES_LABEL, self._advanced_drawer
-        )
+        engines_label = QLabel(ui_strings.SCANNER_ADVANCED_ENGINES_LABEL, content)
         engines_label.setProperty("class", "section-label")
         engines_row.addWidget(engines_label)
 
-        self._cb_engine_local = QCheckBox(
-            ui_strings.SCANNER_CB_LOCAL, self._advanced_drawer
-        )
+        self._cb_engine_local = QCheckBox(ui_strings.SCANNER_CB_LOCAL, content)
         self._cb_engine_local.setChecked(True)
         engines_row.addWidget(self._cb_engine_local)
 
-        self._cb_engine_shazam = QCheckBox(
-            ui_strings.SCANNER_CB_SHAZAM, self._advanced_drawer
-        )
+        self._cb_engine_shazam = QCheckBox(ui_strings.SCANNER_CB_SHAZAM, content)
         self._cb_engine_shazam.setChecked(True)
         engines_row.addWidget(self._cb_engine_shazam)
 
-        self._cb_engine_acoustid = QCheckBox(
-            ui_strings.SCANNER_CB_ACOUSTID, self._advanced_drawer
-        )
+        self._cb_engine_acoustid = QCheckBox(ui_strings.SCANNER_CB_ACOUSTID, content)
         engines_row.addWidget(self._cb_engine_acoustid)
-        self._badge_acoustid = QLabel(self._advanced_drawer)
+        self._badge_acoustid = QLabel(content)
         engines_row.addWidget(self._badge_acoustid)
 
-        self._cb_engine_audiotag = QCheckBox(
-            ui_strings.SCANNER_CB_AUDIOTAG, self._advanced_drawer
-        )
+        self._cb_engine_audiotag = QCheckBox(ui_strings.SCANNER_CB_AUDIOTAG, content)
         engines_row.addWidget(self._cb_engine_audiotag)
-        self._badge_audiotag = QLabel(self._advanced_drawer)
+        self._badge_audiotag = QLabel(content)
         engines_row.addWidget(self._badge_audiotag)
 
         engines_row.addStretch(1)
@@ -688,20 +694,16 @@ class ScannerView(QWidget):
         # Row 2: Scan Guardrails
         guard_row = QHBoxLayout()
         guard_row.setSpacing(LAYOUT_SPACING_STD)
-        guard_label = QLabel(
-            ui_strings.SCANNER_ADVANCED_BEHAVIOR_LABEL, self._advanced_drawer
-        )
+        guard_label = QLabel(ui_strings.SCANNER_ADVANCED_BEHAVIOR_LABEL, content)
         guard_label.setProperty("class", "section-label")
         guard_row.addWidget(guard_label)
 
-        self._cb_early_stop = QCheckBox(
-            ui_strings.SCANNER_CB_EARLY_STOP, self._advanced_drawer
-        )
+        self._cb_early_stop = QCheckBox(ui_strings.SCANNER_CB_EARLY_STOP, content)
         self._cb_early_stop.setChecked(True)
         guard_row.addWidget(self._cb_early_stop)
 
         self._cb_allow_cloud_long_scan = QCheckBox(
-            ui_strings.SCANNER_CB_ALLOW_CLOUD_LONG, self._advanced_drawer
+            ui_strings.SCANNER_CB_ALLOW_CLOUD_LONG, content
         )
         self._cb_allow_cloud_long_scan.setChecked(False)
         self._cb_allow_cloud_long_scan.clicked.connect(self._on_cloud_long_scan_clicked)
@@ -710,7 +712,24 @@ class ScannerView(QWidget):
         guard_row.addStretch(1)
         layout.addLayout(guard_row)
 
+        self._advanced_drawer.set_content_layout(layout)
         parent_layout.addWidget(self._advanced_drawer)
+
+    @Slot(bool)
+    def _on_advanced_drawer_toggled(self, expanded: bool) -> None:
+        """Keep the Advanced Options toggle button and chevron synced with drawer state."""
+        with QSignalBlocker(self._btn_advanced_toggle):
+            self._btn_advanced_toggle.setChecked(expanded)
+        self._sync_advanced_toggle_icon(expanded)
+
+    def _sync_advanced_toggle_icon(self, expanded: bool) -> None:
+        """Update the Advanced Options leading chevron icon and tint for the active theme."""
+        pal = get_palette(self._theme)
+        icon_name = "chevron_up" if expanded else "chevron_down"
+        icon_color = pal.text_primary if expanded else pal.text_secondary
+        self._btn_advanced_toggle.setIcon(
+            icons.get_icon(icon_name, icon_color, DRAWER_CHEVRON_ICON_SIZE)
+        )
 
     def _init_scan_status_strip(self, parent_layout: QVBoxLayout) -> None:
         """Build the collapsible active-scan status strip paired with the slim progress rail."""
@@ -798,6 +817,7 @@ class ScannerView(QWidget):
         self._btn_add_files.setIcon(icons.get_icon("file_plus", pal.text_primary, 13))
         self._btn_add_folder.setIcon(icons.get_icon("folder_plus", pal.text_primary, 13))
         self._cand_empty_icon.setPixmap(icons.get_svg_pixmap("upload", pal.text_muted, 28))
+        self._sync_advanced_toggle_icon(self._advanced_drawer.is_expanded)
         self._apply_candidate_filter(self._cand_filter_combo.text())
         self._render_database_tree()
 

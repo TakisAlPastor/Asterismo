@@ -1370,3 +1370,96 @@ def test_scanner_view_active_scan_precedence_over_concurrent_catalog_sync(
         scan_release.set()
         slow_release.set()
         view.shutdown_worker(timeout_ms=2000)
+
+
+def test_scanner_view_advanced_drawer_sync_chevron_and_theme_parity(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    """Advanced Options uses CollapsibleDrawer with synced button, chevron swaps, and Light/Dark re-tinting."""
+    from src.core.config.models import ThemeMode
+    from src.ui import icons as ui_icons
+    from src.ui.components.collapsible_drawer import CollapsibleDrawer
+    from src.ui.theme import (
+        DARK_PALETTE,
+        DRAWER_CHEVRON_ICON_SIZE,
+        LIGHT_PALETTE,
+        QWIDGETSIZE_MAX,
+    )
+
+    cand_repo, cat_repo, matcher_service, reconciler, settings_repo = _create_mock_repos(
+        tmp_path
+    )
+    cand_repo.list_candidates.return_value = []
+    cat_repo.list_entries.return_value = []
+
+    view = ScannerView(
+        candidate_repo=cand_repo,
+        catalog_repo=cat_repo,
+        matcher_service=matcher_service,
+        reconciler=reconciler,
+        settings_repo=settings_repo,
+    )
+    try:
+        assert isinstance(view._advanced_drawer, CollapsibleDrawer)
+        view._advanced_drawer.animations_enabled = False
+
+        # Initial collapsed state
+        assert view._advanced_drawer.is_expanded is False
+        assert view._advanced_drawer.isHidden() is True
+        assert view._btn_advanced_toggle.isChecked() is False
+        assert not view._btn_advanced_toggle.icon().isNull()
+
+        events: list[bool] = []
+        view._advanced_drawer.expanded_changed.connect(events.append)
+
+        # User click toggles open -> chevron_up in DARK text_primary
+        with patch(
+            "src.ui.views.scanner_view.icons.get_icon", wraps=ui_icons.get_icon
+        ) as spy_icon:
+            view._btn_advanced_toggle.click()
+            assert view._btn_advanced_toggle.isChecked() is True
+            assert view._advanced_drawer.is_expanded is True
+            assert view._advanced_drawer.isHidden() is False
+            assert view._advanced_drawer.maximumHeight() == QWIDGETSIZE_MAX
+            assert events == [True]
+            spy_icon.assert_called_with(
+                "chevron_up", DARK_PALETTE.text_primary, DRAWER_CHEVRON_ICON_SIZE
+            )
+
+        # Theme switch while expanded -> re-tints chevron_up with LIGHT text_primary
+        with patch(
+            "src.ui.views.scanner_view.icons.get_icon", wraps=ui_icons.get_icon
+        ) as spy_icon:
+            view.apply_theme(ThemeMode.LIGHT)
+            spy_icon.assert_any_call(
+                "chevron_up", LIGHT_PALETTE.text_primary, DRAWER_CHEVRON_ICON_SIZE
+            )
+
+        # Programmatic collapse syncs toggle button without duplicate signal loop
+        with patch(
+            "src.ui.views.scanner_view.icons.get_icon", wraps=ui_icons.get_icon
+        ) as spy_icon:
+            view._advanced_drawer.set_expanded(False, animate=False)
+            assert view._advanced_drawer.is_expanded is False
+            assert view._advanced_drawer.isHidden() is True
+            assert view._btn_advanced_toggle.isChecked() is False
+            assert events == [True, False]
+            spy_icon.assert_called_with(
+                "chevron_down", LIGHT_PALETTE.text_secondary, DRAWER_CHEVRON_ICON_SIZE
+            )
+
+        # Theme switch while collapsed -> re-tints chevron_down with DARK text_secondary
+        with patch(
+            "src.ui.views.scanner_view.icons.get_icon", wraps=ui_icons.get_icon
+        ) as spy_icon:
+            view.apply_theme(ThemeMode.DARK)
+            spy_icon.assert_any_call(
+                "chevron_down", DARK_PALETTE.text_secondary, DRAWER_CHEVRON_ICON_SIZE
+            )
+
+        # Programmatic expand syncs toggle button without signal loop
+        view._advanced_drawer.set_expanded(True, animate=False)
+        assert view._btn_advanced_toggle.isChecked() is True
+        assert events == [True, False, True]
+    finally:
+        view.shutdown_worker(timeout_ms=2000)

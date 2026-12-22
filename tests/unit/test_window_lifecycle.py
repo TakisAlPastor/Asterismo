@@ -654,3 +654,26 @@ def test_main_window_on_settings_saved_refreshes_scanner_credentials_and_status_
         assert window.statusBar().currentMessage() == ui_strings.SHELL_STATUS_SETTINGS_SAVED
     finally:
         window.close()
+
+
+def test_main_window_on_settings_saved_propagates_theme_to_harvester_view(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    """MainWindow.on_settings_saved() calls HarvesterView.apply_theme(settings.theme)."""
+    from src.core.config.models import ThemeMode
+
+    window, _catalog_service, _catalog_repo, _real_scanner_view = _build_cross_wired_window(
+        tmp_path, include_harvester=True
+    )
+    try:
+        assert window.harvester_view is not None
+        with patch.object(window.harvester_view, "apply_theme") as mock_apply_theme:
+            new_settings = AppSettings(
+                paths=WorkspacePaths.default(tmp_path),
+                theme=ThemeMode.LIGHT,
+            )
+            window.on_settings_saved(new_settings)
+
+        mock_apply_theme.assert_called_once_with(ThemeMode.LIGHT)
+    finally:
+        window.close()

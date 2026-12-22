@@ -97,6 +97,7 @@ hidden_imports = [
     "src.ui.main_window",
     "src.ui.strings",
     "src.ui.theme",
+    "src.ui.components.collapsible_drawer",
     "src.ui.components.log_console",
     "src.ui.views.harvester_view",
     "src.ui.views.database_catalog_view",
