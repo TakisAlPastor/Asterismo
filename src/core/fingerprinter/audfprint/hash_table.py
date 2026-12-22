@@ -289,27 +289,34 @@ class HashTable(object):
             associated with each element in hashes array of [time, hash] rows.
             This version has get_entry() inlined, it's about 30% faster.
         """
-        # Allocate to largest possible number of hits
-        nhashes = np.shape(hashes)[0]
-        hits = np.zeros((nhashes * self.depth, 4), np.int32)
-        nhits = 0
+        hashes_arr = np.asarray(hashes)
+        if hashes_arr.size == 0:
+            return np.empty((0, 4), dtype=np.int32)
         maxtimemask = (1 << self.maxtimebits) - 1
         hashmask = (1 << self.hashbits) - 1
-        # Fill in
-        for ix in range(nhashes):
-            time_ = hashes[ix][0]
-            hash_ = hashmask & hashes[ix][1]
-            nids = min(self.depth, self.counts[hash_])
+        # Pre-compute exact hit count to avoid worst-case (nhashes * depth, 4) allocation.
+        masked_hashes = hashes_arr[:, 1] & hashmask
+        bucket_counts = np.minimum(self.depth, self.counts[masked_hashes])
+        total_hits = int(np.sum(bucket_counts))
+        if total_hits == 0:
+            return np.empty((0, 4), dtype=np.int32)
+        hits = np.empty((total_hits, 4), dtype=np.int32)
+        times = hashes_arr[:, 0]
+        nhits = 0
+        for ix in np.flatnonzero(bucket_counts):
+            nids = int(bucket_counts[ix])
+            hash_ = masked_hashes[ix]
+            time_ = times[ix]
             tabvals = self.table[hash_, :nids]
-            hitrows = nhits + np.arange(nids)
+            end = nhits + nids
             # Make external IDs start from 0.
-            hits[hitrows, 0] = (tabvals >> self.maxtimebits) - 1
-            hits[hitrows, 1] = (tabvals & maxtimemask) - time_
-            hits[hitrows, 2] = hash_
-            hits[hitrows, 3] = time_
-            nhits += nids
-        # Discard the excess rows
-        hits.resize((nhits, 4))
+            hits[nhits:end, 0] = (tabvals >> self.maxtimebits) - 1
+            # Cast masked uint32 timestamps to signed int32 before subtracting query time
+            # to avoid unsigned underflow under NumPy 2.x (NEP 50).
+            hits[nhits:end, 1] = (tabvals & maxtimemask).astype(np.int32) - time_
+            hits[nhits:end, 2] = hash_
+            hits[nhits:end, 3] = time_
+            nhits = end
         return hits
 
     def save(self, name, params=None, file_object=None, compresslevel=PKLZ_DEFAULT_COMPRESSLEVEL):

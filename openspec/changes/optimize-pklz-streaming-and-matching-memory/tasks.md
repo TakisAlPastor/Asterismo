@@ -7,8 +7,8 @@
 
 ## 2. Exact-Size Hit Allocation in `HashTable.get_hits()`
 
-- [ ] 2.1 Add failing TDD unit tests in `tests/unit/test_vendored_audfprint.py` verifying that `HashTable.get_hits()` allocates the exact `(total_hits, 4)` `int32` array without worst-case `(nhashes * depth, 4)` pre-allocation or `.resize()`, handles empty lists/arrays, zero-hit queries, overfull buckets (`counts > depth`), unmasked hashes (`>= 2^hashbits`), and negative delta times (NumPy 2.x signed subtraction), and matches reference hit output bit-for-bit; verify the allocation-bound test fails before implementation via `.venv/bin/pytest tests/unit/test_vendored_audfprint.py`.
-- [ ] 2.2 Refactor `HashTable.get_hits()` in `src/core/fingerprinter/audfprint/hash_table.py` to pre-compute exact `total_hits` via vectorized bucket count lookup, allocate `np.empty((total_hits, 4), dtype=np.int32)` once, skip zero-count buckets, and fill contiguous slices safely without unsigned underflow; verify all tests pass via `.venv/bin/pytest tests/unit/test_vendored_audfprint.py`.
+- [x] 2.1 Add failing TDD unit tests in `tests/unit/test_vendored_audfprint.py` verifying that `HashTable.get_hits()` allocates the exact `(total_hits, 4)` `int32` array without worst-case `(nhashes * depth, 4)` pre-allocation or `.resize()`, handles empty lists/arrays, zero-hit queries, overfull buckets (`counts > depth`), unmasked hashes (`>= 2^hashbits`), and negative delta times (NumPy 2.x signed subtraction), and matches reference hit output bit-for-bit; verify the allocation-bound test fails before implementation via `.venv/bin/pytest tests/unit/test_vendored_audfprint.py`.
+- [x] 2.2 Refactor `HashTable.get_hits()` in `src/core/fingerprinter/audfprint/hash_table.py` to pre-compute exact `total_hits` via vectorized bucket count lookup, allocate `np.empty((total_hits, 4), dtype=np.int32)` once, skip zero-count buckets, and fill contiguous slices safely without unsigned underflow; verify all tests pass via `.venv/bin/pytest tests/unit/test_vendored_audfprint.py`.
 
 ## 3. Zero-Copy Approximate Match Counting in `Matcher._approx_match_counts()`
 

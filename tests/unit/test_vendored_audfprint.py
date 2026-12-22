@@ -328,3 +328,152 @@ class TestAudfprintOptimizationPatches:
         audio_read.terminate_active_ffmpeg_processes()
         mock_proc.kill.assert_not_called()
         mock_proc.terminate.assert_not_called()
+
+
+def _reference_get_hits(ht: object, hashes: object) -> np.ndarray:
+    """Reference HashTable.get_hits implementation for bit-for-bit parity checks."""
+    maxtimemask = (1 << ht.maxtimebits) - 1
+    hashmask = (1 << ht.hashbits) - 1
+    rows: list[list[int]] = []
+    for pair in hashes:
+        time_ = int(pair[0])
+        hash_ = int(pair[1]) & hashmask
+        nids = min(ht.depth, int(ht.counts[hash_]))
+        tabvals = ht.table[hash_, :nids]
+        for val in tabvals:
+            val_int = int(val)
+            track_id = (val_int >> ht.maxtimebits) - 1
+            delta_time = (val_int & maxtimemask) - time_
+            rows.append([track_id, delta_time, hash_, time_])
+    if not rows:
+        return np.empty((0, 4), dtype=np.int32)
+    return np.array(rows, dtype=np.int32)
+
+
+class TestHashTableExactGetHits:
+    """Verify HashTable.get_hits allocates exact (total_hits, 4) int32 arrays with parity."""
+
+    def test_get_hits_allocates_exact_size_without_worst_case_preallocation_or_resize(
+        self,
+    ) -> None:
+        _, _, _, _, hash_table = _import_audfprint_modules()
+        ht = hash_table.HashTable(hashbits=8, depth=100, maxtime=1024)
+        ht.store("Track A", [(10, 5), (20, 5), (30, 17)])
+        ht.store("Track B", [(40, 5), (50, 42)])
+
+        # 200 query hashes where only 2 buckets match (5 hits total vs 20,000 worst-case rows)
+        query = np.array([[i * 2, 100 + (i % 150)] for i in range(200)], dtype=np.int32)
+        query[0] = [15, 5]   # 3 hits
+        query[100] = [25, 17]  # 1 hit
+        query[199] = [35, 42]  # 1 hit
+        expected = _reference_get_hits(ht, query)
+        assert expected.shape == (5, 4)
+
+        alloc_shapes: list[tuple[str, object]] = []
+        real_zeros = hash_table.np.zeros
+        real_empty = hash_table.np.empty
+
+        def spy_zeros(shape, *args, **kwargs):
+            alloc_shapes.append(("zeros", shape))
+            return real_zeros(shape, *args, **kwargs)
+
+        def spy_empty(shape, *args, **kwargs):
+            alloc_shapes.append(("empty", shape))
+            return real_empty(shape, *args, **kwargs)
+
+        with patch.object(hash_table.np, "zeros", side_effect=spy_zeros):
+            with patch.object(hash_table.np, "empty", side_effect=spy_empty):
+                hits = ht.get_hits(query)
+
+        assert hits.shape == expected.shape
+        assert hits.dtype == np.int32
+        assert np.array_equal(hits, expected)
+        # Must never pre-allocate worst-case (nhashes * depth, 4)
+        assert ("zeros", (len(query) * ht.depth, 4)) not in alloc_shapes
+        assert ("empty", (len(query) * ht.depth, 4)) not in alloc_shapes
+        assert ("empty", (len(expected), 4)) in alloc_shapes
+
+    @pytest.mark.parametrize(
+        "empty_query",
+        [
+            [],
+            np.empty((0, 2), dtype=np.int32),
+            np.zeros((0, 2), dtype=np.int64),
+        ],
+    )
+    def test_get_hits_and_match_hashes_handle_empty_and_zero_hit_queries(
+        self,
+        empty_query: object,
+    ) -> None:
+        _, _, audfprint_match, _, hash_table = _import_audfprint_modules()
+        ht = hash_table.HashTable(hashbits=8, depth=64, maxtime=1024)
+        ht.store("Track A", [(10, 5), (20, 15)])
+
+        hits = ht.get_hits(empty_query)
+        assert hits.shape == (0, 4)
+        assert hits.dtype == np.int32
+
+        matcher = audfprint_match.Matcher()
+        matched = matcher.match_hashes(ht, empty_query)
+        assert matched.shape == (0, 7)
+
+        # Non-empty query with zero matching hashes in the table
+        zero_hit_query = np.array([[i, 200 + (i % 50)] for i in range(50)], dtype=np.int32)
+        alloc_shapes: list[object] = []
+        real_zeros = hash_table.np.zeros
+        real_empty = hash_table.np.empty
+
+        def spy_zeros(shape, *args, **kwargs):
+            alloc_shapes.append(shape)
+            return real_zeros(shape, *args, **kwargs)
+
+        def spy_empty(shape, *args, **kwargs):
+            alloc_shapes.append(shape)
+            return real_empty(shape, *args, **kwargs)
+
+        with patch.object(hash_table.np, "zeros", side_effect=spy_zeros):
+            with patch.object(hash_table.np, "empty", side_effect=spy_empty):
+                zero_hits = ht.get_hits(zero_hit_query)
+
+        assert zero_hits.shape == (0, 4)
+        assert zero_hits.dtype == np.int32
+        assert (len(zero_hit_query) * ht.depth, 4) not in alloc_shapes
+        assert matcher.match_hashes(ht, zero_hit_query).shape == (0, 7)
+
+    @pytest.mark.parametrize("input_kind", ["list", "ndarray_int32", "ndarray_int64"])
+    def test_get_hits_matches_reference_with_overfull_unmasked_and_negative_deltas(
+        self,
+        input_kind: str,
+    ) -> None:
+        _, _, _, _, hash_table = _import_audfprint_modules()
+        ht = hash_table.HashTable(hashbits=6, depth=4, maxtime=1024)
+
+        # Partial bucket (hash 3), exact-depth bucket (hash 7), overfull bucket (hash 12: counts=7 > depth=4)
+        ht.store("Track 0", [(5, 3), (10, 7), (15, 7), (20, 12), (25, 12), (30, 12)])
+        ht.store("Track 1", [(40, 7), (45, 7), (50, 12), (55, 12), (60, 12), (65, 12)])
+        assert ht.counts[12] == 7 > ht.depth
+
+        raw_pairs = [
+            (0, 3),                  # positive delta
+            (5, 3),                  # zero delta
+            (500, 3),                # negative delta (-495) -> guards NumPy 2.x uint32 underflow
+            (100, 99),               # unseen hash (99 & 63 = 35, empty bucket)
+            (12, 7 + (1 << 6)),      # unmasked hash >= 2^hashbits -> maps to 7
+            (800, 12 + (5 << 6)),    # unmasked hash + overfull bucket + large negative delta
+        ]
+        if input_kind == "list":
+            query: object = raw_pairs
+        elif input_kind == "ndarray_int32":
+            query = np.array(raw_pairs, dtype=np.int32)
+        else:
+            query = np.array(raw_pairs, dtype=np.int64)
+
+        expected = _reference_get_hits(ht, raw_pairs)
+        hits = ht.get_hits(query)
+
+        assert hits.dtype == np.int32
+        assert hits.shape == expected.shape
+        assert np.array_equal(hits, expected)
+        # Verify negative deltas were preserved as signed negative int32 values
+        assert int(np.min(hits[:, 1])) < -400
+
