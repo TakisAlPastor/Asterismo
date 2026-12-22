@@ -2,8 +2,8 @@
 
 ## 1. Chunked Gzip Streaming in `HashTable.load_pkl()`
 
-- [ ] 1.1 Add failing TDD unit tests in `tests/unit/test_pklz_safety.py` verifying that `HashTable.load_pkl()` delegates bounded-size reads (`<= PKLZ_STREAM_READ_CHUNK_BYTES`, exercised with a small patched chunk size) across pickle protocols 0, 2, 3, 4, and 5, preserves allowlist rejection, pre-mutation safety, deterministic gzip handle closure on truncated/corrupted archives, and leaves uncompressed pickles and caller-supplied `file_object` semantics intact; verify the new bounded-read tests fail before implementation via `.venv/bin/pytest tests/unit/test_pklz_safety.py`.
-- [ ] 1.2 Add `PKLZ_STREAM_READ_CHUNK_BYTES = 4 * 1024 * 1024` to `src/core/config/constants.py`, import it with standalone `ImportError` fallback in `src/core/fingerprinter/audfprint/hash_table.py`, implement `_ChunkedGzipReader` (`readinto`, `read`, `readline`), and wrap `gzip.open()` inside `HashTable.load_pkl()` while keeping `_NumpyCoreCompatUnpickler` intact; verify all tests pass via `.venv/bin/pytest tests/unit/test_pklz_safety.py`.
+- [x] 1.1 Add failing TDD unit tests in `tests/unit/test_pklz_safety.py` verifying that `HashTable.load_pkl()` delegates bounded-size reads (`<= PKLZ_STREAM_READ_CHUNK_BYTES`, exercised with a small patched chunk size) across pickle protocols 0, 2, 3, 4, and 5, preserves allowlist rejection, pre-mutation safety, deterministic gzip handle closure on truncated/corrupted archives, and leaves uncompressed pickles and caller-supplied `file_object` semantics intact; verify the new bounded-read tests fail before implementation via `.venv/bin/pytest tests/unit/test_pklz_safety.py`.
+- [x] 1.2 Add `PKLZ_STREAM_READ_CHUNK_BYTES = 4 * 1024 * 1024` to `src/core/config/constants.py`, import it with standalone `ImportError` fallback in `src/core/fingerprinter/audfprint/hash_table.py`, implement `_ChunkedGzipReader` (`readinto`, `read`, `readline`), and wrap `gzip.open()` inside `HashTable.load_pkl()` while keeping `_NumpyCoreCompatUnpickler` intact; verify all tests pass via `.venv/bin/pytest tests/unit/test_pklz_safety.py`.
 
 ## 2. Exact-Size Hit Allocation in `HashTable.get_hits()`
 
