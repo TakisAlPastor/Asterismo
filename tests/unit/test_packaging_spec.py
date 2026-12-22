@@ -96,6 +96,7 @@ def test_spec_excludes_binaries_and_licenses_while_bundling_audfprint_and_manife
     captured = _execute_spec_with_stubs(spec_root)
     datas: list[tuple[str, str]] = captured["analysis_kwargs"]["datas"]
     binaries: list[tuple[str, str]] = captured["analysis_kwargs"]["binaries"]
+    hidden_imports: list[str] = captured["analysis_kwargs"]["hiddenimports"]
 
     af_datas = [
         (Path(src).name, dest)
@@ -106,6 +107,7 @@ def test_spec_excludes_binaries_and_licenses_while_bundling_audfprint_and_manife
     assert ("hash_table.py", "src/core/fingerprinter/audfprint") in af_datas
     assert not any("__pycache__" in src or src.endswith(".pyc") for src, _ in datas)
     assert binaries == []
+    assert "scipy.fft" in hidden_imports
     assert (str(spec_root / "packaging" / "binaries.json"), "packaging") in datas
     assert not any("THIRD_PARTY_LICENSES.txt" in src for src, _ in datas)
     assert not any("THIRD_PARTY_LICENSES.txt" in src for src, _ in binaries)

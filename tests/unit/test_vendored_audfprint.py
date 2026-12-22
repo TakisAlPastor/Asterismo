@@ -719,3 +719,282 @@ class TestMatcherApproxMatchCountsOptimization:
         assert match_hashes.shape == (10, 2)
 
 
+def _make_synthetic_multiharmonic_audio(
+    duration_s: float = 15.0,
+    sr: int = 11025,
+) -> np.ndarray:
+    """Create deterministic multi-harmonic + transient float32 audio for parity tests."""
+    n_samples = int(duration_s * sr)
+    t = np.arange(n_samples, dtype=np.float64) / sr
+    # Multi-harmonic chords with slow FM modulation
+    signal = (
+        0.30 * np.sin(2.0 * np.pi * (220.0 + 18.0 * np.sin(2.0 * np.pi * 0.4 * t)) * t)
+        + 0.22 * np.sin(2.0 * np.pi * (440.0 + 35.0 * np.cos(2.0 * np.pi * 0.25 * t)) * t)
+        + 0.16 * np.sin(2.0 * np.pi * (880.0 + 60.0 * np.sin(2.0 * np.pi * 0.7 * t)) * t)
+        + 0.12 * np.sin(2.0 * np.pi * (1760.0 + 90.0 * np.sin(2.0 * np.pi * 1.1 * t)) * t)
+    )
+    # Periodic damped percussive bursts at distinct frequencies
+    rng = np.random.default_rng(42)
+    for idx in range(1, int(duration_s * 3)):
+        start = int(idx * sr / 3)
+        burst_len = min(int(0.08 * sr), n_samples - start)
+        if burst_len <= 0:
+            break
+        bt = np.arange(burst_len, dtype=np.float64) / sr
+        freq = 500.0 + (idx % 7) * 320.0
+        env = np.exp(-bt / 0.02)
+        signal[start : start + burst_len] += 0.35 * env * np.sin(2.0 * np.pi * freq * bt)
+    signal += 0.015 * rng.standard_normal(n_samples)
+    peak = np.max(np.abs(signal))
+    if peak > 0:
+        signal = signal / peak * 0.85
+    return signal.astype(np.float32)
+
+
+def _reference_float64_dedup_hashes(
+    audfprint_analyze: object,
+    signal_f32: np.ndarray,
+) -> np.ndarray:
+    """Reference float64 landmark extraction matching the original audfprint pipeline."""
+    import scipy.signal
+
+    analyzer = audfprint_analyze.Analyzer()
+    d = np.asarray(signal_f32, dtype=np.float64)
+    n_fft = analyzer.n_fft
+    n_hop = analyzer.n_hop
+    a_dec = (1 - 0.01 * (analyzer.density * np.sqrt(n_hop / 352.8) / 35)) ** (
+        1 / audfprint_analyze.OVERSAMP
+    )
+    mywin = np.hanning(n_fft + 2)[1:-1]
+    padded = np.pad(d, n_fft // 2, mode="reflect")
+    num_frames = 1 + ((padded.shape[0] - len(mywin)) // n_hop)
+    frames = np.lib.stride_tricks.as_strided(
+        padded,
+        shape=(num_frames, len(mywin)),
+        strides=(padded.strides[0] * n_hop, padded.strides[0]),
+    )
+    sgram = np.abs(np.fft.rfft(frames * mywin, n_fft).transpose())
+    sgrammax = np.max(sgram)
+    if sgrammax > 0.0:
+        sgram = np.log(np.maximum(sgram, sgrammax / 1e6))
+        sgram = sgram - np.mean(sgram)
+    sgram = np.array(
+        [
+            scipy.signal.lfilter(
+                [1, -1],
+                [1, -audfprint_analyze.HPF_POLE ** (1 / audfprint_analyze.OVERSAMP)],
+                s_row,
+            )
+            for s_row in sgram
+        ]
+    )[:-1, :]
+    peaks = analyzer._decaying_threshold_fwd_prune(sgram, a_dec)
+    peaks = analyzer._decaying_threshold_bwd_prune_peaks(sgram, peaks, a_dec)
+    pklist = [
+        (col, bin_)
+        for col in range(sgram.shape[1])
+        for bin_ in np.nonzero(peaks[:, col])[0]
+    ]
+    raw_hashes = audfprint_analyze.landmarks2hashes(analyzer.peaks2landmarks(pklist))
+    if len(raw_hashes) == 0:
+        return np.zeros((0, 2), dtype=np.int32)
+    merged = (raw_hashes[:, 0].astype(np.uint64) << 32) + raw_hashes[:, 1].astype(np.uint64)
+    unique_merged = np.sort(np.unique(merged))
+    return np.hstack(
+        [
+            (unique_merged >> 32)[:, np.newaxis],
+            (unique_merged & ((1 << 32) - 1))[:, np.newaxis],
+        ]
+    ).astype(np.int32)
+
+
+class TestCompactSinglePrecisionStftAndPeaks:
+    """Verify chunked float32 STFT, stft_magnitude, vectorized HPF, bool peaks, and hash parity."""
+
+    def test_stft_preserves_float32_complex64_and_float64_complex128_chunked(self) -> None:
+        ensure_audfprint_importable()
+        import scipy.fft
+        import stft
+
+        assert stft._DEFAULT_STFT_CHUNK_FRAMES == 2048
+
+        # ~2188 frames at hop=256 so chunking (> 2048 frames) is exercised
+        n_fft = 512
+        hop = 256
+        rng = np.random.default_rng(123)
+        sig_f32 = rng.standard_normal(560_000).astype(np.float32)
+        win_f32 = np.hanning(n_fft + 2)[1:-1].astype(np.float32)
+
+        rfft_calls: list[tuple[tuple[int, ...], np.dtype]] = []
+        real_rfft = scipy.fft.rfft
+
+        def spy_rfft(x, *args, **kwargs):
+            arr = np.asarray(x)
+            rfft_calls.append((arr.shape, arr.dtype))
+            return real_rfft(x, *args, **kwargs)
+
+        with patch.object(stft.scipy.fft, "rfft", side_effect=spy_rfft):
+            out_f32 = stft.stft(sig_f32, n_fft=n_fft, hop_length=hop, window=win_f32)
+
+        # Verify chunked single-precision execution
+        assert len(rfft_calls) == 2
+        assert all(shape[0] <= stft._DEFAULT_STFT_CHUNK_FRAMES for shape, _ in rfft_calls)
+        assert all(dtype == np.float32 for _, dtype in rfft_calls)
+        assert out_f32.dtype == np.complex64
+
+        # Bit-exact parity with unchunked single-precision scipy.fft.rfft
+        padded_f32 = np.pad(sig_f32, n_fft // 2, mode="reflect")
+        frames_f32 = stft.frame(padded_f32, len(win_f32), hop)
+        expected_f32 = real_rfft(frames_f32 * win_f32, n_fft).transpose()
+        assert expected_f32.dtype == np.complex64
+        assert out_f32.shape == expected_f32.shape
+        assert np.array_equal(out_f32, expected_f32)
+
+        # Default window=None on float32 also preserves complex64
+        out_default_win = stft.stft(sig_f32[:4096], n_fft=n_fft, hop_length=hop)
+        assert out_default_win.dtype == np.complex64
+
+        # float64 input preserves complex128 and matches unchunked output
+        sig_f64 = sig_f32[:600_000:10].astype(np.float64)
+        out_f64 = stft.stft(sig_f64, n_fft=n_fft, hop_length=hop)
+        assert out_f64.dtype == np.complex128
+        padded_f64 = np.pad(sig_f64, n_fft // 2, mode="reflect")
+        win_f64 = stft.periodic_hann(n_fft).astype(np.float64)
+        frames_f64 = stft.frame(padded_f64, n_fft, hop)
+        expected_f64 = real_rfft(frames_f64 * win_f64, n_fft).transpose()
+        assert np.array_equal(out_f64, expected_f64)
+
+    def test_stft_magnitude_returns_float32_bit_exact_with_abs_stft(self) -> None:
+        ensure_audfprint_importable()
+        import stft
+
+        n_fft = 512
+        hop = 256
+        rng = np.random.default_rng(77)
+        sig_f32 = rng.standard_normal(560_000).astype(np.float32)
+        win_f32 = np.hanning(n_fft + 2)[1:-1].astype(np.float32)
+
+        mag_f32 = stft.stft_magnitude(sig_f32, n_fft=n_fft, hop_length=hop, window=win_f32)
+        expected_f32 = np.abs(stft.stft(sig_f32, n_fft=n_fft, hop_length=hop, window=win_f32))
+
+        assert mag_f32.dtype == np.float32
+        assert mag_f32.shape == (n_fft // 2 + 1, expected_f32.shape[1])
+        assert np.array_equal(mag_f32, expected_f32)
+
+        sig_f64 = sig_f32[:16_000].astype(np.float64)
+        mag_f64 = stft.stft_magnitude(sig_f64, n_fft=n_fft, hop_length=hop)
+        expected_f64 = np.abs(stft.stft(sig_f64, n_fft=n_fft, hop_length=hop))
+        assert mag_f64.dtype == np.float64
+        assert np.array_equal(mag_f64, expected_f64)
+
+    def test_find_peaks_uses_float32_spectrogram_vectorized_lfilter_and_bool_peaks(self) -> None:
+        _, audfprint_analyze, _, _, _ = _import_audfprint_modules()
+        import scipy.signal
+
+        analyzer = audfprint_analyze.Analyzer()
+        sig_f32 = _make_synthetic_multiharmonic_audio(duration_s=4.0, sr=11025)
+
+        lfilter_calls: list[dict[str, object]] = []
+        real_lfilter = scipy.signal.lfilter
+
+        def spy_lfilter(b, a, x, axis=-1, zi=None):
+            res = real_lfilter(b, a, x, axis=axis, zi=zi)
+            lfilter_calls.append(
+                {
+                    "b_dtype": np.asarray(b).dtype,
+                    "a_dtype": np.asarray(a).dtype,
+                    "x_dtype": np.asarray(x).dtype,
+                    "x_shape": np.asarray(x).shape,
+                    "axis": axis,
+                    "out_dtype": np.asarray(res).dtype,
+                    "out_shape": np.asarray(res).shape,
+                }
+            )
+            return res
+
+        fwd_observed: dict[str, object] = {}
+        bwd_observed: dict[str, object] = {}
+        real_fwd = analyzer._decaying_threshold_fwd_prune
+        real_bwd = analyzer._decaying_threshold_bwd_prune_peaks
+
+        def spy_fwd(sgram, a_dec):
+            fwd_observed["sgram_dtype"] = sgram.dtype
+            fwd_observed["sgram_shape"] = sgram.shape
+            peaks = real_fwd(sgram, a_dec)
+            fwd_observed["peaks_dtype"] = peaks.dtype
+            return peaks
+
+        def spy_bwd(sgram, peaks, a_dec):
+            pruned = real_bwd(sgram, peaks, a_dec)
+            bwd_observed["peaks_dtype"] = pruned.dtype
+            return pruned
+
+        with (
+            patch.object(audfprint_analyze.scipy.signal, "lfilter", side_effect=spy_lfilter),
+            patch.object(analyzer, "_decaying_threshold_fwd_prune", side_effect=spy_fwd),
+            patch.object(analyzer, "_decaying_threshold_bwd_prune_peaks", side_effect=spy_bwd),
+        ):
+            pklist = analyzer.find_peaks(sig_f32, 11025)
+
+        assert len(pklist) > 0
+        # Single vectorized lfilter call along axis=1 in float32 (Nyquist already sliced)
+        assert len(lfilter_calls) == 1
+        call = lfilter_calls[0]
+        assert call["axis"] == 1
+        assert call["b_dtype"] == np.float32
+        assert call["a_dtype"] == np.float32
+        assert call["x_dtype"] == np.float32
+        assert call["out_dtype"] == np.float32
+        assert call["x_shape"][0] == analyzer.n_fft // 2
+
+        # Forward and backward peak pruning operate on float32 sgram and bool peaks matrix
+        assert fwd_observed["sgram_dtype"] == np.float32
+        assert fwd_observed["peaks_dtype"] == np.bool_
+        assert bwd_observed["peaks_dtype"] == np.bool_
+
+    def test_compact_float32_bool_extraction_matches_reference_float64_hash_parity(self) -> None:
+        _, audfprint_analyze, _, _, _ = _import_audfprint_modules()
+        sig_f32 = _make_synthetic_multiharmonic_audio(duration_s=15.0, sr=11025)
+
+        analyzer = audfprint_analyze.Analyzer()
+        pklist = analyzer.find_peaks(sig_f32, 11025)
+        raw_hashes = audfprint_analyze.landmarks2hashes(analyzer.peaks2landmarks(pklist))
+        merged = (raw_hashes[:, 0].astype(np.uint64) << 32) + raw_hashes[:, 1].astype(np.uint64)
+        unique_merged = np.sort(np.unique(merged))
+        actual_hashes = np.hstack(
+            [
+                (unique_merged >> 32)[:, np.newaxis],
+                (unique_merged & ((1 << 32) - 1))[:, np.newaxis],
+            ]
+        ).astype(np.int32)
+
+        ref_hashes = _reference_float64_dedup_hashes(audfprint_analyze, sig_f32)
+
+        assert len(ref_hashes) > 100
+        assert actual_hashes.shape == ref_hashes.shape
+        assert np.array_equal(actual_hashes, ref_hashes)
+
+    def test_find_peaks_edge_cases_empty_silence_short_and_float64(self) -> None:
+        _, audfprint_analyze, _, _, _ = _import_audfprint_modules()
+        analyzer = audfprint_analyze.Analyzer()
+
+        # Empty waveform
+        assert analyzer.find_peaks(np.array([], dtype=np.float32), 11025) == []
+
+        # All-zero silence
+        assert analyzer.find_peaks(np.zeros(11025, dtype=np.float32), 11025) == []
+
+        # 1-sample short waveform pads and transforms cleanly without raising
+        short_peaks = analyzer.find_peaks(np.array([0.5], dtype=np.float32), 11025)
+        assert isinstance(short_peaks, list)
+
+        # float64 input (e.g. wavread fallback) normalizes cleanly to float32
+        sig_f32 = _make_synthetic_multiharmonic_audio(duration_s=3.0, sr=11025)
+        sig_f64 = sig_f32.astype(np.float64)
+        peaks_f32 = analyzer.find_peaks(sig_f32, 11025)
+        peaks_f64 = analyzer.find_peaks(sig_f64, 11025)
+        assert len(peaks_f64) > 0
+        assert peaks_f64 == peaks_f32
+
+
+

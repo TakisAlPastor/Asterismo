@@ -46,6 +46,7 @@ hidden_imports = [
     "numpy._core",
     "numpy._core.multiarray",
     "scipy",
+    "scipy.fft",
     "scipy.signal",
     "scipy.io.wavfile",
     "joblib",

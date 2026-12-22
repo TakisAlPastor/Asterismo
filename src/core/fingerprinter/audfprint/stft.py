@@ -7,6 +7,10 @@ https://github.com/tensorflow/models/blob/master/research/audioset/mel_features.
 from __future__ import division
 
 import numpy as np
+import scipy.fft
+
+# Bounded frame chunk size for single-precision rfft to avoid peak RAM spikes.
+_DEFAULT_STFT_CHUNK_FRAMES = 2048
 
 
 def frame(data, window_length, hop_length):
@@ -59,6 +63,28 @@ def periodic_hann(window_length):
                                np.arange(window_length)))
 
 
+def _prepare_stft_inputs(signal, n_fft, hop_length=None, window=None):
+    """Normalize signal/window dtype and return strided frames for chunked rfft."""
+    signal = np.asarray(signal)
+    work_dtype = signal.dtype if np.issubdtype(signal.dtype, np.floating) else np.float32
+    if signal.dtype != work_dtype:
+        signal = signal.astype(work_dtype)
+    if window is None:
+        window = n_fft
+    if isinstance(window, (int, float)):
+        # window holds the window length, need to make the actual window.
+        window = periodic_hann(int(window))
+    window = np.asarray(window, dtype=work_dtype)
+    window_length = len(window)
+    if not hop_length:
+        hop_length = window_length // 2
+    # Default librosa STFT behavior.
+    pad_mode = 'reflect'
+    signal = np.pad(signal, (n_fft // 2), mode=pad_mode)
+    frames = frame(signal, window_length, hop_length)
+    return frames, window, work_dtype
+
+
 def stft(signal, n_fft, hop_length=None, window=None):
     """Calculate the short-time Fourier transform.
 
@@ -75,20 +101,44 @@ def stft(signal, n_fft, hop_length=None, window=None):
       fft_length/2+1 unique values of the FFT for the corresponding frame of
       input samples ("spectrogram transposition").
     """
-    if window is None:
-        window = n_fft
-    if isinstance(window, (int, float)):
-        # window holds the window length, need to make the actual window.
-        window = periodic_hann(int(window))
-    window_length = len(window)
-    if not hop_length:
-        hop_length = window_length // 2
-    # Default librosa STFT behavior.
-    pad_mode = 'reflect'
-    signal = np.pad(signal, (n_fft // 2), mode=pad_mode)
-    frames = frame(signal, window_length, hop_length)
-    # Apply frame window to each frame. We use a periodic Hann (cosine of period
-    # window_length) instead of the symmetric Hann of np.hanning (period
-    # window_length-1).
-    windowed_frames = frames * window
-    return np.fft.rfft(windowed_frames, n_fft).transpose()
+    frames, window, work_dtype = _prepare_stft_inputs(
+        signal, n_fft, hop_length=hop_length, window=window
+    )
+    num_frames = frames.shape[0]
+    complex_dtype = np.complex64 if work_dtype == np.float32 else np.complex128
+    out = np.empty((num_frames, n_fft // 2 + 1), dtype=complex_dtype)
+    # Chunk single-precision rfft to avoid NumPy 2.x float64 upcast peak RAM spikes.
+    for start in range(0, num_frames, _DEFAULT_STFT_CHUNK_FRAMES):
+        end = min(start + _DEFAULT_STFT_CHUNK_FRAMES, num_frames)
+        windowed_chunk = frames[start:end] * window
+        out[start:end] = scipy.fft.rfft(windowed_chunk, n_fft, overwrite_x=True)
+    return out.transpose()
+
+
+def stft_magnitude(signal, n_fft, hop_length=None, window=None):
+    """Calculate the magnitude spectrogram directly without allocating a full complex matrix.
+
+    Args:
+      signal: 1D np.array of the input time-domain signal.
+      n_fft: Size of the FFT to apply.
+      hop_length: Advance (in samples) between each frame passed to FFT. Defaults
+        to half the window length.
+      window: Length of each block of samples to pass to FFT, or vector of window
+        values.  Defaults to n_fft.
+
+    Returns:
+      2D np.array of shape (n_fft // 2 + 1, num_frames) in the signal's floating
+      dtype containing the STFT magnitudes.
+    """
+    frames, window, work_dtype = _prepare_stft_inputs(
+        signal, n_fft, hop_length=hop_length, window=window
+    )
+    num_frames = frames.shape[0]
+    out = np.empty((n_fft // 2 + 1, num_frames), dtype=work_dtype)
+    for start in range(0, num_frames, _DEFAULT_STFT_CHUNK_FRAMES):
+        end = min(start + _DEFAULT_STFT_CHUNK_FRAMES, num_frames)
+        windowed_chunk = frames[start:end] * window
+        out[:, start:end] = np.abs(
+            scipy.fft.rfft(windowed_chunk, n_fft, overwrite_x=True)
+        ).T
+    return out

@@ -289,7 +289,7 @@ class VariationSynthesizerService:
         channels: int = 1,
         use_rubberband: bool = True,
         cancel_token: threading.Event | None = None,
-    ) -> tuple[bytes, str]:
+    ) -> tuple[bytes | bytearray, str]:
         """Synthesize a single variation directly to in-memory raw s16le PCM bytes without temp files."""
         if cancel_token and cancel_token.is_set():
             raise VariationSynthesizerCancelledError("Synthesis cancelled by user.")
@@ -380,7 +380,7 @@ class VariationSynthesizerService:
 
         return result.stdout, label
 
-    def synthesize_variations_pcm_parallel(
+    def iter_variations_pcm_parallel(
         self,
         input_path: Path,
         semitone_steps: Sequence[float] = DEFAULT_LONG_SCAN_SEMITONE_STEPS,
@@ -390,11 +390,13 @@ class VariationSynthesizerService:
         use_rubberband: bool = True,
         max_workers: int | None = None,
         cancel_token: threading.Event | None = None,
-    ) -> list[tuple[bytes, str]]:
-        """Synthesize configured speed drift and semitone variations to PCM concurrently.
+    ) -> Iterator[tuple[bytes | bytearray, str]]:
+        """Stream configured speed drift and semitone PCM variations with bounded parallelism.
 
-        Returns ``(pcm_bytes, label)`` pairs in deterministic input order and exits
-        promptly without waiting for stuck workers when ``cancel_token`` is set.
+        Keeps total in-flight and buffered PCM variations bounded to at most ``effective_workers``,
+        yields ``(pcm_bytes, label)`` pairs in deterministic order (speed drifts then semitone
+        shifts, skipping ``0.0``), and shuts down the worker pool without blocking on cancellation,
+        worker failure, or early consumer ``break``/``.close()``.
         """
         if cancel_token and cancel_token.is_set():
             raise VariationSynthesizerCancelledError("Long Scan synthesis cancelled.")
@@ -408,7 +410,7 @@ class VariationSynthesizerService:
                 specs.append(("semitone_pitch", semitones))
 
         if not specs:
-            return []
+            return
 
         if use_rubberband and any(vtype == "semitone_pitch" for vtype, _ in specs):
             self.has_rubberband_filter(self._get_ffmpeg_path())
@@ -417,51 +419,92 @@ class VariationSynthesizerService:
         requested_workers = max_workers if max_workers is not None else default_workers
         effective_workers = max(1, min(requested_workers, len(specs)))
 
-        results: list[tuple[bytes, str] | None] = [None] * len(specs)
-        # Manage executor manually so cancellation can return without blocking in shutdown(wait=True)
+        pending: dict[concurrent.futures.Future[tuple[bytes | bytearray, str]], int] = {}
+        ready: dict[int, tuple[bytes | bytearray, str]] = {}
+        next_submit_idx = 0
+        next_yield_idx = 0
+        total_specs = len(specs)
+
+        # Manage executor manually so cancellation/early close can exit without waiting on workers
         pool = concurrent.futures.ThreadPoolExecutor(max_workers=effective_workers)
         try:
-            future_to_idx: dict[concurrent.futures.Future[tuple[bytes, str]], int] = {}
-            for idx, (var_type, param_val) in enumerate(specs):
+            while next_yield_idx < total_specs:
                 if cancel_token and cancel_token.is_set():
                     raise VariationSynthesizerCancelledError(
                         "Long Scan synthesis cancelled."
                     )
-                fut = pool.submit(
-                    self.synthesize_variation_pcm,
-                    input_path=input_path,
-                    variation_type=var_type,
-                    parameter_value=param_val,
-                    target_sr=target_sr,
-                    channels=channels,
-                    use_rubberband=use_rubberband,
-                    cancel_token=cancel_token,
-                )
-                future_to_idx[fut] = idx
 
-            pending: set[concurrent.futures.Future[tuple[bytes, str]]] = set(
-                future_to_idx.keys()
-            )
-            while pending:
-                if cancel_token and cancel_token.is_set():
-                    raise VariationSynthesizerCancelledError(
-                        "Long Scan synthesis cancelled."
+                while (
+                    next_submit_idx < total_specs
+                    and (len(pending) + len(ready)) < effective_workers
+                ):
+                    if cancel_token and cancel_token.is_set():
+                        raise VariationSynthesizerCancelledError(
+                            "Long Scan synthesis cancelled."
+                        )
+                    var_type, param_val = specs[next_submit_idx]
+                    fut = pool.submit(
+                        self.synthesize_variation_pcm,
+                        input_path=input_path,
+                        variation_type=var_type,
+                        parameter_value=param_val,
+                        target_sr=target_sr,
+                        channels=channels,
+                        use_rubberband=use_rubberband,
+                        cancel_token=cancel_token,
                     )
-                done, pending = concurrent.futures.wait(
-                    pending,
+                    pending[fut] = next_submit_idx
+                    next_submit_idx += 1
+
+                if next_yield_idx in ready:
+                    idx_to_yield = next_yield_idx
+                    next_yield_idx += 1
+                    yield ready.pop(idx_to_yield)
+                    continue
+
+                done, _ = concurrent.futures.wait(
+                    pending.keys(),
                     timeout=STREAM_POLL_INTERVAL_SECONDS,
                     return_when=concurrent.futures.FIRST_COMPLETED,
                 )
                 for fut in done:
-                    idx = future_to_idx[fut]
-                    results[idx] = fut.result()
-        except Exception:
-            pool.shutdown(wait=False, cancel_futures=True)
-            raise
-        else:
-            pool.shutdown(wait=True)
+                    idx = pending.pop(fut)
+                    ready[idx] = fut.result()
+        finally:
+            ready.clear()
+            if next_yield_idx == total_specs and not pending:
+                pool.shutdown(wait=True)
+            else:
+                pool.shutdown(wait=False, cancel_futures=True)
 
-        return [item for item in results if item is not None]
+    def synthesize_variations_pcm_parallel(
+        self,
+        input_path: Path,
+        semitone_steps: Sequence[float] = DEFAULT_LONG_SCAN_SEMITONE_STEPS,
+        speed_drift_steps: Sequence[float] = DEFAULT_LONG_SCAN_SPEED_DRIFT_STEPS,
+        target_sr: int = AUDFPRINT_DEFAULT_SAMPLERATE,
+        channels: int = 1,
+        use_rubberband: bool = True,
+        max_workers: int | None = None,
+        cancel_token: threading.Event | None = None,
+    ) -> list[tuple[bytes | bytearray, str]]:
+        """Synthesize configured speed drift and semitone variations to PCM concurrently.
+
+        Returns ``(pcm_bytes, label)`` pairs in deterministic input order and exits
+        promptly without waiting for stuck workers when ``cancel_token`` is set.
+        """
+        return list(
+            self.iter_variations_pcm_parallel(
+                input_path=input_path,
+                semitone_steps=semitone_steps,
+                speed_drift_steps=speed_drift_steps,
+                target_sr=target_sr,
+                channels=channels,
+                use_rubberband=use_rubberband,
+                max_workers=max_workers,
+                cancel_token=cancel_token,
+            )
+        )
 
     def _safe_unlink(self, file_path: Path) -> None:
         """Safely delete a temporary file without raising exceptions."""

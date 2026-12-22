@@ -55,7 +55,7 @@ Local acoustic matching SHALL pre-extract compact query landmark hashes across c
 - **THEN** the skipped archive SHALL still report database step completion so overall progress advances cleanly without aborting the batch, while cooperative cancellation halts subsequent progress callbacks immediately.
 
 ### Requirement: Direct 11,025 Hz Mono Local Long Scan Synthesis
-When cloud Long Scan is disabled, Long Scan variation synthesis SHALL render directly to 11,025 Hz mono 16-bit PCM piped in memory with bounded parallelism, normalizing input sample rate before `asetrate` so any source sample rate yields exact speed-drift percentages without temporary WAV files or secondary FFmpeg decoding, while preserving 44.1 kHz WAV synthesis when cloud Long Scan is enabled.
+When cloud Long Scan is disabled, Long Scan variation synthesis SHALL render directly to 11,025 Hz mono 16-bit PCM piped in memory with bounded parallelism, normalizing input sample rate before `asetrate` without temporary WAV files or secondary FFmpeg decoding, streaming variations into landmark hashing so raw PCM is discarded before outer-DB `.pklz` matching via single-buffer `bytearray` capture, while preserving 44.1 kHz WAV synthesis when cloud Long Scan is enabled.
 
 #### Scenario: Local-only speed drift on 48 kHz stereo input yields exact drift with zero temp WAV files
 - **GIVEN** a 48 kHz stereo candidate file and a Long Scan with `allow_cloud_long_scan=False` and speed drift `+4.167%`
@@ -76,6 +76,16 @@ When cloud Long Scan is disabled, Long Scan variation synthesis SHALL render dir
 - **GIVEN** a local-only Long Scan running FFmpeg PCM synthesis on Windows, Linux, or macOS
 - **WHEN** FFmpeg produces empty or odd-byte truncated PCM, exits non-zero, times out, or cancellation is triggered
 - **THEN** empty/odd-byte PCM buffers SHALL be safely truncated to even 16-bit sample boundaries (or yield an empty `(0, 2)` int32 array without raising `ValueError`), stdout and stderr SHALL be drained concurrently without pipe deadlock, subprocesses SHALL execute with platform-appropriate stealth and frozen environment sanitization (`CREATE_NO_WINDOW`/`SW_HIDE` on Windows; `LD_LIBRARY_PATH`/`DYLD_LIBRARY_PATH` sanitization on frozen Linux/macOS), be terminated promptly via the shared process runner, and raise a typed synthesis or cancellation error on failure/cancel.
+
+#### Scenario: Streamed local Long Scan discards raw PCM buffers before database matching
+- **GIVEN** a single-candidate or multi-candidate batch Long Scan with local `.pklz` matching enabled and multiple non-zero speed-drift and semitone variations
+- **WHEN** `VariationSynthesizerService` and `MultiEngineMatcherService` execute local Long Scan synthesis and hash extraction
+- **THEN** in-flight and buffered PCM variations SHALL remain bounded to at most `max_workers` items at any instant, variations SHALL be yielded in deterministic order (speed drifts then semitone shifts, skipping `0.0`), each raw PCM buffer SHALL be released immediately after `extract_hashes_from_pcm()` so zero raw PCM buffers coexist with `.pklz` loading during `match_batch_against_databases()`, and cancellation or extraction errors SHALL deterministically close the variation stream and shut down the worker pool without blocking.
+
+#### Scenario: Single-buffer binary capture avoids double-buffering across platforms
+- **GIVEN** a subprocess executed via `SilentProcessRunner.run_binary()` on Windows, Linux, or macOS producing raw binary stdout alongside concurrent stderr output
+- **WHEN** `run_binary()` completes normally and its output is passed to `LocalMatcherService.extract_hashes_from_pcm()`
+- **THEN** `run_binary()` SHALL accumulate stdout into a single `bytearray` returned directly in `BinaryProcessResult.stdout` without `b"".join()` or `bytes()` full-buffer duplication (while remaining equality-compatible with `bytes` and guarding live-thread safety on cancellation), and `extract_hashes_from_pcm()` SHALL accept `bytes`, `bytearray`, or `memoryview` via zero-copy even-byte slicing without leaving exported buffer locks.
 
 ### Requirement: Bounded-Memory Local Matching Allocations
 Local acoustic matching against a `.pklz` hash table SHALL allocate hit matrices to the exact pre-computed hit count rather than worst-case bucket capacity and SHALL evaluate approximate time-skew alignment counts without allocating full-length `int64` copies of hit IDs or skew times, preserving identical match scores, time offsets, rank ordering, and `O(D)` outer-database loading across Windows, Linux, and macOS.
@@ -99,3 +109,26 @@ Local acoustic matching against a `.pklz` hash table SHALL allocate hit matrices
 - **GIVEN** a batch of candidate tracks matched against one or more `.pklz` databases via `LocalMatcherService`
 - **WHEN** local scanning loads each database at most once (`O(D)`) and evaluates candidate query hashes
 - **THEN** `.pklz` decompression SHALL stream in bounded chunks, hit evaluation SHALL use exact-size allocation without full-column `int64` copies, and persisted `ScanMatchRecord` scores, time offsets, dominance filtering, and early-stop semantics SHALL remain unchanged across Windows, Linux, and macOS.
+
+### Requirement: Compact Single-Precision Acoustic Landmark Extraction
+Acoustic landmark extraction SHALL compute STFT transforms, magnitude spectrograms, and high-pass onset filtering in single-precision (`float32`/`complex64`) using bounded frame chunks and vectorized row filtering, and SHALL store candidate peak flags as `bool` matrices while preserving deterministic landmark hash parity across Windows, Linux, and macOS.
+
+#### Scenario: Compact float32 STFT and bool peak pruning preserve landmark hash parity
+- **GIVEN** a multi-harmonic, transient-bearing audio waveform analyzed via `Analyzer.find_peaks()` and `peaks2landmarks()` / `landmarks2hashes()` on Windows, Linux, or macOS
+- **WHEN** landmark extraction runs
+- **THEN** the spectrogram and vectorized `scipy.signal.lfilter(..., axis=1)` high-pass filter SHALL operate in `float32`, `_decaying_threshold_fwd_prune()` SHALL allocate the `peaks` matrix with `dtype=bool` (8x smaller than `float64`), and the resulting deduplicated `(time, hash)` pairs SHALL match the reference `float64` implementation without accuracy regression.
+
+#### Scenario: Chunked single-precision STFT bounds peak memory and preserves complex dtype
+- **GIVEN** a multi-frame `float32` or `float64` 1D waveform passed to `stft.stft()` or `stft.stft_magnitude()`
+- **WHEN** the transform executes across multiple frame chunks
+- **THEN** `stft.stft()` SHALL preserve `float32` inputs as `complex64` (and `float64` inputs as `complex128`) using single-precision `scipy.fft.rfft` bit-exact with unchunked output, and `stft.stft_magnitude()` SHALL compute the `(n_fft // 2 + 1, num_frames)` magnitude spectrogram directly in the signal's floating dtype without allocating a full complex matrix.
+
+#### Scenario: Empty, silent, short, and float64 inputs are handled safely
+- **GIVEN** an empty waveform (`len == 0`), an all-zero silent waveform, a 1-sample short waveform, or a `float64` waveform (such as from the `wavread` fallback)
+- **WHEN** `Analyzer.find_peaks()` processes the input
+- **THEN** empty and all-zero waveforms SHALL return `[]` without raising errors, 1-sample waveforms SHALL pad and transform cleanly without index errors, and `float64` inputs SHALL normalize to `float32` cleanly without precision-promotion crashes.
+
+#### Scenario: End-to-end local Long Scan combines streamed PCM capture, compact STFT, and O(D) database matching
+- **GIVEN** a candidate track scanned in local Long Scan mode against one or more `.pklz` databases
+- **WHEN** `SilentProcessRunner.run_binary()`, `VariationSynthesizerService.iter_variations_pcm_parallel()`, `LocalMatcherService.extract_hashes_from_pcm()`, and `LocalMatcherService.match_batch_against_databases()` execute end to end
+- **THEN** raw `bytearray` PCM buffers SHALL be hashed immediately through compact `float32`/`bool` landmark extraction and released prior to `O(D)` outer-DB `.pklz` loading, producing identical match scores, variation provenance metadata, and monotonic progress updates across Windows, Linux, and macOS.

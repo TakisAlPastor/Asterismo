@@ -602,6 +602,90 @@ def test_extract_hashes_from_pcm_empty_and_odd_byte_guards(
     assert np.array_equal(odd_hashes, even_hashes)
 
 
+def test_extract_hashes_from_pcm_accepts_bytearray_and_memoryview_without_locking(
+    memory_db: DatabaseManager,
+) -> None:
+    """Verify extract_hashes_from_pcm accepts bytes, bytearray, and memoryview and releases buffer locks."""
+    service = LocalMatcherService(candidate_repo=CandidateRepository(memory_db))
+
+    for empty_buf in (bytearray(), bytearray(b"\x7f"), memoryview(b""), memoryview(b"\x7f")):
+        empty_result = service.extract_hashes_from_pcm(empty_buf)
+        assert empty_result.shape == (0, 2)
+        assert empty_result.dtype == np.int32
+
+    sr = 11025
+    t = np.arange(sr * 2, dtype=np.float64) / sr
+    signal = 0.4 * np.sin(2.0 * np.pi * (440.0 + 800.0 * t / 2.0) * t)
+    pcm_bytes = np.clip(signal * 32767.0, -32768, 32767).astype("<i2").tobytes()
+
+    expected_hashes = service.extract_hashes_from_pcm(pcm_bytes, sample_rate=sr)
+    assert len(expected_hashes) > 0
+
+    even_ba = bytearray(pcm_bytes)
+    odd_ba = bytearray(pcm_bytes + b"\xaa")
+    even_mv = memoryview(pcm_bytes)
+    odd_mv = memoryview(pcm_bytes + b"\xaa")
+    try:
+        assert np.array_equal(
+            service.extract_hashes_from_pcm(even_ba, sample_rate=sr), expected_hashes
+        )
+        assert np.array_equal(
+            service.extract_hashes_from_pcm(odd_ba, sample_rate=sr), expected_hashes
+        )
+        assert np.array_equal(
+            service.extract_hashes_from_pcm(even_mv, sample_rate=sr), expected_hashes
+        )
+        assert np.array_equal(
+            service.extract_hashes_from_pcm(odd_mv, sample_rate=sr), expected_hashes
+        )
+    finally:
+        even_mv.release()
+        odd_mv.release()
+
+    # Must not raise BufferError: no exported memoryview may remain attached to bytearray
+    even_ba.clear()
+    odd_ba.clear()
+    assert len(even_ba) == 0
+    assert len(odd_ba) == 0
+
+
+def test_extract_hashes_from_pcm_zero_copy_odd_truncation_and_exact_float32_scaling(
+    memory_db: DatabaseManager,
+) -> None:
+    """Verify odd-byte truncation uses zero-copy memoryview slicing and bit-exact float32 scaling."""
+    service = LocalMatcherService(candidate_repo=CandidateRepository(memory_db))
+
+    class _NoSliceCopyByteArray(bytearray):
+        def __getitem__(self, key: object) -> object:
+            raise AssertionError("bytearray was sliced/copied instead of zero-copy memoryview")
+
+    raw_int16 = np.array([-32768, -16384, -1, 0, 1, 16384, 32767], dtype="<i2")
+    buf = _NoSliceCopyByteArray(raw_int16.tobytes() + b"\xfe")
+    captured_samples: list[np.ndarray] = []
+
+    mock_analyzer = MagicMock()
+
+    def _capture_find_peaks(samples: np.ndarray, _sr: int) -> list[object]:
+        captured_samples.append(samples.copy())
+        return []
+
+    mock_analyzer.find_peaks.side_effect = _capture_find_peaks
+
+    with patch("audfprint_analyze.Analyzer", return_value=mock_analyzer):
+        hashes = service.extract_hashes_from_pcm(buf, sample_rate=11025)
+
+    assert hashes.shape == (0, 2)
+    assert len(captured_samples) == 1
+    samples = captured_samples[0]
+    assert samples.dtype == np.float32
+    expected_samples = raw_int16.astype(np.float32) / np.float32(32768.0)
+    assert np.array_equal(samples, expected_samples)
+
+    # Confirm nested memoryviews were released before returning
+    buf.clear()
+    assert len(buf) == 0
+
+
 def test_match_batch_against_databases_loads_each_pklz_once(
     memory_db: DatabaseManager, tmp_path: Path
 ) -> None:

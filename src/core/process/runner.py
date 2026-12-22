@@ -56,7 +56,7 @@ class BinaryProcessResult:
     """Immutable result of a completed or failed binary-stdout subprocess execution."""
 
     returncode: int
-    stdout: bytes
+    stdout: bytes | bytearray
     stderr: str
     command: tuple[str, ...]
 
@@ -318,8 +318,8 @@ class SilentProcessRunner:
         with self._lock:
             self._active_processes[proc.pid] = proc
 
-        stdout_chunks: list[bytes] = []
-        stderr_chunks: list[bytes] = []
+        stdout_buf = bytearray()
+        stderr_buf = bytearray()
         stdout_done = threading.Event()
 
         def _drain_stdout() -> None:
@@ -329,7 +329,7 @@ class SilentProcessRunner:
                         chunk = proc.stdout.read(BUFFER_CHUNK_SIZE_BYTES)
                         if not chunk:
                             break
-                        stdout_chunks.append(chunk)
+                        stdout_buf.extend(chunk)
             finally:
                 stdout_done.set()
 
@@ -339,7 +339,7 @@ class SilentProcessRunner:
                     chunk = proc.stderr.read(BUFFER_CHUNK_SIZE_BYTES)
                     if not chunk:
                         break
-                    stderr_chunks.append(chunk)
+                    stderr_buf.extend(chunk)
 
         stdout_thread = threading.Thread(target=_drain_stdout, daemon=True)
         stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
@@ -352,10 +352,17 @@ class SilentProcessRunner:
             while not stdout_done.is_set():
                 if cancel_event is not None and cancel_event.is_set():
                     self._terminate_and_drain(proc, stdout_thread, stderr_thread)
+                    # Snapshot to immutable bytes if a daemon reader outlived the join timeout
+                    stdout_out: bytes | bytearray = (
+                        bytes(stdout_buf) if stdout_thread.is_alive() else stdout_buf
+                    )
+                    stderr_raw: bytes | bytearray = (
+                        bytes(stderr_buf) if stderr_thread.is_alive() else stderr_buf
+                    )
                     return BinaryProcessResult(
                         returncode=proc.returncode if proc.returncode is not None else -1,
-                        stdout=b"".join(stdout_chunks),
-                        stderr=b"".join(stderr_chunks).decode(
+                        stdout=stdout_out,
+                        stderr=stderr_raw.decode(
                             UTF8_ENCODING, errors=ENCODING_ERROR_POLICY
                         ),
                         command=cmd_tuple,
@@ -380,10 +387,12 @@ class SilentProcessRunner:
             proc.wait(timeout=wait_timeout)
             stdout_thread.join(timeout=1.0)
             stderr_thread.join(timeout=2.0)
+            stdout_out = bytes(stdout_buf) if stdout_thread.is_alive() else stdout_buf
+            stderr_raw = bytes(stderr_buf) if stderr_thread.is_alive() else stderr_buf
             return BinaryProcessResult(
                 returncode=proc.returncode if proc.returncode is not None else -1,
-                stdout=b"".join(stdout_chunks),
-                stderr=b"".join(stderr_chunks).decode(
+                stdout=stdout_out,
+                stderr=stderr_raw.decode(
                     UTF8_ENCODING, errors=ENCODING_ERROR_POLICY
                 ),
                 command=cmd_tuple,

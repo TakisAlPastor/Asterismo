@@ -576,57 +576,67 @@ class MultiEngineMatcherService:
                     detail_label=candidate.file_name,
                     candidate_name=candidate.file_name,
                 )
-                try:
-                    pcm_variations = self._synthesizer.synthesize_variations_pcm_parallel(
-                        input_path=candidate.file_path,
-                        semitone_steps=options.semitone_steps,
-                        speed_drift_steps=options.speed_drift_steps,
-                        cancel_token=cancel_token,
-                    )
-                except VariationSynthesizerCancelledError as exc:
-                    raise RecognitionEngineCancelledError(str(exc)) from exc
-
                 var_query_items: list[BatchQueryItem] = []
                 var_labels: list[str] = []
-                synth_total = max(variation_count, len(pcm_variations))
-                for var_idx, (pcm_bytes, var_label) in enumerate(
-                    pcm_variations, start=1
-                ):
-                    if cancel_token and cancel_token.is_set():
-                        raise RecognitionEngineCancelledError(
-                            "Scan cancelled during Long Scan."
+                processed_vars = 0
+                pcm_stream = self._synthesizer.iter_variations_pcm_parallel(
+                    input_path=candidate.file_path,
+                    semitone_steps=options.semitone_steps,
+                    speed_drift_steps=options.speed_drift_steps,
+                    cancel_token=cancel_token,
+                )
+                try:
+                    for var_idx, (pcm_bytes, var_label) in enumerate(
+                        pcm_stream, start=1
+                    ):
+                        if cancel_token and cancel_token.is_set():
+                            raise RecognitionEngineCancelledError(
+                                "Scan cancelled during Long Scan."
+                            )
+                        if on_variation_started is not None:
+                            on_variation_started(var_label)
+                        synth_total = max(variation_count, var_idx)
+                        tracker.report(
+                            ScanPhase.SYNTHESIZING,
+                            phase_current=var_idx,
+                            phase_total=synth_total,
+                            detail_label=var_label,
+                            candidate_name=candidate.file_name,
                         )
-                    if on_variation_started is not None:
-                        on_variation_started(var_label)
-                    tracker.report(
-                        ScanPhase.SYNTHESIZING,
-                        phase_current=var_idx,
-                        phase_total=synth_total,
-                        detail_label=var_label,
-                        candidate_name=candidate.file_name,
-                    )
-                    var_hashes = self._local_matcher.extract_hashes_from_pcm(pcm_bytes)
-                    tracker.advance(
-                        1,
-                        phase=ScanPhase.SYNTHESIZING,
-                        phase_current=var_idx,
-                        phase_total=synth_total,
-                        detail_label=var_label,
-                        candidate_name=candidate.file_name,
-                    )
-                    var_query_items.append(
-                        BatchQueryItem(
-                            item_key=var_label,
-                            candidate_key="single",
-                            candidate_id=candidate.id,
-                            query_hashes=var_hashes,
+                        var_hashes = self._local_matcher.extract_hashes_from_pcm(
+                            pcm_bytes
                         )
-                    )
-                    var_labels.append(var_label)
+                        del pcm_bytes
+                        tracker.advance(
+                            1,
+                            phase=ScanPhase.SYNTHESIZING,
+                            phase_current=var_idx,
+                            phase_total=synth_total,
+                            detail_label=var_label,
+                            candidate_name=candidate.file_name,
+                        )
+                        var_query_items.append(
+                            BatchQueryItem(
+                                item_key=var_label,
+                                candidate_key="single",
+                                candidate_id=candidate.id,
+                                query_hashes=var_hashes,
+                            )
+                        )
+                        var_labels.append(var_label)
+                        processed_vars = var_idx
+                except VariationSynthesizerCancelledError as exc:
+                    raise RecognitionEngineCancelledError(str(exc)) from exc
+                finally:
+                    close_fn = getattr(pcm_stream, "close", None)
+                    if callable(close_fn):
+                        close_fn()
+                    pcm_stream = None
+                    del pcm_stream
 
-                if len(pcm_variations) < variation_count:
+                if processed_vars < variation_count:
                     tracker.credit_skipped(
-                        variation_count - len(pcm_variations),
+                        variation_count - processed_vars,
                         phase=ScanPhase.SYNTHESIZING,
                         phase_current=variation_count,
                         phase_total=variation_count,
@@ -1226,55 +1236,65 @@ class MultiEngineMatcherService:
                         detail_label=cand.file_name,
                         candidate_name=cand.file_name,
                     )
+                    cand_var_count = 0
+                    pcm_stream = self._synthesizer.iter_variations_pcm_parallel(
+                        input_path=cand.file_path,
+                        semitone_steps=options.semitone_steps,
+                        speed_drift_steps=options.speed_drift_steps,
+                        cancel_token=cancel_token,
+                    )
                     try:
-                        pcm_variations = self._synthesizer.synthesize_variations_pcm_parallel(
-                            input_path=cand.file_path,
-                            semitone_steps=options.semitone_steps,
-                            speed_drift_steps=options.speed_drift_steps,
-                            cancel_token=cancel_token,
-                        )
+                        for var_idx, (pcm_bytes, var_label) in enumerate(pcm_stream):
+                            if cancel_token and cancel_token.is_set():
+                                raise RecognitionEngineCancelledError(
+                                    "Batch scan cancelled during Long Scan extraction."
+                                )
+                            if on_variation_started is not None:
+                                on_variation_started(cand, var_label)
+                            synth_done += 1
+                            effective_synth_total = max(synth_done, long_synth_total)
+                            tracker.report(
+                                ScanPhase.SYNTHESIZING,
+                                phase_current=synth_done,
+                                phase_total=effective_synth_total,
+                                detail_label=var_label,
+                                candidate_name=cand.file_name,
+                            )
+                            var_hashes = self._local_matcher.extract_hashes_from_pcm(
+                                pcm_bytes
+                            )
+                            del pcm_bytes
+                            tracker.advance(
+                                1,
+                                phase=ScanPhase.SYNTHESIZING,
+                                phase_current=synth_done,
+                                phase_total=effective_synth_total,
+                                detail_label=var_label,
+                                candidate_name=cand.file_name,
+                            )
+                            item_key = f"{idx}:{var_idx}"
+                            long_query_items.append(
+                                BatchQueryItem(
+                                    item_key=item_key,
+                                    candidate_key=str(idx),
+                                    candidate_id=cand.id,
+                                    query_hashes=var_hashes,
+                                )
+                            )
+                            item_meta.append((item_key, idx, var_label))
+                            cand_var_count += 1
                     except VariationSynthesizerCancelledError as exc:
                         raise RecognitionEngineCancelledError(str(exc)) from exc
+                    finally:
+                        close_fn = getattr(pcm_stream, "close", None)
+                        if callable(close_fn):
+                            close_fn()
+                        pcm_stream = None
+                        del pcm_stream
 
-                    for var_idx, (pcm_bytes, var_label) in enumerate(pcm_variations):
-                        if cancel_token and cancel_token.is_set():
-                            raise RecognitionEngineCancelledError(
-                                "Batch scan cancelled during Long Scan extraction."
-                            )
-                        if on_variation_started is not None:
-                            on_variation_started(cand, var_label)
-                        synth_done += 1
-                        effective_synth_total = max(synth_done, long_synth_total)
-                        tracker.report(
-                            ScanPhase.SYNTHESIZING,
-                            phase_current=synth_done,
-                            phase_total=effective_synth_total,
-                            detail_label=var_label,
-                            candidate_name=cand.file_name,
-                        )
-                        var_hashes = self._local_matcher.extract_hashes_from_pcm(pcm_bytes)
-                        tracker.advance(
-                            1,
-                            phase=ScanPhase.SYNTHESIZING,
-                            phase_current=synth_done,
-                            phase_total=effective_synth_total,
-                            detail_label=var_label,
-                            candidate_name=cand.file_name,
-                        )
-                        item_key = f"{idx}:{var_idx}"
-                        long_query_items.append(
-                            BatchQueryItem(
-                                item_key=item_key,
-                                candidate_key=str(idx),
-                                candidate_id=cand.id,
-                                query_hashes=var_hashes,
-                            )
-                        )
-                        item_meta.append((item_key, idx, var_label))
-
-                    if len(pcm_variations) < variation_count:
+                    if cand_var_count < variation_count:
                         tracker.credit_skipped(
-                            variation_count - len(pcm_variations),
+                            variation_count - cand_var_count,
                             phase=ScanPhase.SYNTHESIZING,
                             phase_current=synth_done,
                             phase_total=long_synth_total,
