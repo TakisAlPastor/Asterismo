@@ -1125,3 +1125,199 @@ def test_batch_match_on_step_progress_weighted_and_early_stop(
     assert [u.completed_steps for u in updates] == sorted(u.completed_steps for u in updates)
     assert updates[-1].completed_steps == updates[-1].total_steps
     assert updates[-1].percent == 100
+
+
+def test_match_hashes_against_database_real_matcher_positive_zero_and_negative_skews(
+    memory_db: DatabaseManager,
+    tmp_path: Path,
+) -> None:
+    """Real HashTable + Matcher approximate matching preserves exact scores and signed offsets."""
+    from src.core.fingerprinter.builder import ensure_audfprint_importable
+
+    ensure_audfprint_importable()
+    import hash_table as bare_hash_table  # type: ignore[import-not-found]
+
+    db_path = tmp_path / "skews.pklz"
+    ht = bare_hash_table.HashTable(hashbits=8, depth=16, maxtime=4096)
+    # Positive skew (+50 frames), zero skew (0 frames), negative skew (-40 frames)
+    ht.store("Positive Skew Track", [(150 + i * 3, 10 + i) for i in range(10)])
+    ht.store("Zero Skew Track", [(100 + i * 3, 40 + i) for i in range(9)])
+    ht.store("Negative Skew Track", [(60 + i * 3, 70 + i) for i in range(8)])
+    ht.save(str(db_path))
+
+    query_hashes = np.array(
+        [(100 + i * 3, 10 + i) for i in range(10)]
+        + [(100 + i * 3, 40 + i) for i in range(9)]
+        + [(100 + i * 3, 70 + i) for i in range(8)],
+        dtype=np.int32,
+    )
+
+    repo = CandidateRepository(memory_db)
+    service = LocalMatcherService(candidate_repo=repo)
+    matches = service.match_hashes_against_database(
+        query_hashes=query_hashes,
+        database_path=db_path,
+        candidate_id=7,
+        min_aligned_hashes=5,
+    )
+
+    by_track = {m.matched_track: m for m in matches}
+    assert set(by_track.keys()) == {
+        "Positive Skew Track",
+        "Zero Skew Track",
+        "Negative Skew Track",
+    }
+    assert by_track["Positive Skew Track"].aligned_hashes == 10
+    assert by_track["Positive Skew Track"].offset_seconds == round(50 * 256 / 11025, 2)
+    assert by_track["Zero Skew Track"].aligned_hashes == 9
+    assert by_track["Zero Skew Track"].offset_seconds == 0.0
+    assert by_track["Negative Skew Track"].aligned_hashes == 8
+    assert by_track["Negative Skew Track"].offset_seconds == round(-40 * 256 / 11025, 2)
+
+
+def test_batch_match_end_to_end_real_pklz_bounded_gzip_o_d_loading_and_match_semantics(
+    memory_db: DatabaseManager,
+    tmp_path: Path,
+) -> None:
+    """End-to-end batch_match exercises bounded gzip reads, O(D) DB loads, dominance, and early-stop."""
+    import gzip
+
+    from src.core.fingerprinter.builder import ensure_audfprint_importable
+
+    ensure_audfprint_importable()
+    import hash_table as bare_hash_table  # type: ignore[import-not-found]
+
+    # Build two real gzip-compressed .pklz databases large enough to span multiple 512-byte chunks
+    db1 = tmp_path / "db1.pklz"
+    ht1 = bare_hash_table.HashTable(hashbits=10, depth=16, maxtime=4096)
+    dominant_pairs = [(130 + i * 3, 10 + i) for i in range(70)]
+    weak_pairs = [(110 + i * 3, 300 + i) for i in range(6)]  # 6 > threshcount=5, < 70*0.10 dominance
+    ht1.store("Dominant Track", dominant_pairs)
+    ht1.store("Weak Noise Track", weak_pairs)
+    ht1.save(str(db1))
+
+    db2 = tmp_path / "db2.pklz"
+    ht2 = bare_hash_table.HashTable(hashbits=10, depth=16, maxtime=4096)
+    second_db_pairs = [(75 + i * 3, 600 + i) for i in range(10)]  # negative skew (-25)
+    ht2.store("Second DB Track", second_db_pairs)
+    ht2.save(str(db2))
+
+    repo = CandidateRepository(memory_db)
+    f1 = tmp_path / "cand1.wav"
+    f2 = tmp_path / "cand2.wav"
+    f1.write_bytes(b"RIFF1")
+    f2.write_bytes(b"RIFF2")
+    cand1 = repo.upsert_candidate(f1, f1.name, f1.name, 5)
+    cand2 = repo.upsert_candidate(f2, f2.name, f2.name, 5)
+
+    cand1_query = np.array(
+        [(100 + i * 3, 10 + i) for i in range(70)]
+        + [(100 + i * 3, 300 + i) for i in range(6)],
+        dtype=np.int32,
+    )
+    cand2_query = np.array(
+        [(100 + i * 3, 600 + i) for i in range(10)],
+        dtype=np.int32,
+    )
+
+    small_chunk = 512
+    opened_paths: list[str] = []
+    recorded_handles: list[object] = []
+    real_gzip_open = bare_hash_table.gzip.open
+
+    class _SpyGzip:
+        def __init__(self, inner: gzip.GzipFile) -> None:
+            self._inner = inner
+            self.read_sizes: list[int | None] = []
+            self.readinto_sizes: list[int] = []
+
+        @property
+        def closed(self) -> bool:
+            return self._inner.closed
+
+        def read(self, size: int = -1) -> bytes:
+            self.read_sizes.append(size)
+            return self._inner.read(size)
+
+        def readinto(self, b: bytearray | memoryview) -> int:
+            with memoryview(b) as view:
+                self.readinto_sizes.append(view.nbytes)
+            return self._inner.readinto(b)
+
+        def readline(self, size: int = -1) -> bytes:
+            return self._inner.readline(size)
+
+        def __enter__(self) -> _SpyGzip:
+            self._inner.__enter__()
+            return self
+
+        def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+            self._inner.__exit__(exc_type, exc_val, exc_tb)
+
+    def tracking_gzip_open(path, *args, **kwargs):
+        opened_paths.append(str(path))
+        spy = _SpyGzip(real_gzip_open(path, *args, **kwargs))
+        recorded_handles.append(spy)
+        return spy
+
+    service = LocalMatcherService(candidate_repo=repo)
+    query_by_path = {
+        str(f1.resolve()): cand1_query,
+        str(f2.resolve()): cand2_query,
+    }
+
+    with (
+        patch.object(bare_hash_table, "PKLZ_STREAM_READ_CHUNK_BYTES", small_chunk),
+        patch.object(bare_hash_table.gzip, "open", side_effect=tracking_gzip_open),
+        patch(
+            "audfprint_analyze.Analyzer.wavfile2hashes",
+            side_effect=lambda audio_path: query_by_path[str(Path(audio_path).resolve())],
+        ),
+    ):
+        results = service.batch_match(
+            candidates=[cand1, cand2],
+            target_databases=[db1, db2],
+            options=MatchOptions(
+                min_aligned_hashes=5,
+                stop_on_first_match=True,
+                early_stop_threshold=15,
+            ),
+        )
+
+    # O(D) outer-DB loading: each .pklz database opened exactly once across both candidates
+    assert opened_paths == [str(db1), str(db2)]
+    assert len(recorded_handles) == 2
+    for spy in recorded_handles:
+        assert spy.closed is True
+        assert all(s is not None and 0 <= s <= small_chunk for s in spy.read_sizes)
+        assert all(0 <= s <= small_chunk for s in spy.readinto_sizes)
+        assert (len(spy.read_sizes) + len(spy.readinto_sizes)) > 4
+
+    assert len(results) == 2
+    res1, res2 = results
+
+    # Candidate 1: dominant match triggers early stop on db1; weak noise track filtered by dominance
+    assert res1.early_stopped is True
+    assert res1.databases_searched == 1
+    assert len(res1.matches) == 1
+    assert res1.matches[0].matched_track == "Dominant Track"
+    assert res1.matches[0].matched_database == "db1.pklz"
+    assert res1.matches[0].aligned_hashes == 70
+    assert res1.matches[0].offset_seconds == round(30 * 256 / 11025, 2)
+
+    # Candidate 2: no hit in db1, matched in db2 with negative skew offset
+    assert res2.early_stopped is False
+    assert res2.databases_searched == 2
+    assert len(res2.matches) == 1
+    assert res2.matches[0].matched_track == "Second DB Track"
+    assert res2.matches[0].matched_database == "db2.pklz"
+    assert res2.matches[0].aligned_hashes == 10
+    assert res2.matches[0].offset_seconds == round(-25 * 256 / 11025, 2)
+
+    # Both candidates persisted as SCANNED in SQLite
+    persisted1 = repo.get_candidate_by_id(cand1.id)
+    persisted2 = repo.get_candidate_by_id(cand2.id)
+    assert persisted1 is not None and persisted1.status == ScanCandidateStatus.SCANNED
+    assert persisted2 is not None and persisted2.status == ScanCandidateStatus.SCANNED
+
+

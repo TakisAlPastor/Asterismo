@@ -328,3 +328,394 @@ class TestAudfprintOptimizationPatches:
         audio_read.terminate_active_ffmpeg_processes()
         mock_proc.kill.assert_not_called()
         mock_proc.terminate.assert_not_called()
+
+
+def _reference_get_hits(ht: object, hashes: object) -> np.ndarray:
+    """Reference HashTable.get_hits implementation for bit-for-bit parity checks."""
+    maxtimemask = (1 << ht.maxtimebits) - 1
+    hashmask = (1 << ht.hashbits) - 1
+    rows: list[list[int]] = []
+    for pair in hashes:
+        time_ = int(pair[0])
+        hash_ = int(pair[1]) & hashmask
+        nids = min(ht.depth, int(ht.counts[hash_]))
+        tabvals = ht.table[hash_, :nids]
+        for val in tabvals:
+            val_int = int(val)
+            track_id = (val_int >> ht.maxtimebits) - 1
+            delta_time = (val_int & maxtimemask) - time_
+            rows.append([track_id, delta_time, hash_, time_])
+    if not rows:
+        return np.empty((0, 4), dtype=np.int32)
+    return np.array(rows, dtype=np.int32)
+
+
+class TestHashTableExactGetHits:
+    """Verify HashTable.get_hits allocates exact (total_hits, 4) int32 arrays with parity."""
+
+    def test_get_hits_allocates_exact_size_without_worst_case_preallocation_or_resize(
+        self,
+    ) -> None:
+        _, _, _, _, hash_table = _import_audfprint_modules()
+        ht = hash_table.HashTable(hashbits=8, depth=100, maxtime=1024)
+        ht.store("Track A", [(10, 5), (20, 5), (30, 17)])
+        ht.store("Track B", [(40, 5), (50, 42)])
+
+        # 200 query hashes where only 2 buckets match (5 hits total vs 20,000 worst-case rows)
+        query = np.array([[i * 2, 100 + (i % 150)] for i in range(200)], dtype=np.int32)
+        query[0] = [15, 5]   # 3 hits
+        query[100] = [25, 17]  # 1 hit
+        query[199] = [35, 42]  # 1 hit
+        expected = _reference_get_hits(ht, query)
+        assert expected.shape == (5, 4)
+
+        alloc_shapes: list[tuple[str, object]] = []
+        real_zeros = hash_table.np.zeros
+        real_empty = hash_table.np.empty
+
+        def spy_zeros(shape, *args, **kwargs):
+            alloc_shapes.append(("zeros", shape))
+            return real_zeros(shape, *args, **kwargs)
+
+        def spy_empty(shape, *args, **kwargs):
+            alloc_shapes.append(("empty", shape))
+            return real_empty(shape, *args, **kwargs)
+
+        with patch.object(hash_table.np, "zeros", side_effect=spy_zeros):
+            with patch.object(hash_table.np, "empty", side_effect=spy_empty):
+                hits = ht.get_hits(query)
+
+        assert hits.shape == expected.shape
+        assert hits.dtype == np.int32
+        assert np.array_equal(hits, expected)
+        # Must never pre-allocate worst-case (nhashes * depth, 4)
+        assert ("zeros", (len(query) * ht.depth, 4)) not in alloc_shapes
+        assert ("empty", (len(query) * ht.depth, 4)) not in alloc_shapes
+        assert ("empty", (len(expected), 4)) in alloc_shapes
+
+    @pytest.mark.parametrize(
+        "empty_query",
+        [
+            [],
+            np.empty((0, 2), dtype=np.int32),
+            np.zeros((0, 2), dtype=np.int64),
+        ],
+    )
+    def test_get_hits_and_match_hashes_handle_empty_and_zero_hit_queries(
+        self,
+        empty_query: object,
+    ) -> None:
+        _, _, audfprint_match, _, hash_table = _import_audfprint_modules()
+        ht = hash_table.HashTable(hashbits=8, depth=64, maxtime=1024)
+        ht.store("Track A", [(10, 5), (20, 15)])
+
+        hits = ht.get_hits(empty_query)
+        assert hits.shape == (0, 4)
+        assert hits.dtype == np.int32
+
+        matcher = audfprint_match.Matcher()
+        matched = matcher.match_hashes(ht, empty_query)
+        assert matched.shape == (0, 7)
+
+        # Non-empty query with zero matching hashes in the table
+        zero_hit_query = np.array([[i, 200 + (i % 50)] for i in range(50)], dtype=np.int32)
+        alloc_shapes: list[object] = []
+        real_zeros = hash_table.np.zeros
+        real_empty = hash_table.np.empty
+
+        def spy_zeros(shape, *args, **kwargs):
+            alloc_shapes.append(shape)
+            return real_zeros(shape, *args, **kwargs)
+
+        def spy_empty(shape, *args, **kwargs):
+            alloc_shapes.append(shape)
+            return real_empty(shape, *args, **kwargs)
+
+        with patch.object(hash_table.np, "zeros", side_effect=spy_zeros):
+            with patch.object(hash_table.np, "empty", side_effect=spy_empty):
+                zero_hits = ht.get_hits(zero_hit_query)
+
+        assert zero_hits.shape == (0, 4)
+        assert zero_hits.dtype == np.int32
+        assert (len(zero_hit_query) * ht.depth, 4) not in alloc_shapes
+        assert matcher.match_hashes(ht, zero_hit_query).shape == (0, 7)
+
+    @pytest.mark.parametrize("input_kind", ["list", "ndarray_int32", "ndarray_int64"])
+    def test_get_hits_matches_reference_with_overfull_unmasked_and_negative_deltas(
+        self,
+        input_kind: str,
+    ) -> None:
+        _, _, _, _, hash_table = _import_audfprint_modules()
+        ht = hash_table.HashTable(hashbits=6, depth=4, maxtime=1024)
+
+        # Partial bucket (hash 3), exact-depth bucket (hash 7), overfull bucket (hash 12: counts=7 > depth=4)
+        ht.store("Track 0", [(5, 3), (10, 7), (15, 7), (20, 12), (25, 12), (30, 12)])
+        ht.store("Track 1", [(40, 7), (45, 7), (50, 12), (55, 12), (60, 12), (65, 12)])
+        assert ht.counts[12] == 7 > ht.depth
+
+        raw_pairs = [
+            (0, 3),                  # positive delta
+            (5, 3),                  # zero delta
+            (500, 3),                # negative delta (-495) -> guards NumPy 2.x uint32 underflow
+            (100, 99),               # unseen hash (99 & 63 = 35, empty bucket)
+            (12, 7 + (1 << 6)),      # unmasked hash >= 2^hashbits -> maps to 7
+            (800, 12 + (5 << 6)),    # unmasked hash + overfull bucket + large negative delta
+        ]
+        if input_kind == "list":
+            query: object = raw_pairs
+        elif input_kind == "ndarray_int32":
+            query = np.array(raw_pairs, dtype=np.int32)
+        else:
+            query = np.array(raw_pairs, dtype=np.int64)
+
+        expected = _reference_get_hits(ht, raw_pairs)
+        hits = ht.get_hits(query)
+
+        assert hits.dtype == np.int32
+        assert hits.shape == expected.shape
+        assert np.array_equal(hits, expected)
+        # Verify negative deltas were preserved as signed negative int32 values
+        assert int(np.min(hits[:, 1])) < -400
+
+
+class _TrackingInt32Array(np.ndarray):
+    """ndarray subclass that records argsort() and astype() calls across views."""
+
+    def __new__(cls, input_array: object) -> _TrackingInt32Array:
+        obj = np.asarray(input_array, dtype=np.int32).view(cls)
+        obj.argsort_calls = []
+        obj.astype_calls = []
+        return obj
+
+    def __array_finalize__(self, obj: object) -> None:
+        if obj is None:
+            return
+        self.argsort_calls = getattr(obj, "argsort_calls", [])
+        self.astype_calls = getattr(obj, "astype_calls", [])
+
+    def argsort(self, *args, **kwargs):
+        self.argsort_calls.append(self.shape)
+        return super().argsort(*args, **kwargs)
+
+    def astype(self, dtype, *args, **kwargs):
+        self.astype_calls.append((self.shape, np.dtype(dtype)))
+        return super().astype(dtype, *args, **kwargs)
+
+
+def _reference_approx_match_counts(
+    matcher: object,
+    audfprint_match: object,
+    hits: np.ndarray,
+    ids: np.ndarray,
+    rawcounts: np.ndarray,
+) -> np.ndarray:
+    """Reference _approx_match_counts implementation for exact parity verification."""
+    results = np.zeros((len(ids), 7), np.int32)
+    if not hits.size:
+        return results
+    sorted_hits = hits[hits[:, 3].argsort()]
+    allids = sorted_hits[:, 0].astype(np.int64)
+    alltimes = sorted_hits[:, 1].astype(np.int64)
+    mintime = int(np.amin(alltimes))
+    alltimes = alltimes - mintime
+    nresults = 0
+    min_time = 0
+    max_time = 0
+    for urank, (track_id, rawcount) in enumerate(zip(ids, rawcounts)):
+        track_id = int(track_id)
+        bincounts = np.bincount(alltimes[allids == track_id])
+        still_looking = True
+        filtered_bincounts = audfprint_match.keep_local_maxes(bincounts)
+        found_this_id = 0
+        while still_looking:
+            mode = int(np.argmax(filtered_bincounts))
+            if filtered_bincounts[mode] <= matcher.threshcount:
+                still_looking = False
+                continue
+            count = int(
+                np.sum(bincounts[max(0, mode - matcher.window) : (mode + matcher.window + 1)])
+            )
+            if matcher.find_time_range:
+                min_time, max_time = matcher._calculate_time_ranges(
+                    sorted_hits, track_id, mode + mintime
+                )
+            results[nresults, :] = [
+                track_id,
+                count,
+                mode + mintime,
+                int(rawcount),
+                urank,
+                min_time,
+                max_time,
+            ]
+            nresults += 1
+            if nresults >= results.shape[0]:
+                results = np.vstack([results, np.zeros(results.shape, np.int32)])
+            filtered_bincounts[max(0, mode - matcher.window) : (mode + matcher.window + 1)] = 0
+            found_this_id += 1
+            if found_this_id > matcher.max_alignments_per_id:
+                still_looking = False
+    return results[:nresults, :]
+
+
+class TestMatcherApproxMatchCountsOptimization:
+    """Verify Matcher._approx_match_counts avoids full int64 copies and unnecessary sorts."""
+
+    @pytest.mark.parametrize("find_time_range", [False, True])
+    def test_approx_match_counts_avoids_full_int64_copies_and_sorts_only_when_needed(
+        self,
+        find_time_range: bool,
+    ) -> None:
+        _, _, audfprint_match, _, _ = _import_audfprint_modules()
+        matcher = audfprint_match.Matcher()
+        matcher.threshcount = 4
+        matcher.find_time_range = find_time_range
+        matcher.max_alignments_per_id = 1
+
+        # Build 400 hits: 12 aligned hits for track 0 (unsorted orig_time), 388 noise hits for others
+        rows: list[list[int]] = []
+        for i in range(12):
+            rows.append([0, -25, 100 + i, 500 - i * 10])
+        for i in range(388):
+            rows.append([1 + (i % 10), (i * 7) % 200 - 100, 1000 + i, i * 3])
+        raw_hits = np.array(rows, dtype=np.int32)
+        snapshot = raw_hits.copy()
+        tracked_hits = _TrackingInt32Array(raw_hits)
+
+        ids = np.array([0], dtype=np.int32)
+        rawcounts = np.array([12], dtype=np.int32)
+        expected = _reference_approx_match_counts(
+            matcher, audfprint_match, raw_hits, ids, rawcounts
+        )
+
+        actual = matcher._approx_match_counts(tracked_hits, ids, rawcounts)
+
+        # Exact parity and zero in-place mutation of hits
+        assert np.array_equal(actual, expected)
+        assert np.array_equal(np.asarray(tracked_hits), snapshot)
+
+        # Must never copy full-length allids or alltimes into int64
+        full_len = len(raw_hits)
+        full_length_int64_copies = [
+            call
+            for call in tracked_hits.astype_calls
+            if call[0] == (full_len,) and call[1] == np.dtype(np.int64)
+        ]
+        assert full_length_int64_copies == [], (
+            f"Unexpected full-length int64 copies: {full_length_int64_copies}"
+        )
+
+        # Must skip full hits sorting when find_time_range is False
+        if find_time_range:
+            assert tracked_hits.argsort_calls == [(full_len,)]
+        else:
+            assert tracked_hits.argsort_calls == []
+
+    def test_approx_match_counts_handles_wide_negative_skews_without_int32_overflow(
+        self,
+    ) -> None:
+        _, _, audfprint_match, _, _ = _import_audfprint_modules()
+        matcher = audfprint_match.Matcher()
+        matcher.threshcount = 4
+        matcher.find_time_range = False
+        matcher.max_alignments_per_id = 1
+
+        # Track 0 at -1.5e9 and Track 1 at +1.5e9: global span (3e9) exceeds int32 max,
+        # while per-ID span is only 2 bins (6 hits at mode > threshcount=4, plus 2 adjacent).
+        rows = (
+            [[0, -1_500_000_000, 10 + i, i * 5] for i in range(6)]
+            + [[0, -1_499_999_999, 20 + i, i * 5] for i in range(2)]
+            + [[1, 1_500_000_000, 200 + i, i * 5] for i in range(6)]
+            + [[1, 1_500_000_001, 220 + i, i * 5] for i in range(2)]
+        )
+        hits = np.array(rows, dtype=np.int32)
+        snapshot = hits.copy()
+        ids = np.array([0, 1], dtype=np.int32)
+        rawcounts = np.array([8, 8], dtype=np.int32)
+
+        real_bincount = audfprint_match.np.bincount
+
+        def bounded_bincount(x, *args, **kwargs):
+            arr = np.asarray(x)
+            if arr.size and int(np.amax(arr)) > 100:
+                raise AssertionError(
+                    f"bincount span {int(np.amax(arr))} exceeded per-ID bound"
+                )
+            return real_bincount(arr, *args, **kwargs)
+
+        with patch.object(audfprint_match.np, "bincount", side_effect=bounded_bincount):
+            results = matcher._approx_match_counts(hits, ids, rawcounts)
+
+        assert np.array_equal(hits, snapshot)
+        assert results.shape == (2, 7)
+        assert results[0, 0] == 0
+        assert results[0, 1] == 8
+        assert results[0, 2] in (-1_500_000_000, -1_499_999_999)
+        assert results[1, 0] == 1
+        assert results[1, 1] == 8
+        assert results[1, 2] in (1_500_000_000, 1_500_000_001)
+
+    @pytest.mark.parametrize("find_time_range", [False, True])
+    def test_approx_match_counts_parity_multiple_alignments_empty_and_hashesfor(
+        self,
+        find_time_range: bool,
+    ) -> None:
+        _, _, audfprint_match, _, hash_table = _import_audfprint_modules()
+        ht = hash_table.HashTable(hashbits=8, depth=16, maxtime=4096)
+
+        # Track 0 has two distinct alignments (skew +30 and skew +200); Track 1 has negative skew (-40)
+        track0_pairs = [(130 + i * 4, 10 + i) for i in range(10)] + [
+            (300 + i * 4, 50 + i) for i in range(8)
+        ]
+        track1_pairs = [(60 + i * 4, 90 + i) for i in range(9)]
+        ht.store("Track Zero", track0_pairs)
+        ht.store("Track One", track1_pairs)
+
+        query = np.array(
+            [(100 + i * 4, 10 + i) for i in range(10)]
+            + [(100 + i * 4, 50 + i) for i in range(8)]
+            + [(100 + i * 4, 90 + i) for i in range(9)],
+            dtype=np.int32,
+        )
+
+        matcher = audfprint_match.Matcher()
+        matcher.exact_count = False
+        matcher.threshcount = 4
+        matcher.find_time_range = find_time_range
+        matcher.max_alignments_per_id = 2
+
+        hits = ht.get_hits(query)
+        hits_snapshot = hits.copy()
+        bestids, rawcounts = matcher._best_count_ids(hits, ht)
+
+        expected_approx = _reference_approx_match_counts(
+            matcher, audfprint_match, hits, bestids, rawcounts
+        )
+        actual_approx = matcher._approx_match_counts(hits, bestids, rawcounts)
+        assert np.array_equal(actual_approx, expected_approx)
+        assert np.array_equal(hits, hits_snapshot)
+        # Track 0 must produce 2 distinct alignments
+        assert int(np.sum(actual_approx[:, 0] == 0)) == 2
+        # Track 1 must produce 1 alignment with negative skew (-40)
+        track1_rows = actual_approx[actual_approx[:, 0] == 1]
+        assert track1_rows.shape[0] == 1
+        assert int(track1_rows[0, 2]) == -40
+
+        # Empty hits returns (0, 7) int32
+        empty_res = matcher._approx_match_counts(
+            np.empty((0, 4), dtype=np.int32),
+            np.empty((0,), dtype=np.int32),
+            np.empty((0,), dtype=np.int32),
+        )
+        assert empty_res.shape == (0, 7)
+        assert empty_res.dtype == np.int32
+
+        # match_hashes(..., hashesfor=0) must recover exact unique match hashes
+        res, match_hashes = matcher.match_hashes(ht, query, hashesfor=0)
+        assert res.shape[0] == 3
+        assert int(res[0, 0]) == 0
+        assert int(res[0, 1]) == 10
+        assert int(res[0, 2]) == 30
+        assert match_hashes.shape == (10, 2)
+
+

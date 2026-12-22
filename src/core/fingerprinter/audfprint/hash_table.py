@@ -33,11 +33,13 @@ try:
         NUMPY_CORE_LEGACY_PREFIX,
         NUMPY_CORE_MODERN_PREFIX,
         PKLZ_DEFAULT_COMPRESSLEVEL,
+        PKLZ_STREAM_READ_CHUNK_BYTES,
     )
 except ImportError:  # Standalone vendored audfprint subprocess fallback
     NUMPY_CORE_LEGACY_PREFIX = "numpy.core"
     NUMPY_CORE_MODERN_PREFIX = "numpy._core"
     PKLZ_DEFAULT_COMPRESSLEVEL = 2
+    PKLZ_STREAM_READ_CHUNK_BYTES = 4 * 1024 * 1024
 
 _HAS_NUMPY_MODERN_CORE = hasattr(np, "_core")
 
@@ -91,6 +93,53 @@ def _allowed_pickle_globals(prefer_modern=_HAS_NUMPY_MODERN_CORE):
 
 
 _ALLOWED_PICKLE_GLOBALS = _allowed_pickle_globals()
+
+
+class _ChunkedGzipReader(object):
+    """Stream adapter that bounds read/readinto calls to avoid gzip double-buffering."""
+
+    def __init__(self, stream, chunk_size=PKLZ_STREAM_READ_CHUNK_BYTES):
+        self._stream = stream
+        self._chunk_size = chunk_size
+
+    def readinto(self, b):
+        """Fill writable buffer *b* in bounded slices from the underlying stream."""
+        with memoryview(b) as view, view.cast("B") as byte_view:
+            total = len(byte_view)
+            if total == 0:
+                return 0
+            offset = 0
+            while offset < total:
+                end = min(offset + self._chunk_size, total)
+                n = self._stream.readinto(byte_view[offset:end])
+                if not n:
+                    break
+                offset += n
+            return offset
+
+    def read(self, size=-1):
+        """Read up to *size* bytes (or until EOF) in bounded chunks."""
+        if size is not None and 0 <= size <= self._chunk_size:
+            return self._stream.read(size)
+        chunks = []
+        remaining = None if (size is None or size < 0) else size
+        while remaining is None or remaining > 0:
+            to_read = (
+                self._chunk_size
+                if remaining is None
+                else min(self._chunk_size, remaining)
+            )
+            chunk = self._stream.read(to_read)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            if remaining is not None:
+                remaining -= len(chunk)
+        return b"".join(chunks)
+
+    def readline(self, size=-1):
+        """Delegate line-based reads required by pickle protocol 0."""
+        return self._stream.readline(size)
 
 
 class _NumpyCoreCompatUnpickler(pickle.Unpickler):
@@ -240,27 +289,34 @@ class HashTable(object):
             associated with each element in hashes array of [time, hash] rows.
             This version has get_entry() inlined, it's about 30% faster.
         """
-        # Allocate to largest possible number of hits
-        nhashes = np.shape(hashes)[0]
-        hits = np.zeros((nhashes * self.depth, 4), np.int32)
-        nhits = 0
+        hashes_arr = np.asarray(hashes)
+        if hashes_arr.size == 0:
+            return np.empty((0, 4), dtype=np.int32)
         maxtimemask = (1 << self.maxtimebits) - 1
         hashmask = (1 << self.hashbits) - 1
-        # Fill in
-        for ix in range(nhashes):
-            time_ = hashes[ix][0]
-            hash_ = hashmask & hashes[ix][1]
-            nids = min(self.depth, self.counts[hash_])
+        # Pre-compute exact hit count to avoid worst-case (nhashes * depth, 4) allocation.
+        masked_hashes = hashes_arr[:, 1] & hashmask
+        bucket_counts = np.minimum(self.depth, self.counts[masked_hashes])
+        total_hits = int(np.sum(bucket_counts))
+        if total_hits == 0:
+            return np.empty((0, 4), dtype=np.int32)
+        hits = np.empty((total_hits, 4), dtype=np.int32)
+        times = hashes_arr[:, 0]
+        nhits = 0
+        for ix in np.flatnonzero(bucket_counts):
+            nids = int(bucket_counts[ix])
+            hash_ = masked_hashes[ix]
+            time_ = times[ix]
             tabvals = self.table[hash_, :nids]
-            hitrows = nhits + np.arange(nids)
+            end = nhits + nids
             # Make external IDs start from 0.
-            hits[hitrows, 0] = (tabvals >> self.maxtimebits) - 1
-            hits[hitrows, 1] = (tabvals & maxtimemask) - time_
-            hits[hitrows, 2] = hash_
-            hits[hitrows, 3] = time_
-            nhits += nids
-        # Discard the excess rows
-        hits.resize((nhits, 4))
+            hits[nhits:end, 0] = (tabvals >> self.maxtimebits) - 1
+            # Cast masked uint32 timestamps to signed int32 before subtracting query time
+            # to avoid unsigned underflow under NumPy 2.x (NEP 50).
+            hits[nhits:end, 1] = (tabvals & maxtimemask).astype(np.int32) - time_
+            hits[nhits:end, 2] = hash_
+            hits[nhits:end, 3] = time_
+            nhits = end
         return hits
 
     def save(self, name, params=None, file_object=None, compresslevel=PKLZ_DEFAULT_COMPRESSLEVEL):
@@ -315,7 +371,11 @@ class HashTable(object):
                     temp = None
             if magic == b"\x1f\x8b":
                 with gzip.open(name, 'rb') as f:
-                    temp = _NumpyCoreCompatUnpickler(f, **pickle_options).load()
+                    chunked = _ChunkedGzipReader(f, PKLZ_STREAM_READ_CHUNK_BYTES)
+                    temp = _NumpyCoreCompatUnpickler(chunked, **pickle_options).load()
+                    # Trigger gzip EOF trailer (CRC32/ISIZE) verification even when
+                    # framed pickle protocols stop at the exact last payload byte.
+                    chunked.read(1)
         _validate_unpickled_hash_table(temp)
         if temp.ht_version < HT_OLD_COMPAT_VERSION:
             raise ValueError('Version of ' + name + ' is ' + str(temp.ht_version)

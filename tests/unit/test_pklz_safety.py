@@ -695,3 +695,248 @@ class TestFastGzipAndRawIntermediatePklz:
         raw_bad.unlink()
         assert not raw_bad.exists()
 
+
+class _RecordingGzipStream:
+    """Spy wrapper around a real gzip.GzipFile to record read/readinto sizes and closure."""
+
+    def __init__(self, inner: gzip.GzipFile) -> None:
+        self._inner = inner
+        self.read_sizes: list[int | None] = []
+        self.readinto_sizes: list[int] = []
+        self.readline_calls: int = 0
+
+    @property
+    def closed(self) -> bool:
+        return self._inner.closed
+
+    def read(self, size: int = -1) -> bytes:
+        self.read_sizes.append(size)
+        return self._inner.read(size)
+
+    def readinto(self, b: bytearray | memoryview) -> int:
+        with memoryview(b) as view:
+            self.readinto_sizes.append(view.nbytes)
+        return self._inner.readinto(b)
+
+    def readline(self, size: int = -1) -> bytes:
+        self.readline_calls += 1
+        return self._inner.readline(size)
+
+    def close(self) -> None:
+        self._inner.close()
+
+    def __enter__(self) -> _RecordingGzipStream:
+        self._inner.__enter__()
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        self._inner.__exit__(exc_type, exc_val, exc_tb)
+
+
+def _make_multi_chunk_hash_table(module_obj: object) -> object:
+    """Create a HashTable whose serialized table (~16 KiB) spans multiple small chunks."""
+    ht = module_obj.HashTable(hashbits=10, depth=4, maxtime=1024)
+    ht.store("Track Alpha", [(10, 12), (25, 33), (40, 5), (55, 512)])
+    ht.store("Track Beta", [(5, 12), (18, 44), (99, 1020)])
+    ht.params["samplerate"] = 11025
+    return ht
+
+
+class TestChunkedGzipStreamingDeserialization:
+    """Verify HashTable.load_pkl streams gzip reads in bounded chunks safely."""
+
+    def test_stream_chunk_constant_is_4_mib_across_constants_and_hash_table_modules(
+        self,
+        bare_hash_table: object,
+    ) -> None:
+        from src.core.config import constants
+
+        expected = 4 * 1024 * 1024
+        assert getattr(constants, "PKLZ_STREAM_READ_CHUNK_BYTES", None) == expected
+        assert getattr(pkg_hash_table, "PKLZ_STREAM_READ_CHUNK_BYTES", None) == expected
+        assert getattr(bare_hash_table, "PKLZ_STREAM_READ_CHUNK_BYTES", None) == expected
+
+    @pytest.mark.parametrize("protocol", [0, 2, 3, 4, 5])
+    def test_load_pkl_delegates_bounded_gzip_reads_across_protocols_0_to_5(
+        self,
+        tmp_path: Path,
+        bare_hash_table: object,
+        protocol: int,
+    ) -> None:
+        small_chunk = 512
+        source_ht = _make_multi_chunk_hash_table(bare_hash_table)
+        payload = pickle.dumps(source_ht, protocol=protocol)
+        assert len(payload) > small_chunk * 4
+        pklz_path = _write_gzip_bytes(tmp_path / f"chunked_proto_{protocol}.pklz", payload)
+
+        spies: list[_RecordingGzipStream] = []
+        real_gzip_open = pkg_hash_table.gzip.open
+
+        def tracking_gzip_open(*args, **kwargs):
+            spy = _RecordingGzipStream(real_gzip_open(*args, **kwargs))
+            spies.append(spy)
+            return spy
+
+        loaded = pkg_hash_table.HashTable(hashbits=4, depth=2, maxtime=64)
+        with patch.object(pkg_hash_table, "PKLZ_STREAM_READ_CHUNK_BYTES", small_chunk):
+            with patch.object(pkg_hash_table.gzip, "open", side_effect=tracking_gzip_open):
+                loaded.load_pkl(str(pklz_path))
+
+        assert len(spies) == 1
+        spy = spies[0]
+        assert spy.closed is True
+
+        # Every delegated read/readinto must be bounded to <= small_chunk
+        assert all(
+            size is not None and 0 <= size <= small_chunk
+            for size in spy.read_sizes
+        ), f"Unbounded read() sizes detected: {spy.read_sizes}"
+        assert all(
+            0 <= size <= small_chunk
+            for size in spy.readinto_sizes
+        ), f"Unbounded readinto() sizes detected: {spy.readinto_sizes}"
+        if protocol >= 2:
+            assert (len(spy.read_sizes) + len(spy.readinto_sizes)) > 4
+
+        # Deserialized state must match source bit-for-bit
+        assert loaded.names == source_ht.names
+        assert loaded.params == source_ht.params
+        assert loaded.ht_version == source_ht.ht_version
+        assert loaded.hashbits == source_ht.hashbits
+        assert loaded.depth == source_ht.depth
+        assert np.array_equal(loaded.table, source_ht.table)
+        assert np.array_equal(loaded.counts, source_ht.counts)
+        assert np.array_equal(loaded.hashesperid, source_ht.hashesperid)
+
+    def test_chunked_streaming_preserves_allowlist_rejection_pre_mutation_and_closure(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        small_chunk = 256
+        bad_global_path = _write_gzip_bytes(
+            tmp_path / "chunked_disallowed.pklz",
+            _global_reduce_payload("os", "system"),
+        )
+        empty_shell_path = _write_gzip_bytes(
+            tmp_path / "chunked_empty_shell.pklz",
+            _empty_hashtable_shell_payload(),
+        )
+
+        spies: list[_RecordingGzipStream] = []
+        real_gzip_open = pkg_hash_table.gzip.open
+
+        def tracking_gzip_open(*args, **kwargs):
+            spy = _RecordingGzipStream(real_gzip_open(*args, **kwargs))
+            spies.append(spy)
+            return spy
+
+        ht = pkg_hash_table.HashTable(hashbits=5, depth=3, maxtime=128)
+        ht.store("Original Track", [(1, 2)])
+        ht.params["origin"] = "sentinel"
+
+        for bad_path in (bad_global_path, empty_shell_path):
+            with patch.object(pkg_hash_table, "PKLZ_STREAM_READ_CHUNK_BYTES", small_chunk):
+                with patch.object(pkg_hash_table.gzip, "open", side_effect=tracking_gzip_open):
+                    with pytest.raises(pickle.UnpicklingError):
+                        ht.load_pkl(str(bad_path))
+
+            assert spies[-1].closed is True
+            assert ht.hashbits == 5
+            assert ht.depth == 3
+            assert ht.names == ["Original Track"]
+            assert ht.params == {"origin": "sentinel"}
+            bad_path.unlink()
+            assert not bad_path.exists()
+
+    @pytest.mark.parametrize("corruption_mode", ["truncated", "corrupted_crc"])
+    def test_truncated_or_corrupted_gzip_fails_cleanly_without_mutation_and_closes_handle(
+        self,
+        tmp_path: Path,
+        bare_hash_table: object,
+        corruption_mode: str,
+    ) -> None:
+        small_chunk = 512
+        source_ht = _make_multi_chunk_hash_table(bare_hash_table)
+        valid_path = _write_gzip_bytes(
+            tmp_path / f"source_{corruption_mode}.pklz",
+            pickle.dumps(source_ht, protocol=4),
+        )
+        raw_gz = valid_path.read_bytes()
+
+        corrupt_path = tmp_path / f"bad_{corruption_mode}.pklz"
+        if corruption_mode == "truncated":
+            corrupt_path.write_bytes(raw_gz[: max(12, len(raw_gz) // 2)])
+        else:
+            # Flip bits in the trailing 8-byte gzip CRC32/ISIZE footer
+            tampered = bytearray(raw_gz)
+            tampered[-6] ^= 0xFF
+            tampered[-5] ^= 0xAA
+            corrupt_path.write_bytes(bytes(tampered))
+
+        spies: list[_RecordingGzipStream] = []
+        real_gzip_open = pkg_hash_table.gzip.open
+
+        def tracking_gzip_open(*args, **kwargs):
+            spy = _RecordingGzipStream(real_gzip_open(*args, **kwargs))
+            spies.append(spy)
+            return spy
+
+        ht = pkg_hash_table.HashTable(hashbits=5, depth=3, maxtime=128)
+        ht.store("Original Track", [(1, 2)])
+        ht.params["origin"] = "sentinel"
+
+        with patch.object(pkg_hash_table, "PKLZ_STREAM_READ_CHUNK_BYTES", small_chunk):
+            with patch.object(pkg_hash_table.gzip, "open", side_effect=tracking_gzip_open):
+                with pytest.raises((EOFError, OSError, gzip.BadGzipFile, pickle.UnpicklingError)):
+                    ht.load_pkl(str(corrupt_path))
+
+        assert len(spies) == 1
+        assert spies[0].closed is True
+        assert ht.hashbits == 5
+        assert ht.depth == 3
+        assert ht.names == ["Original Track"]
+        assert ht.params == {"origin": "sentinel"}
+        corrupt_path.unlink()
+        assert not corrupt_path.exists()
+
+    def test_uncompressed_and_caller_file_object_bypass_gzip_wrapping(
+        self,
+        tmp_path: Path,
+        bare_hash_table: object,
+    ) -> None:
+        source_ht = _make_multi_chunk_hash_table(bare_hash_table)
+
+        # 1. Uncompressed pickle file (compresslevel=0)
+        raw_path = tmp_path / "uncompressed.pklz"
+        source_ht.save(str(raw_path), compresslevel=0)
+
+        with patch.object(
+            pkg_hash_table.gzip,
+            "open",
+            side_effect=AssertionError("gzip.open must not be called for uncompressed pickles"),
+        ):
+            loaded_raw = pkg_hash_table.HashTable(hashbits=4, depth=2, maxtime=64)
+            loaded_raw.load_pkl(str(raw_path))
+        assert loaded_raw.names == source_ht.names
+        assert np.array_equal(loaded_raw.table, source_ht.table)
+        raw_path.unlink()
+        assert not raw_path.exists()
+
+        # 2. Caller-supplied falsy file_object stream
+        stream = _FalsyBytesStream()
+        source_ht.save(str(tmp_path / "unused.pklz"), file_object=stream)
+        stream.seek(0)
+
+        with patch.object(
+            pkg_hash_table.gzip,
+            "open",
+            side_effect=AssertionError("gzip.open must not be called for caller file_object"),
+        ):
+            loaded_stream = pkg_hash_table.HashTable(hashbits=4, depth=2, maxtime=64)
+            loaded_stream.load_pkl(str(tmp_path / "unused.pklz"), file_object=stream)
+
+        assert stream.closed is False
+        assert loaded_stream.names == source_ht.names
+        assert np.array_equal(loaded_stream.table, source_ht.table)
+
+
