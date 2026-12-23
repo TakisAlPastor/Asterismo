@@ -15,6 +15,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
@@ -26,6 +27,7 @@ from src.core.config.constants import (
     ENV_PYTHONIOENCODING,
     ENV_PYTHONUTF8,
     ENV_PYTHONUTF8_ENABLED,
+    STREAM_MAX_RETAINED_LINES,
     STREAM_POLL_INTERVAL_SECONDS,
     UTF8_ENCODING,
     WIN32_CREATE_NO_WINDOW,
@@ -197,6 +199,7 @@ class SilentProcessRunner:
         timeout: float = DEFAULT_SUBPROCESS_TIMEOUT_SEC,
         env: Mapping[str, str] | None = None,
         cwd: str | None = None,
+        max_retained_lines: int | None = None,
     ) -> ProcessResult:
         """Execute a CLI command silently, streaming stdout lines in real-time.
 
@@ -207,18 +210,46 @@ class SilentProcessRunner:
             timeout: Subprocess timeout in seconds.
             env: Optional environment variables dictionary.
             cwd: Working directory.
+            max_retained_lines: Optional maximum number of stdout tail lines to retain in
+                ``ProcessResult.stdout``. When ``None`` and ``on_stdout_line`` is provided,
+                defaults to ``STREAM_MAX_RETAINED_LINES``. When ``None`` and no callback is
+                provided, retains full output. ``0`` omits stdout retention while preserving
+                bounded stderr diagnostics.
 
         Returns:
-            ProcessResult with complete captured stdout and stderr.
+            ProcessResult with captured (or tail-bounded) stdout and stderr.
+
+        Raises:
+            ValueError: If ``max_retained_lines`` is negative.
         """
+        if max_retained_lines is not None and max_retained_lines < 0:
+            raise ValueError(
+                f"max_retained_lines must be >= 0 or None, got {max_retained_lines}"
+            )
+
+        effective_stdout_limit: int | None
+        if max_retained_lines is not None:
+            effective_stdout_limit = max_retained_lines
+        elif on_stdout_line is not None:
+            effective_stdout_limit = STREAM_MAX_RETAINED_LINES
+        else:
+            effective_stdout_limit = None
+
         cmd_tuple = tuple(str(arg) for arg in command)
         proc = self._spawn_subprocess(cmd_tuple, env=env, cwd=cwd, bufsize=1)
 
         with self._lock:
             self._active_processes[proc.pid] = proc
 
-        stdout_lines: list[str] = []
-        stderr_chunks: list[str] = []
+        stdout_lines: list[str] | deque[str]
+        stderr_chunks: list[str] | deque[str]
+        if effective_stdout_limit is None:
+            stdout_lines = []
+            stderr_chunks = []
+        else:
+            stdout_lines = deque(maxlen=effective_stdout_limit)
+            stderr_limit = max(effective_stdout_limit, STREAM_MAX_RETAINED_LINES)
+            stderr_chunks = deque(maxlen=stderr_limit)
         stdout_queue: queue.Queue[str | object] = queue.Queue()
 
         def _drain_stdout() -> None:
@@ -273,7 +304,8 @@ class SilentProcessRunner:
                     continue
 
                 line = str(item)
-                stdout_lines.append(line)
+                if effective_stdout_limit != 0:
+                    stdout_lines.append(line)
                 if on_stdout_line is not None:
                     on_stdout_line(line)
 

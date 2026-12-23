@@ -7,7 +7,11 @@ from pathlib import Path
 import threading
 import pytest
 
-from src.core.config.constants import MEMORY_DB_TARGET, SQLITE_JOURNAL_MODE
+from src.core.config.constants import (
+    MEMORY_DB_TARGET,
+    SQLITE_CACHE_SIZE_KB,
+    SQLITE_JOURNAL_MODE,
+)
 from src.core.database.connection import DatabaseError, DatabaseManager
 
 
@@ -24,6 +28,64 @@ def test_database_manager_enforces_wal_and_foreign_keys(tmp_path: Path) -> None:
         assert cur_fk[0] == 1
     finally:
         db.close()
+
+
+def test_database_manager_enforces_conservative_cache_size_pragma(tmp_path: Path) -> None:
+    """Verify PRAGMA cache_size equals SQLITE_CACHE_SIZE_KB (-16000) across file WAL, memory, and worker threads."""
+    assert SQLITE_CACHE_SIZE_KB == -16000
+
+    # 1. File-backed WAL connection on main thread and worker thread
+    file_db = DatabaseManager(tmp_path / "cache_budget.db")
+    try:
+        main_conn = file_db.connect()
+        assert main_conn.execute("PRAGMA cache_size;").fetchone()[0] == -16000
+        assert main_conn.execute("PRAGMA journal_mode;").fetchone()[0].lower() == SQLITE_JOURNAL_MODE.lower()
+        assert main_conn.execute("PRAGMA foreign_keys;").fetchone()[0] == 1
+
+        worker_cache_sizes: list[int] = []
+        worker_errors: list[Exception] = []
+
+        def _worker() -> None:
+            try:
+                worker_conn = file_db.connect()
+                row = worker_conn.execute("PRAGMA cache_size;").fetchone()
+                worker_cache_sizes.append(int(row[0]))
+            except Exception as exc:
+                worker_errors.append(exc)
+
+        thread = threading.Thread(target=_worker)
+        thread.start()
+        thread.join(timeout=5.0)
+        assert not worker_errors
+        assert worker_cache_sizes == [-16000]
+    finally:
+        file_db.close()
+
+    # 2. In-memory connection on main thread and worker thread
+    mem_db = DatabaseManager(MEMORY_DB_TARGET)
+    try:
+        mem_conn = mem_db.connect()
+        assert mem_conn.execute("PRAGMA cache_size;").fetchone()[0] == -16000
+        assert mem_conn.execute("PRAGMA foreign_keys;").fetchone()[0] == 1
+
+        mem_worker_sizes: list[int] = []
+        mem_worker_errors: list[Exception] = []
+
+        def _mem_worker() -> None:
+            try:
+                row = mem_db.query_one("PRAGMA cache_size;")
+                assert row is not None
+                mem_worker_sizes.append(int(row[0]))
+            except Exception as exc:
+                mem_worker_errors.append(exc)
+
+        mem_thread = threading.Thread(target=_mem_worker)
+        mem_thread.start()
+        mem_thread.join(timeout=5.0)
+        assert not mem_worker_errors
+        assert mem_worker_sizes == [-16000]
+    finally:
+        mem_db.close()
 
 
 def test_database_manager_multithreaded_concurrent_access(tmp_path: Path) -> None:
