@@ -169,12 +169,17 @@ def do_cmd(cmd, analyzer, hash_tab, filename_iter, matcher, outdir, type, report
         # files are other hash tables, merge them in
         for filename in filename_iter:
             hash_tab2 = hash_table.HashTable(filename)
-            if "samplerate" in hash_tab.params:
-                assert hash_tab.params["samplerate"] == hash_tab2.params["samplerate"]
-            else:
-                # "newmerge" fails to setup the samplerate param
-                hash_tab.params["samplerate"] = hash_tab2.params["samplerate"]
-            hash_tab.merge(hash_tab2)
+            try:
+                if "samplerate" in hash_tab.params:
+                    assert hash_tab.params["samplerate"] == hash_tab2.params["samplerate"]
+                else:
+                    # "newmerge" fails to setup the samplerate param
+                    hash_tab.params["samplerate"] = hash_tab2.params["samplerate"]
+                hash_tab.merge(hash_tab2)
+            finally:
+                # Release each part table before loading the next so at most two
+                # HashTable instances coexist during merge/newmerge.
+                del hash_tab2
 
     elif cmd == 'precompute':
         # just precompute fingerprints, single core

@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import gc
 import io
 import json
 import sys
+import weakref
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -995,6 +997,134 @@ class TestCompactSinglePrecisionStftAndPeaks:
         peaks_f64 = analyzer.find_peaks(sig_f64, 11025)
         assert len(peaks_f64) > 0
         assert peaks_f64 == peaks_f32
+
+
+class TestAudfprintMergeMemoryRelease:
+    """Verify do_cmd('merge'/'newmerge') releases each hash_tab2 before loading the next."""
+
+    @staticmethod
+    def _save_part_pklz(
+        hash_table_mod: object,
+        path: Path,
+        track_name: str,
+        *,
+        samplerate: int = 11025,
+        hash_seed: int = 10,
+    ) -> None:
+        ht = hash_table_mod.HashTable(hashbits=8, depth=8, maxtime=1024)
+        ht.params["samplerate"] = samplerate
+        hashes = np.array(
+            [[10 + hash_seed, 20 + hash_seed], [30 + hash_seed, 40 + hash_seed]],
+            dtype=np.int32,
+        )
+        ht.store(track_name, hashes)
+        ht.save(str(path), compresslevel=0)
+
+    @pytest.mark.parametrize("cmd", ["merge", "newmerge"])
+    def test_do_cmd_merge_releases_each_part_table_before_loading_next(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        cmd: str,
+    ) -> None:
+        audfprint, _, _, _, hash_table = _import_audfprint_modules()
+        part_paths = [tmp_path / f"part{i}.pklz" for i in range(1, 4)]
+        for idx, part_path in enumerate(part_paths, start=1):
+            self._save_part_pklz(
+                hash_table,
+                part_path,
+                f"track_{idx}.mp3",
+                samplerate=11025,
+                hash_seed=idx * 5,
+            )
+
+        dest_ht = hash_table.HashTable(hashbits=8, depth=8, maxtime=1024)
+        if cmd == "merge":
+            dest_ht.params["samplerate"] = 11025
+
+        all_refs: list[weakref.ReferenceType[object]] = [weakref.ref(dest_ht)]
+        part_refs: list[weakref.ReferenceType[object]] = []
+        concurrent_counts: list[int] = []
+        real_init = hash_table.HashTable.__init__
+
+        def spy_init(self_ht, *args, **kwargs):
+            gc.collect()
+            # Previous part table must already be released before the next one is loaded
+            assert all(ref() is None for ref in part_refs), (
+                "Previous hash_tab2 was still alive when loading the next part"
+            )
+            real_init(self_ht, *args, **kwargs)
+            ref = weakref.ref(self_ht)
+            part_refs.append(ref)
+            all_refs.append(ref)
+            gc.collect()
+            concurrent_counts.append(sum(1 for r in all_refs if r() is not None))
+
+        monkeypatch.setattr(hash_table.HashTable, "__init__", spy_init)
+        audfprint.do_cmd(
+            cmd,
+            None,
+            dest_ht,
+            [str(p) for p in part_paths],
+            None,
+            ".",
+            "hashes",
+            lambda _msgs: None,
+        )
+
+        gc.collect()
+        assert len(part_refs) == 3
+        assert max(concurrent_counts) <= 2
+        assert all(ref() is None for ref in part_refs)
+        assert dest_ht.params["samplerate"] == 11025
+        assert dest_ht.names == ["track_1.mp3", "track_2.mp3", "track_3.mp3"]
+
+    @pytest.mark.parametrize("cmd", ["merge", "newmerge"])
+    def test_do_cmd_merge_releases_part_table_on_samplerate_mismatch_error(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        cmd: str,
+    ) -> None:
+        audfprint, _, _, _, hash_table = _import_audfprint_modules()
+        part1 = tmp_path / "part1.pklz"
+        part2_bad_sr = tmp_path / "part2_bad_sr.pklz"
+        self._save_part_pklz(hash_table, part1, "track_1.mp3", samplerate=11025, hash_seed=5)
+        self._save_part_pklz(
+            hash_table, part2_bad_sr, "track_2.mp3", samplerate=22050, hash_seed=15
+        )
+
+        dest_ht = hash_table.HashTable(hashbits=8, depth=8, maxtime=1024)
+        if cmd == "merge":
+            dest_ht.params["samplerate"] = 11025
+
+        part_refs: list[weakref.ReferenceType[object]] = []
+        real_init = hash_table.HashTable.__init__
+
+        def spy_init(self_ht, *args, **kwargs):
+            real_init(self_ht, *args, **kwargs)
+            part_refs.append(weakref.ref(self_ht))
+
+        monkeypatch.setattr(hash_table.HashTable, "__init__", spy_init)
+        with pytest.raises(AssertionError) as exc_info:
+            audfprint.do_cmd(
+                cmd,
+                None,
+                dest_ht,
+                [str(part1), str(part2_bad_sr)],
+                None,
+                ".",
+                "hashes",
+                lambda _msgs: None,
+            )
+
+        # Even while exc_info holds the traceback frame, finally: del hash_tab2
+        # must have cleared the local reference to the failing part table.
+        gc.collect()
+        assert exc_info.value is not None
+        assert len(part_refs) == 2
+        assert all(ref() is None for ref in part_refs)
+
 
 
 

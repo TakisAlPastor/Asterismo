@@ -2,8 +2,8 @@
 
 ## 1. Deterministic `merge`/`newmerge` Memory Release in `audfprint.py`
 
-- [ ] 1.1 Add failing TDD unit tests in `tests/unit/test_vendored_audfprint.py` verifying that `do_cmd("merge", ...)` and `do_cmd("newmerge", ...)` explicitly release each loaded `hash_tab2` (verified via `weakref` across 3 part files so at most 2 `HashTable` instances coexist simultaneously, including on error paths such as `samplerate` mismatch); verify the new tests fail before implementation via `.venv/bin/pytest tests/unit/test_vendored_audfprint.py`.
-- [ ] 1.2 Wrap the per-iteration merge body in `do_cmd()` (`merge`/`newmerge` branch) in `src/core/fingerprinter/audfprint/audfprint.py` with `try ... finally: del hash_tab2`; verify all tests pass via `.venv/bin/pytest tests/unit/test_vendored_audfprint.py`.
+- [x] 1.1 Add failing TDD unit tests in `tests/unit/test_vendored_audfprint.py` verifying that `do_cmd("merge", ...)` and `do_cmd("newmerge", ...)` explicitly release each loaded `hash_tab2` (verified via `weakref` across 3 part files so at most 2 `HashTable` instances coexist simultaneously, including on error paths such as `samplerate` mismatch); verify the new tests fail before implementation via `.venv/bin/pytest tests/unit/test_vendored_audfprint.py`.
+- [x] 1.2 Wrap the per-iteration merge body in `do_cmd()` (`merge`/`newmerge` branch) in `src/core/fingerprinter/audfprint/audfprint.py` with `try ... finally: del hash_tab2`; verify all tests pass via `.venv/bin/pytest tests/unit/test_vendored_audfprint.py`.
 
 ## 2. Deferred `HashTable` Allocation and Intermediate Release in `build_batch_inprocess()`
 
