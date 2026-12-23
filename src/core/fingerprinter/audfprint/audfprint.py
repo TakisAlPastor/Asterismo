@@ -11,7 +11,10 @@ Port of the Matlab implementation.
 from __future__ import division, print_function
 
 # For reporting progress time
+import contextlib
+import heapq
 import json
+import struct
 import time
 # For command line interface
 import docopt
@@ -51,6 +54,158 @@ if sys.platform == "win32":
         sys.stdout.reconfigure(encoding="utf-8")
     if hasattr(sys.stderr, "reconfigure"):
         sys.stderr.reconfigure(encoding="utf-8")
+
+
+# Compact non-pickle binary hash-bundle format (.afhb)
+_HASH_BUNDLE_MAGIC = b"AFHB0001"
+_HASH_BUNDLE_RECORD_STRUCT = struct.Struct("<III")
+_HASH_PAIR_DTYPE = np.dtype("<i4")
+_HASH_PAIR_BYTES = 8
+_MAX_BUNDLE_NAME_BYTES = 65536
+
+
+def _write_hash_bundle_record(file_obj, track_idx, track_name, hashes):
+    """Write one validated (track_idx, track_name, hashes) record to an .afhb stream."""
+    name_bytes = track_name.encode("utf-8")
+    if len(name_bytes) > _MAX_BUNDLE_NAME_BYTES:
+        raise ValueError(
+            "Track name exceeds maximum bundle name length (%d > %d)"
+            % (len(name_bytes), _MAX_BUNDLE_NAME_BYTES)
+        )
+    hash_arr = np.ascontiguousarray(hashes, dtype=_HASH_PAIR_DTYPE)
+    if hash_arr.ndim != 2 or hash_arr.shape[1] != 2 or hash_arr.shape[0] <= 0:
+        raise ValueError("Hash bundle record requires non-empty (N, 2) int32 hashes")
+    file_obj.write(
+        _HASH_BUNDLE_RECORD_STRUCT.pack(track_idx, len(name_bytes), hash_arr.shape[0])
+    )
+    file_obj.write(name_bytes)
+    file_obj.write(hash_arr.tobytes())
+
+
+def _iter_hash_bundle_records(file_obj):
+    """Stream bounds-checked (track_idx, track_name, hashes) tuples from an .afhb file."""
+    magic = file_obj.read(len(_HASH_BUNDLE_MAGIC))
+    if magic != _HASH_BUNDLE_MAGIC:
+        raise ValueError("Invalid hash bundle header magic")
+    file_size = os.fstat(file_obj.fileno()).st_size
+    header_size = _HASH_BUNDLE_RECORD_STRUCT.size
+    while True:
+        header = file_obj.read(header_size)
+        if not header:
+            break
+        if len(header) != header_size:
+            raise ValueError("Truncated hash bundle record header")
+        track_idx, name_len, num_hashes = _HASH_BUNDLE_RECORD_STRUCT.unpack(header)
+        if name_len > _MAX_BUNDLE_NAME_BYTES:
+            raise ValueError(
+                "Hash bundle track name length exceeds maximum allowed (%d > %d)"
+                % (name_len, _MAX_BUNDLE_NAME_BYTES)
+            )
+        if num_hashes == 0:
+            raise ValueError("Hash bundle record contains zero hashes")
+        payload_bytes = name_len + num_hashes * _HASH_PAIR_BYTES
+        remaining_bytes = file_size - file_obj.tell()
+        if payload_bytes > remaining_bytes:
+            raise ValueError(
+                "Truncated or oversized hash bundle record (%d bytes declared, %d remaining)"
+                % (payload_bytes, remaining_bytes)
+            )
+        raw_name = file_obj.read(name_len)
+        if len(raw_name) != name_len:
+            raise ValueError("Truncated hash bundle track name")
+        track_name = raw_name.decode("utf-8")
+        hash_bytes_len = num_hashes * _HASH_PAIR_BYTES
+        raw_hashes = file_obj.read(hash_bytes_len)
+        if len(raw_hashes) != hash_bytes_len:
+            raise ValueError("Truncated hash bundle hash payload")
+        hashes = np.frombuffer(raw_hashes, dtype=_HASH_PAIR_DTYPE).reshape(
+            (num_hashes, 2)
+        )
+        yield track_idx, track_name, hashes
+
+
+def _run_extract_cmd(
+    analyzer,
+    dbasename,
+    filename_iter,
+    report,
+    index_offset=0,
+    index_stride=1,
+    basename_only=False,
+):
+    """Extract track hashes into a compact .afhb binary bundle without allocating HashTable."""
+    if index_offset < 0:
+        raise ValueError("--index-offset must be >= 0")
+    if index_stride < 1:
+        raise ValueError("--index-stride must be >= 1")
+
+    tothashes = 0
+    with open(dbasename, "wb") as bundle_file:
+        bundle_file.write(_HASH_BUNDLE_MAGIC)
+        for ix, filename in enumerate(filename_iter):
+            report([time.ctime() + " ingesting #" + str(ix) + ": "
+                    + filename + " ..."])
+            hashes = analyzer.wavfile2hashes(filename)
+            nhash = len(hashes)
+            if nhash > 0:
+                track_name = (
+                    _extract_crossplatform_filename(filename)
+                    if basename_only
+                    else filename
+                )
+                track_idx = index_offset + ix * index_stride
+                _write_hash_bundle_record(bundle_file, track_idx, track_name, hashes)
+                tothashes += nhash
+            del hashes
+
+    hashes_per_sec = (
+        tothashes / float(analyzer.soundfiletotaldur)
+        if analyzer.soundfiletotaldur > 0.0
+        else 0.0
+    )
+    report(["Added " + str(tothashes) + " hashes "
+            + "(%.1f" % hashes_per_sec
+            + " hashes/sec)"])
+
+
+def _run_assemble_cmd(bundle_paths, hashbits, depth, maxtime, samplerate):
+    """Stream multiple .afhb bundles via k-way merge into at most one HashTable."""
+    with contextlib.ExitStack() as stack:
+        iterators = []
+        heap = []
+        active_records = {}
+        for part_idx, bundle_path in enumerate(bundle_paths):
+            fh = stack.enter_context(open(bundle_path, "rb"))
+            it = _iter_hash_bundle_records(fh)
+            iterators.append(it)
+            first = next(it, None)
+            if first is not None:
+                track_idx, track_name, hashes = first
+                active_records[part_idx] = (track_name, hashes)
+                heapq.heappush(heap, (track_idx, part_idx))
+
+        if not heap:
+            return None
+
+        hash_tab = hash_table.HashTable(
+            hashbits=hashbits,
+            depth=depth,
+            maxtime=maxtime,
+        )
+        hash_tab.params["samplerate"] = samplerate
+
+        while heap:
+            _track_idx, part_idx = heapq.heappop(heap)
+            track_name, hashes = active_records.pop(part_idx)
+            hash_tab.store(track_name, hashes)
+            del hashes
+            nxt = next(iterators[part_idx], None)
+            if nxt is not None:
+                next_idx, next_name, next_hashes = nxt
+                active_records[part_idx] = (next_name, next_hashes)
+                heapq.heappush(heap, (next_idx, part_idx))
+
+        return hash_tab
 
 
 def filename_list_iterator(filelist, wavdir, wavext, listflag):
@@ -378,7 +533,7 @@ with precomputed fingerprint for each input wav file.
 an existing database; "newmerge" combines existing
 databases to create a new one.
 
-Usage: audfprint (new | add | match | precompute | merge | newmerge | list | remove) [options] [<file>]...
+Usage: audfprint (new | add | match | precompute | merge | newmerge | extract | assemble | list | remove) [options] [<file>]...
 
 Options:
   -d <dbase>, --dbase <dbase>     Fingerprint database file
@@ -414,6 +569,8 @@ Options:
   -V <ext>, --wavext <ext>        Extension to add to wav file names [default: ]
   --compress-level <val>          Gzip compression level (0 = raw pickle) [default: 2]
   --basename-only                 Sanitize stored track names to bare filenames before saving
+  --index-offset <val>            Starting global track index for extract [default: 0]
+  --index-stride <val>            Global track index stride for extract [default: 1]
   --version                       Report version number
   --help                          Print this message
 """
@@ -427,8 +584,8 @@ def main(argv):
     args = docopt.docopt(USAGE, version=__version__, argv=argv[1:])
 
     # Figure which command was chosen
-    poss_cmds = ['new', 'add', 'precompute', 'merge', 'newmerge', 'match',
-                 'list', 'remove']
+    poss_cmds = ['new', 'add', 'precompute', 'merge', 'newmerge', 'extract',
+                 'assemble', 'match', 'list', 'remove']
     cmdlist = [cmdname
                for cmdname in poss_cmds
                if args[cmdname]]
@@ -449,9 +606,9 @@ def main(argv):
     else:
         args["--maxtimebits"] = hash_table._bitsfor(int(args["--maxtime"]))
 
-    # Setup the analyzer if we're using one (i.e., unless "merge")
+    # Setup the analyzer if we're using one (i.e., unless "merge"/"assemble")
     analyzer = setup_analyzer(args) if not (
-        cmd == "merge" or cmd == "newmerge"
+        cmd == "merge" or cmd == "newmerge" or cmd == "assemble"
         or cmd == "list" or cmd == "remove") else None
 
     precomp_type = 'hashes'
@@ -463,7 +620,11 @@ def main(argv):
         dbasename = args['--dbase']
         if not dbasename:
             raise ValueError("dbase name must be provided if not precompute")
-        if cmd == "new" or cmd == "newmerge":
+        if cmd == "extract" or cmd == "assemble":
+            # Defer or skip HashTable allocation for bounded-memory bundle commands
+            ensure_dir(os.path.split(dbasename)[0])
+            hash_tab = None
+        elif cmd == "new" or cmd == "newmerge":
             # Check that the output directory can be created before we start
             ensure_dir(os.path.split(dbasename)[0])
             # Create a new hash table
@@ -503,8 +664,39 @@ def main(argv):
 
     # How many processors to use (multiprocessing)
     ncores = int(args['--ncores'])
-    if ncores > 1 and not (cmd == "merge" or cmd == "newmerge" or
-                           cmd == "list" or cmd == "remove"):
+    if cmd == "extract":
+        _run_extract_cmd(
+            analyzer,
+            dbasename,
+            filename_iter,
+            report,
+            index_offset=int(args['--index-offset']),
+            index_stride=int(args['--index-stride']),
+            basename_only=bool(args['--basename-only']),
+        )
+    elif cmd == "assemble":
+        hash_tab = _run_assemble_cmd(
+            filename_iter,
+            hashbits=int(args['--hashbits']),
+            depth=int(args['--bucketsize']),
+            maxtime=(1 << int(args['--maxtimebits'])),
+            samplerate=int(args['--samplerate']),
+        )
+        if hash_tab is None:
+            stats_payload = {
+                "track_count": 0,
+                "total_hashes": 0,
+                "stored_hashes": 0,
+                "sample_rate": int(args['--samplerate']),
+                "hashbits": int(args['--hashbits']),
+                "bucketsize": int(args['--bucketsize']),
+                "maxtime": int(1 << int(args['--maxtimebits'])),
+                "track_names": [],
+            }
+            print("ASTERISMO_PKLZ_STATS " + json.dumps(stats_payload, ensure_ascii=False))
+            return
+    elif ncores > 1 and not (cmd == "merge" or cmd == "newmerge" or
+                             cmd == "list" or cmd == "remove"):
         # merge/newmerge/list/remove are always single-thread processes
         do_cmd_multiproc(cmd, analyzer, hash_tab, filename_iter,
                          matcher, args['--precompdir'],
