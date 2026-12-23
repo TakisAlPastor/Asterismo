@@ -7,8 +7,8 @@
 
 ## 2. Cross-Service Heavy `.pklz` Memory Coordinator
 
-- [ ] 2.1 (TDD Red) Create `tests/unit/test_pklz_memory_coordinator.py` with failing unit tests for `PklzMemoryCoordinator`, `HeavyLoadCancelledError`, and `get_default_pklz_memory_coordinator()` covering: mutual exclusion across concurrent worker threads (at most 1 active holder), cooperative `cancel_event` waking a waiting thread within poll interval without deadlocking, immediate abort on pre-set `cancel_event`, same-thread reentrant acquisition, deterministic slot release on exception, timeout expiration, and default singleton identity. Verify new tests fail before implementation via `.venv/bin/pytest tests/unit/test_pklz_memory_coordinator.py`.
-- [ ] 2.2 (TDD Green) Implement `PklzMemoryCoordinator`, `HeavyLoadCancelledError`, and `get_default_pklz_memory_coordinator()` in `src/core/fingerprinter/memory_coordinator.py` (pure `src/core`, zero PySide6 imports) and export them in `src/core/fingerprinter/__init__.py`. Verify `.venv/bin/pytest tests/unit/test_pklz_memory_coordinator.py` passes.
+- [x] 2.1 (TDD Red) Create `tests/unit/test_pklz_memory_coordinator.py` with failing unit tests for `PklzMemoryCoordinator`, `HeavyLoadCancelledError`, and `get_default_pklz_memory_coordinator()` covering: mutual exclusion across concurrent worker threads (at most 1 active holder), cooperative `cancel_event` waking a waiting thread within poll interval without deadlocking, immediate abort on pre-set `cancel_event`, same-thread reentrant acquisition, deterministic slot release on exception, timeout expiration, and default singleton identity. Verify new tests fail before implementation via `.venv/bin/pytest tests/unit/test_pklz_memory_coordinator.py`.
+- [x] 2.2 (TDD Green) Implement `PklzMemoryCoordinator`, `HeavyLoadCancelledError`, and `get_default_pklz_memory_coordinator()` in `src/core/fingerprinter/memory_coordinator.py` (pure `src/core`, zero PySide6 imports) and export them in `src/core/fingerprinter/__init__.py`. Verify `.venv/bin/pytest tests/unit/test_pklz_memory_coordinator.py` passes.
 
 ## 3. Builder, Catalog, Matcher, and Bootstrap Integration
 
