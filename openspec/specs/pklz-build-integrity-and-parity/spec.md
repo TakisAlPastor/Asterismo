@@ -7,22 +7,27 @@ Ensures `.pklz` acoustic fingerprint compilation fails fast instead of producing
 ## Requirements
 
 ### Requirement: Zero-Hash `.pklz` Rejection and Unreadable Track Isolation
-`Analyzer.ingest()` SHALL NOT register tracks in `HashTable.names` when zero hashes are extracted, `audfprint.py` SHALL NOT raise `ZeroDivisionError` when total decoded duration is zero, and `FingerprintBuilderService` SHALL reject any compiled batch with `total_hashes == 0` by raising `FingerprintBuilderError` without saving or cataloging an empty `.pklz` file, including under parallel in-process extraction and single-pass subprocess metadata emission.
+`Analyzer.ingest()` SHALL NOT register zero-hash tracks, `audfprint.py` (`new`/`extract`) SHALL NOT raise `ZeroDivisionError` on zero duration, `audfprint.py assemble` SHALL validate non-pickle hash bundles with bounds checks and skip `HashTable` allocation when empty, and `FingerprintBuilderService` SHALL reject zero-hash batches via `FingerprintBuilderError` without allocating a parallel `HashTable` or saving/cataloging an empty `.pklz`.
 
 #### Scenario: In-process batch with all unreadable files fails without writing a 0-hash `.pklz`
 - **GIVEN** a batch of audio files where decoding fails or yields 0 hashes for every track (with `worker_count == 1` or `worker_count > 1`)
 - **WHEN** `FingerprintBuilderService.build_batch_inprocess()` or `build_batches()` runs
-- **THEN** no `.pklz` or temporary `.tmp` file SHALL remain on disk, no entry SHALL be inserted into `pklz_catalog`, and `FingerprintBuilderError` SHALL be raised with the unreadable file count and diagnostic guidance.
+- **THEN** when `worker_count > 1` and `len(audio_files) >= 2`, `HashTable` SHALL NOT be instantiated at all, no `.pklz` or temporary `.tmp` file SHALL remain on disk, no entry SHALL be inserted into `pklz_catalog`, and `FingerprintBuilderError` SHALL be raised with the unreadable file count and diagnostic guidance.
 
 #### Scenario: Subprocess batch with all unreadable files fails cleanly without ZeroDivisionError
-- **GIVEN** a subprocess or multi-part batch where every input audio file fails to decode under `-C` (`--continue-on-error`)
-- **WHEN** `audfprint.py` executes `new` (with `--compress-level` and `--basename-only`) and `FingerprintBuilderService.build_batch_subprocess()` inspects the structured stats or archive result
-- **THEN** `audfprint.py` SHALL NOT crash with `ZeroDivisionError`, `build_batch_subprocess()` SHALL unlink any temporary archive and part intermediates and raise `FingerprintBuilderError`, and no 0-hash `.pklz` SHALL be saved or cataloged.
+- **GIVEN** a single-part (`new`) or multi-part (`extract` + `assemble`) subprocess batch where every input audio file fails to decode under `-C` (`--continue-on-error`)
+- **WHEN** `audfprint.py` executes `new` or `extract`/`assemble` and `FingerprintBuilderService.build_batch_subprocess()` inspects the structured stats or archive result
+- **THEN** `audfprint.py` SHALL NOT crash with `ZeroDivisionError`, `extract` SHALL write valid empty bundle headers, `assemble` SHALL emit 0-hash `ASTERISMO_PKLZ_STATS` without allocating a `HashTable` or writing `.pklz.tmp`, `build_batch_subprocess()` SHALL unlink any temporary archive and part intermediates and raise `FingerprintBuilderError`, and no 0-hash `.pklz` SHALL be saved or cataloged.
 
 #### Scenario: Partial batch excludes unreadable tracks from HashTable.names and logs summary
-- **GIVEN** a batch containing both valid audio files and an unreadable file
-- **WHEN** `FingerprintBuilderService.build_batches()` and `HarvesterService.run_local_disk_folder()` compile the batch (either via parallel in-process extraction or single-pass subprocess build)
-- **THEN** only valid tracks with `> 0` hashes SHALL appear in `ht.names` in deterministic order, the unreadable file SHALL be reported in `unreadable_files`, the resulting `.pklz` SHALL have `total_hashes > 0`, temporary files SHALL use a single `.pklz.tmp` suffix (never `.pklz.pklz.tmp`), and `run_local_disk_folder()` SHALL log per-batch track, hash, and unreadable counts.
+- **GIVEN** a batch containing valid audio files (including distinct source paths sharing a basename) and an unreadable file
+- **WHEN** `FingerprintBuilderService.build_batches()` and `HarvesterService.run_local_disk_folder()` compile the batch (via parallel in-process extraction or multi-worker `extract` + `assemble`)
+- **THEN** only valid tracks with `> 0` hashes SHALL appear in `ht.names` in exact deterministic input order with bare filenames, distinct input paths sharing a basename SHALL remain separate entries prior to `--basename-only` finalization during `assemble`, the unreadable file SHALL be reported in `unreadable_files`, the resulting `.pklz` SHALL have `total_hashes > 0`, temporary files SHALL use a single `.pklz.tmp` suffix (never `.pklz.pklz.tmp`), and `run_local_disk_folder()` SHALL log per-batch track, hash, and unreadable counts.
+
+#### Scenario: Corrupt or truncated compact hash bundle fails cleanly without pickle or unbounded allocation
+- **GIVEN** a temporary compact hash bundle (`.afhb`) with invalid header magic, truncated record header or payload, or an oversized declared name/hash length exceeding remaining file bytes
+- **WHEN** `audfprint.py assemble` reads the bundle on Windows, Linux, or macOS
+- **THEN** it SHALL fail cleanly with `ValueError` without invoking `pickle` or allocating beyond remaining file bytes, close all opened bundle handles deterministically, and `build_batch_subprocess()` SHALL raise `FingerprintBuilderError` and remove all temporary `.part*` and `.pklz.tmp` files in `finally`.
 
 ### Requirement: Cross-Platform Track Name Sanitization and FFmpeg Stream Parsing
 Track display names extracted from `.pklz` databases (including names sanitized before saving via `audfprint.py --basename-only` or via `builder._sanitize_hashtable_names()`) SHALL strip both POSIX `/` and Windows `\` path prefixes regardless of host OS, `audio_read.FFmpegAudioFile._get_info()` SHALL match FFmpeg audio stream headers specifically with stderr diagnostics on EOF, and `audfprint_match.process_info()` SHALL use modern `psutil` APIs on all platforms.

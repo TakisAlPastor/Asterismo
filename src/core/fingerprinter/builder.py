@@ -39,6 +39,7 @@ from src.core.config.constants import (
     ENV_ASTERISMO_FFMPEG_BIN,
     PKLZ_DEFAULT_COMPRESSLEVEL,
     PKLZ_EXTENSION,
+    PKLZ_HASH_BUNDLE_SUFFIX,
     PKLZ_STATS_MARKER_PREFIX,
     PKLZ_TEMP_SUFFIX,
     STREAM_POLL_INTERVAL_SECONDS,
@@ -388,10 +389,6 @@ class FingerprintBuilderService:
             os.environ["PATH"] = prepend_path_dir(os.environ, ffmpeg_path.parent)["PATH"]
             os.environ[ENV_ASTERISMO_FFMPEG_BIN] = str(ffmpeg_path)
 
-        ht = hash_table.HashTable(
-            hashbits=hashbits, depth=bucketsize, maxtime=maxtime)
-        ht.params["samplerate"] = sample_rate
-
         unreadable: list[Path] = []
         total_files = len(audio_files)
 
@@ -458,6 +455,11 @@ class FingerprintBuilderService:
                             completed_count += 1
                             if progress_callback is not None:
                                 progress_callback(completed_count, total_files, file_path.name)
+                        # Drop completed Future/hash references immediately so extracted[]
+                        # is the sole owner of each track's hash array.
+                        done = set()
+                        fut = None
+                        hashes = None
                 except FingerprintBuilderCancelledError:
                     if not cancelled:
                         audio_read.terminate_active_ffmpeg_processes()
@@ -469,15 +471,47 @@ class FingerprintBuilderService:
                 else:
                     pool.shutdown(wait=True)
 
-                for file_path, hashes in zip(audio_files, extracted):
+                if cancel_event is not None and cancel_event.is_set():
+                    del extracted
+                    raise FingerprintBuilderCancelledError(
+                        "Fingerprinting cancelled before storing hashes."
+                    )
+
+                has_valid_hashes = any(
+                    item is not None and len(item) > 0 for item in extracted
+                )
+                if not has_valid_hashes:
+                    unreadable.extend(audio_files)
+                    del extracted
+                    raise FingerprintBuilderError(
+                        f"Compiled 0 acoustic hashes from {total_files} file(s) "
+                        f"({len(unreadable)} unreadable). Check that FFmpeg can decode the input audio."
+                    )
+
+                # Allocate HashTable only after parallel extraction finishes with valid hashes
+                ht = hash_table.HashTable(
+                    hashbits=hashbits, depth=bucketsize, maxtime=maxtime
+                )
+                ht.params["samplerate"] = sample_rate
+
+                for idx, file_path in enumerate(audio_files):
                     if cancel_event is not None and cancel_event.is_set():
                         raise FingerprintBuilderCancelledError(
-                            "Fingerprinting cancelled before storing hashes.")
+                            "Fingerprinting cancelled before storing hashes."
+                        )
+                    hashes = extracted[idx]
+                    extracted[idx] = None
                     if hashes is None or len(hashes) == 0:
                         unreadable.append(file_path)
                     else:
                         ht.store(file_path.name, hashes)
+                    del hashes
+                del extracted
             else:
+                ht = hash_table.HashTable(
+                    hashbits=hashbits, depth=bucketsize, maxtime=maxtime
+                )
+                ht.params["samplerate"] = sample_rate
                 analyzer = _make_analyzer()
                 for idx, file_path in enumerate(audio_files):
                     if cancel_event is not None and cancel_event.is_set():
@@ -686,37 +720,40 @@ class FingerprintBuilderService:
                 if tmp_pklz.exists():
                     tmp_pklz.unlink(missing_ok=True)
         else:
-            # Multi-part parallel mode with uncompressed intermediates and cancellable newmerge
+            # Multi-part parallel extraction (.afhb bundles) + single-table streaming assemble
             effective_parts = min(parts, len(audio_files))
             part_lists = [
                 work_dir / f"{output_pklz.stem}.part{k + 1}.txt" for k in range(effective_parts)]
-            part_dbs = [
-                work_dir / f"{output_pklz.stem}.part{k + 1}.pklz" for k in range(effective_parts)]
+            part_bundles = [
+                work_dir / f"{output_pklz.stem}.part{k + 1}{PKLZ_HASH_BUNDLE_SUFFIX}"
+                for k in range(effective_parts)
+            ]
 
-            for k, (lst, db) in enumerate(zip(part_lists, part_dbs)):
+            for k, (lst, bundle) in enumerate(zip(part_lists, part_bundles)):
                 lst.write_text("\n".join(str(
                     f.resolve()) for f in audio_files[k::effective_parts]), encoding=UTF8_ENCODING)
-                db.unlink(missing_ok=True)
+                bundle.unlink(missing_ok=True)
 
             lock = threading.Lock()
             completed_tracks = [0]
 
             def _run_part(part_idx: int) -> bool:
                 p_lst = part_lists[part_idx]
-                p_db = part_dbs[part_idx]
+                p_bundle = part_bundles[part_idx]
                 p_cmd = build_audfprint_command(
                     [
-                        "new",
+                        "extract",
                         "-C",
                         "--density",
                         str(density),
                         "--ncores",
                         "1",
-                        "--compress-level",
-                        "0",
-                        "--basename-only",
+                        "--index-offset",
+                        str(part_idx),
+                        "--index-stride",
+                        str(effective_parts),
                         "--dbase",
-                        str(p_db),
+                        str(p_bundle),
                         "--list",
                         str(p_lst),
                     ],
@@ -745,7 +782,7 @@ class FingerprintBuilderService:
                     env=env,
                     cwd=str(work_dir),
                 )
-                return p_res.is_success and p_db.is_file()
+                return p_res.is_success and p_bundle.is_file()
 
             try:
                 with ThreadPoolExecutor(max_workers=effective_parts) as pool:
@@ -761,32 +798,32 @@ class FingerprintBuilderService:
 
                 if cancel_event is not None and cancel_event.is_set():
                     raise FingerprintBuilderCancelledError(
-                        "Cancelled before merging parts.")
+                        "Cancelled before assembling parts.")
 
-                # Merge part databases using cancellable newmerge
-                merge_cmd = build_audfprint_command(
+                # Stream compact hash bundles into a single HashTable via cancellable assemble
+                assemble_cmd = build_audfprint_command(
                     [
-                        "newmerge",
+                        "assemble",
                         "--compress-level",
                         str(PKLZ_DEFAULT_COMPRESSLEVEL),
                         "--basename-only",
                         "--dbase",
                         str(tmp_pklz),
-                        *(str(db) for db in part_dbs),
+                        *(str(bundle) for bundle in part_bundles),
                     ],
                     audfprint_dir=audfprint_dir,
                     unbuffered=True,
                 )
-                merge_stats: list[dict[str, Any]] = []
+                assemble_stats: list[dict[str, Any]] = []
 
-                def _handle_merge_line(line: str) -> None:
+                def _handle_assemble_line(line: str) -> None:
                     parsed = self._parse_stats_marker_line(line)
                     if parsed is not None:
-                        merge_stats.append(parsed)
+                        assemble_stats.append(parsed)
 
-                merge_res = self._runner.run_streaming(
-                    merge_cmd,
-                    on_stdout_line=_handle_merge_line,
+                assemble_res = self._runner.run_streaming(
+                    assemble_cmd,
+                    on_stdout_line=_handle_assemble_line,
                     cancel_event=cancel_event,
                     timeout=AUDFPRINT_BATCH_TIMEOUT_SEC,
                     env=env,
@@ -794,15 +831,23 @@ class FingerprintBuilderService:
                 )
                 if cancel_event is not None and cancel_event.is_set():
                     raise FingerprintBuilderCancelledError(
-                        "Cancelled while merging parts.")
-                if not merge_res.is_success or not tmp_pklz.is_file():
+                        "Cancelled while assembling parts.")
+                if not assemble_res.is_success:
                     raise FingerprintBuilderError(
-                        f"audfprint newmerge failed with code {merge_res.returncode}: {merge_res.stderr}"
+                        f"audfprint assemble failed with code {assemble_res.returncode}: {assemble_res.stderr}"
                     )
 
-                return _finalize_tmp_pklz(merge_stats[-1] if merge_stats else None)
+                parsed_stats = assemble_stats[-1] if assemble_stats else None
+                if parsed_stats is not None and int(parsed_stats.get("total_hashes", 0)) <= 0:
+                    return _finalize_tmp_pklz(parsed_stats)
+                if not tmp_pklz.is_file():
+                    raise FingerprintBuilderError(
+                        f"audfprint assemble failed to create archive: {assemble_res.stderr}"
+                    )
+
+                return _finalize_tmp_pklz(parsed_stats)
             finally:
-                for path in (*part_lists, *part_dbs):
+                for path in (*part_lists, *part_bundles):
                     path.unlink(missing_ok=True)
                 if tmp_pklz.exists():
                     tmp_pklz.unlink(missing_ok=True)
@@ -889,6 +934,8 @@ class FingerprintBuilderService:
                 elif in_memory_ht is not None:
                     stats = self.inspect_hashtable(
                         in_memory_ht, final_path, compute_sha256=True)
+                    # Release in-memory HashTable before SQLite/UI callbacks run
+                    in_memory_ht = None
                 else:
                     stats = self.inspect_pklz(final_path, compute_sha256=True)
                 catalog_entry = self.register_in_catalog(

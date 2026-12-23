@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import builtins
+import gc
 import io
 import json
+import pickle
+import struct
 import sys
+import weakref
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -995,6 +1000,552 @@ class TestCompactSinglePrecisionStftAndPeaks:
         peaks_f64 = analyzer.find_peaks(sig_f64, 11025)
         assert len(peaks_f64) > 0
         assert peaks_f64 == peaks_f32
+
+
+class TestAudfprintMergeMemoryRelease:
+    """Verify do_cmd('merge'/'newmerge') releases each hash_tab2 before loading the next."""
+
+    @staticmethod
+    def _save_part_pklz(
+        hash_table_mod: object,
+        path: Path,
+        track_name: str,
+        *,
+        samplerate: int = 11025,
+        hash_seed: int = 10,
+    ) -> None:
+        ht = hash_table_mod.HashTable(hashbits=8, depth=8, maxtime=1024)
+        ht.params["samplerate"] = samplerate
+        hashes = np.array(
+            [[10 + hash_seed, 20 + hash_seed], [30 + hash_seed, 40 + hash_seed]],
+            dtype=np.int32,
+        )
+        ht.store(track_name, hashes)
+        ht.save(str(path), compresslevel=0)
+
+    @pytest.mark.parametrize("cmd", ["merge", "newmerge"])
+    def test_do_cmd_merge_releases_each_part_table_before_loading_next(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        cmd: str,
+    ) -> None:
+        audfprint, _, _, _, hash_table = _import_audfprint_modules()
+        part_paths = [tmp_path / f"part{i}.pklz" for i in range(1, 4)]
+        for idx, part_path in enumerate(part_paths, start=1):
+            self._save_part_pklz(
+                hash_table,
+                part_path,
+                f"track_{idx}.mp3",
+                samplerate=11025,
+                hash_seed=idx * 5,
+            )
+
+        dest_ht = hash_table.HashTable(hashbits=8, depth=8, maxtime=1024)
+        if cmd == "merge":
+            dest_ht.params["samplerate"] = 11025
+
+        all_refs: list[weakref.ReferenceType[object]] = [weakref.ref(dest_ht)]
+        part_refs: list[weakref.ReferenceType[object]] = []
+        concurrent_counts: list[int] = []
+        real_init = hash_table.HashTable.__init__
+
+        def spy_init(self_ht, *args, **kwargs):
+            gc.collect()
+            # Previous part table must already be released before the next one is loaded
+            assert all(ref() is None for ref in part_refs), (
+                "Previous hash_tab2 was still alive when loading the next part"
+            )
+            real_init(self_ht, *args, **kwargs)
+            ref = weakref.ref(self_ht)
+            part_refs.append(ref)
+            all_refs.append(ref)
+            gc.collect()
+            concurrent_counts.append(sum(1 for r in all_refs if r() is not None))
+
+        monkeypatch.setattr(hash_table.HashTable, "__init__", spy_init)
+        audfprint.do_cmd(
+            cmd,
+            None,
+            dest_ht,
+            [str(p) for p in part_paths],
+            None,
+            ".",
+            "hashes",
+            lambda _msgs: None,
+        )
+
+        gc.collect()
+        assert len(part_refs) == 3
+        assert max(concurrent_counts) <= 2
+        assert all(ref() is None for ref in part_refs)
+        assert dest_ht.params["samplerate"] == 11025
+        assert dest_ht.names == ["track_1.mp3", "track_2.mp3", "track_3.mp3"]
+
+    @pytest.mark.parametrize("cmd", ["merge", "newmerge"])
+    def test_do_cmd_merge_releases_part_table_on_samplerate_mismatch_error(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        cmd: str,
+    ) -> None:
+        audfprint, _, _, _, hash_table = _import_audfprint_modules()
+        part1 = tmp_path / "part1.pklz"
+        part2_bad_sr = tmp_path / "part2_bad_sr.pklz"
+        self._save_part_pklz(hash_table, part1, "track_1.mp3", samplerate=11025, hash_seed=5)
+        self._save_part_pklz(
+            hash_table, part2_bad_sr, "track_2.mp3", samplerate=22050, hash_seed=15
+        )
+
+        dest_ht = hash_table.HashTable(hashbits=8, depth=8, maxtime=1024)
+        if cmd == "merge":
+            dest_ht.params["samplerate"] = 11025
+
+        part_refs: list[weakref.ReferenceType[object]] = []
+        real_init = hash_table.HashTable.__init__
+
+        def spy_init(self_ht, *args, **kwargs):
+            real_init(self_ht, *args, **kwargs)
+            part_refs.append(weakref.ref(self_ht))
+
+        monkeypatch.setattr(hash_table.HashTable, "__init__", spy_init)
+        with pytest.raises(AssertionError) as exc_info:
+            audfprint.do_cmd(
+                cmd,
+                None,
+                dest_ht,
+                [str(part1), str(part2_bad_sr)],
+                None,
+                ".",
+                "hashes",
+                lambda _msgs: None,
+            )
+
+        # Even while exc_info holds the traceback frame, finally: del hash_tab2
+        # must have cleared the local reference to the failing part table.
+        gc.collect()
+        assert exc_info.value is not None
+        assert len(part_refs) == 2
+        assert all(ref() is None for ref in part_refs)
+
+
+class TestAudfprintHashBundleExtractAndAssemble:
+    """Verify compact .afhb binary bundle extraction, k-way streaming assembly, and bounds checks."""
+
+    @staticmethod
+    def _build_valid_afhb_bytes(
+        records: list[tuple[int, str, np.ndarray]],
+    ) -> bytes:
+        chunks = [b"AFHB0001"]
+        for track_idx, track_name, hashes in records:
+            name_bytes = track_name.encode("utf-8")
+            hash_arr = np.ascontiguousarray(hashes, dtype="<i4")
+            assert hash_arr.ndim == 2 and hash_arr.shape[1] == 2
+            chunks.append(struct.pack("<III", track_idx, len(name_bytes), len(hash_arr)))
+            chunks.append(name_bytes)
+            chunks.append(hash_arr.tobytes())
+        return b"".join(chunks)
+
+    def test_extract_writes_compact_non_pickle_afhb_bundle_without_hashtable(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        audfprint, audfprint_analyze, _, _, hash_table = _import_audfprint_modules()
+        bundle_path = tmp_path / "part2.afhb"
+
+        win_track = r"C:\Users\demo\Music\track_a.mp3"
+        bad_track = "/tmp/music/unreadable.mp3"
+        posix_track = "/tmp/music/track_b.wav"
+
+        expected_hashes = {
+            win_track: np.array([[10, 100], [20, 200], [30, 300]], dtype=np.int32),
+            bad_track: [],
+            posix_track: np.array([[40, 400], [50, 500]], dtype=np.int32),
+        }
+
+        def _fake_wavfile2hashes(self_analyzer, filename):
+            hashes = expected_hashes[filename]
+            self_analyzer.soundfilecount += 1
+            if len(hashes) > 0:
+                self_analyzer.soundfiledur = 2.0
+                self_analyzer.soundfiletotaldur += 2.0
+            else:
+                self_analyzer.soundfiledur = 0.0
+            return hashes
+
+        ht_init_calls = 0
+
+        def _forbid_ht_init(*args, **kwargs):
+            nonlocal ht_init_calls
+            ht_init_calls += 1
+            raise AssertionError("extract must never instantiate HashTable")
+
+        monkeypatch.setattr(hash_table.HashTable, "__init__", _forbid_ht_init)
+        monkeypatch.setattr(audfprint_analyze.Analyzer, "wavfile2hashes", _fake_wavfile2hashes)
+
+        audfprint.main(
+            [
+                "audfprint.py",
+                "extract",
+                "-C",
+                "--ncores",
+                "2",
+                "--index-offset",
+                "1",
+                "--index-stride",
+                "3",
+                "--dbase",
+                str(bundle_path),
+                win_track,
+                bad_track,
+                posix_track,
+            ]
+        )
+
+        out = capsys.readouterr().out
+        assert ht_init_calls == 0
+        assert f"ingesting #0: {win_track} ..." in out
+        assert f"ingesting #1: {bad_track} ..." in out
+        assert f"ingesting #2: {posix_track} ..." in out
+        assert "ASTERISMO_PKLZ_STATS" not in out
+        assert bundle_path.is_file()
+
+        raw = bundle_path.read_bytes()
+        assert raw[:8] == b"AFHB0001"
+        offset = 8
+        parsed_records: list[tuple[int, str, np.ndarray]] = []
+        while offset < len(raw):
+            track_idx, name_len, num_hashes = struct.unpack_from("<III", raw, offset)
+            offset += 12
+            name = raw[offset : offset + name_len].decode("utf-8")
+            offset += name_len
+            hash_bytes_len = num_hashes * 8
+            hashes = np.frombuffer(
+                raw[offset : offset + hash_bytes_len], dtype="<i4"
+            ).reshape((num_hashes, 2))
+            offset += hash_bytes_len
+            parsed_records.append((track_idx, name, hashes.copy()))
+
+        assert offset == len(raw)
+        assert len(parsed_records) == 2
+        # Unreadable track at local ix=1 is omitted; track indices follow offset + ix * stride
+        assert parsed_records[0][0] == 1
+        assert parsed_records[0][1] == win_track
+        assert np.array_equal(parsed_records[0][2], expected_hashes[win_track])
+        assert parsed_records[1][0] == 7
+        assert parsed_records[1][1] == posix_track
+        assert np.array_equal(parsed_records[1][2], expected_hashes[posix_track])
+
+    def test_extract_all_unreadable_under_continue_on_error_writes_empty_bundle_without_zero_division(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        audfprint, _, _, audio_read, hash_table = _import_audfprint_modules()
+        bundle_path = tmp_path / "empty_part.afhb"
+        bad1 = tmp_path / "bad1.mp3"
+        bad2 = tmp_path / "bad2.mp3"
+        bad1.write_bytes(b"NOT_AUDIO")
+        bad2.write_bytes(b"NOT_AUDIO")
+
+        def _forbid_ht_init(*args, **kwargs):
+            raise AssertionError("extract must never instantiate HashTable")
+
+        monkeypatch.setattr(hash_table.HashTable, "__init__", _forbid_ht_init)
+
+        with patch.object(audio_read.subprocess, "Popen", side_effect=_failing_popen):
+            audfprint.main(
+                [
+                    "audfprint.py",
+                    "extract",
+                    "-C",
+                    "--dbase",
+                    str(bundle_path),
+                    str(bad1),
+                    str(bad2),
+                ]
+            )
+
+        out = capsys.readouterr().out
+        assert f"ingesting #0: {bad1} ..." in out
+        assert f"ingesting #1: {bad2} ..." in out
+        assert "0.0 hashes/sec" in out
+        assert bundle_path.is_file()
+        assert bundle_path.read_bytes() == b"AFHB0001"
+
+    def test_assemble_streams_round_robin_bundles_in_deterministic_order_with_single_hashtable(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        audfprint, _, _, _, hash_table = _import_audfprint_modules()
+
+        # 6 tracks distributed round-robin across 3 bundles + 1 empty bundle.
+        # Tracks 0 and 3 share the same basename in different Windows/POSIX directories.
+        t0 = r"C:\Music\AlbumA\shared.mp3"
+        t1 = "/mnt/audio/track_1.wav"
+        t2 = r"D:\Library\track_2.flac"
+        t3 = "/mnt/audio/AlbumB/shared.mp3"
+        t4 = "/mnt/audio/track_4.mp3"
+        t5 = r"C:\Music\track_5.wav"
+
+        h0 = np.array([[10, 11], [20, 12]], dtype=np.int32)
+        h1 = np.array([[15, 21]], dtype=np.int32)
+        h2 = np.array([[25, 31], [35, 32], [45, 33]], dtype=np.int32)
+        h3 = np.array([[50, 41], [60, 42]], dtype=np.int32)
+        h4 = np.array([[70, 51]], dtype=np.int32)
+        h5 = np.array([[80, 61], [90, 62]], dtype=np.int32)
+
+        b0 = tmp_path / "part1.afhb"
+        b1 = tmp_path / "part2.afhb"
+        b2 = tmp_path / "part3.afhb"
+        b_empty = tmp_path / "part4.afhb"
+        b0.write_bytes(self._build_valid_afhb_bytes([(0, t0, h0), (3, t3, h3)]))
+        b1.write_bytes(self._build_valid_afhb_bytes([(1, t1, h1), (4, t4, h4)]))
+        b2.write_bytes(self._build_valid_afhb_bytes([(2, t2, h2), (5, t5, h5)]))
+        b_empty.write_bytes(b"AFHB0001")
+
+        out_pklz = tmp_path / "assembled.pklz"
+
+        ht_init_count = 0
+        real_init = hash_table.HashTable.__init__
+
+        def _spy_init(self_ht, *args, **kwargs):
+            nonlocal ht_init_count
+            ht_init_count += 1
+            return real_init(self_ht, *args, **kwargs)
+
+        save_calls: list[dict[str, object]] = []
+        real_save = hash_table.HashTable.save
+
+        def _spy_save(self_ht, name, params=None, file_object=None, compresslevel=2):
+            save_calls.append({"name": name, "compresslevel": compresslevel})
+            return real_save(
+                self_ht,
+                name,
+                params=params,
+                file_object=file_object,
+                compresslevel=compresslevel,
+            )
+
+        def _forbid_pickle_load(*args, **kwargs):
+            raise AssertionError("assemble must not invoke pickle.load/loads")
+
+        monkeypatch.setattr(hash_table.HashTable, "__init__", _spy_init)
+        monkeypatch.setattr(hash_table.HashTable, "save", _spy_save)
+        monkeypatch.setattr(pickle, "load", _forbid_pickle_load)
+        monkeypatch.setattr(pickle, "loads", _forbid_pickle_load)
+
+        audfprint.main(
+            [
+                "audfprint.py",
+                "assemble",
+                "--ncores",
+                "2",
+                "--hashbits",
+                "8",
+                "--bucketsize",
+                "8",
+                "--maxtime",
+                "1024",
+                "--samplerate",
+                "11025",
+                "--compress-level",
+                "2",
+                "--basename-only",
+                "--dbase",
+                str(out_pklz),
+                str(b0),
+                str(b1),
+                str(b2),
+                str(b_empty),
+            ]
+        )
+
+        out = capsys.readouterr().out
+        assert ht_init_count == 1
+        assert len(save_calls) == 1
+        assert save_calls[0]["compresslevel"] == 2
+        assert out_pklz.is_file()
+        assert out_pklz.read_bytes()[:2] == b"\x1f\x8b"
+
+        stats_lines = [
+            line for line in out.splitlines() if line.startswith("ASTERISMO_PKLZ_STATS ")
+        ]
+        assert len(stats_lines) == 1
+        stats = json.loads(stats_lines[0].split(" ", 1)[1])
+        expected_names = [
+            "shared.mp3",
+            "track_1.wav",
+            "track_2.flac",
+            "shared.mp3",
+            "track_4.mp3",
+            "track_5.wav",
+        ]
+        expected_total_hashes = len(h0) + len(h1) + len(h2) + len(h3) + len(h4) + len(h5)
+        assert stats["track_count"] == 6
+        assert stats["total_hashes"] == expected_total_hashes
+        assert stats["stored_hashes"] == expected_total_hashes
+        assert stats["sample_rate"] == 11025
+        assert stats["hashbits"] == 8
+        assert stats["bucketsize"] == 8
+        assert stats["maxtime"] == 1024
+        assert stats["track_names"] == expected_names
+
+        # Verify written .pklz directly (restore pickle.load first)
+        monkeypatch.undo()
+        loaded = hash_table.HashTable(str(out_pklz))
+        assert loaded.names == expected_names
+        assert loaded.params["samplerate"] == 11025
+        assert int(np.sum(loaded.counts)) == expected_total_hashes
+
+    def test_assemble_all_empty_bundles_emits_zero_hash_stats_without_hashtable_or_pklz(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        audfprint, _, _, _, hash_table = _import_audfprint_modules()
+        e0 = tmp_path / "empty0.afhb"
+        e1 = tmp_path / "empty1.afhb"
+        e0.write_bytes(b"AFHB0001")
+        e1.write_bytes(b"AFHB0001")
+        out_pklz = tmp_path / "should_not_exist.pklz"
+
+        def _forbid_ht_init(*args, **kwargs):
+            raise AssertionError("assemble must skip HashTable allocation on all-empty bundles")
+
+        monkeypatch.setattr(hash_table.HashTable, "__init__", _forbid_ht_init)
+
+        audfprint.main(
+            [
+                "audfprint.py",
+                "assemble",
+                "--hashbits",
+                "8",
+                "--bucketsize",
+                "8",
+                "--maxtime",
+                "1024",
+                "--samplerate",
+                "11025",
+                "--compress-level",
+                "2",
+                "--basename-only",
+                "--dbase",
+                str(out_pklz),
+                str(e0),
+                str(e1),
+            ]
+        )
+
+        out = capsys.readouterr().out
+        assert not out_pklz.exists()
+        stats_lines = [
+            line for line in out.splitlines() if line.startswith("ASTERISMO_PKLZ_STATS ")
+        ]
+        assert len(stats_lines) == 1
+        stats = json.loads(stats_lines[0].split(" ", 1)[1])
+        assert stats == {
+            "track_count": 0,
+            "total_hashes": 0,
+            "stored_hashes": 0,
+            "sample_rate": 11025,
+            "hashbits": 8,
+            "bucketsize": 8,
+            "maxtime": 1024,
+            "track_names": [],
+        }
+
+    @pytest.mark.parametrize(
+        "corrupt_payload",
+        [
+            pytest.param(b"BADMAGIC", id="invalid_magic"),
+            pytest.param(b"AFHB", id="short_magic"),
+            pytest.param(b"AFHB0001\x00\x01\x02\x03\x04", id="truncated_record_header"),
+            pytest.param(
+                b"AFHB0001" + struct.pack("<III", 0, 5, 0) + b"a.mp3",
+                id="zero_num_hashes",
+            ),
+            pytest.param(
+                b"AFHB0001" + struct.pack("<III", 0, 20, 1) + b"short",
+                id="truncated_name_payload",
+            ),
+            pytest.param(
+                b"AFHB0001" + struct.pack("<III", 0, 5, 4) + b"a.mp3" + (b"\x00" * 8),
+                id="truncated_hash_payload",
+            ),
+            pytest.param(
+                b"AFHB0001" + struct.pack("<III", 0, 65537, 1) + (b"x" * 16),
+                id="oversized_name_len",
+            ),
+            pytest.param(
+                b"AFHB0001" + struct.pack("<III", 0, 5, 0x3FFFFFFF) + b"a.mp3",
+                id="oversized_num_hashes",
+            ),
+        ],
+    )
+    def test_assemble_rejects_corrupt_truncated_or_oversized_bundles_and_closes_handles(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        corrupt_payload: bytes,
+    ) -> None:
+        audfprint, _, _, _, _ = _import_audfprint_modules()
+        valid_bundle = tmp_path / "valid.afhb"
+        corrupt_bundle = tmp_path / "corrupt.afhb"
+        out_pklz = tmp_path / "out.pklz"
+
+        valid_bundle.write_bytes(
+            self._build_valid_afhb_bytes(
+                [(0, "/music/ok.mp3", np.array([[10, 20]], dtype=np.int32))]
+            )
+        )
+        corrupt_bundle.write_bytes(corrupt_payload)
+
+        opened_bundle_handles: list[object] = []
+        real_open = builtins.open
+
+        def _tracking_open(file, *args, **kwargs):
+            fh = real_open(file, *args, **kwargs)
+            if str(file).endswith(".afhb"):
+                opened_bundle_handles.append(fh)
+            return fh
+
+        def _forbid_pickle_load(*args, **kwargs):
+            raise AssertionError("assemble must never invoke pickle.load/loads")
+
+        monkeypatch.setattr(builtins, "open", _tracking_open)
+        monkeypatch.setattr(pickle, "load", _forbid_pickle_load)
+        monkeypatch.setattr(pickle, "loads", _forbid_pickle_load)
+
+        with pytest.raises(ValueError):
+            audfprint.main(
+                [
+                    "audfprint.py",
+                    "assemble",
+                    "--hashbits",
+                    "8",
+                    "--bucketsize",
+                    "8",
+                    "--maxtime",
+                    "1024",
+                    "--dbase",
+                    str(out_pklz),
+                    str(valid_bundle),
+                    str(corrupt_bundle),
+                ]
+            )
+
+        assert not out_pklz.exists()
+        assert len(opened_bundle_handles) >= 1
+        assert all(fh.closed for fh in opened_bundle_handles)
+
+
 
 
 
