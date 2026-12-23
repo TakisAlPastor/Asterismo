@@ -589,3 +589,63 @@ def test_catalog_sync_worker_emits_entry_indexed_for_new_and_updated_only(
     run_worker_in_qthread(probe_worker)
     qapp.processEvents()
     assert probe_entries == []
+
+
+def test_catalog_track_loader_worker_forwards_cancel_event_and_supports_legacy_stub(
+    qapp: QApplication,
+    tmp_path: Path,
+) -> None:
+    """CatalogTrackLoaderWorker forwards cancel_event when accepted, handles cancel cleanly, and preserves legacy stubs."""
+    import threading
+    from src.core.fingerprinter.catalog_service import CatalogServiceCancelledError
+
+    db_file = tmp_path / "pack-1.pklz"
+
+    # 1. Legacy stub without cancel_event parameter still succeeds without TypeError
+    class _LegacyTrackService:
+        def get_database_track_names(self, file_path: Path) -> list[str]:
+            return [f"track_from_{file_path.name}"]
+
+    legacy_worker = CatalogTrackLoaderWorker(
+        catalog_service=_LegacyTrackService(),  # type: ignore[arg-type]
+        request_id=11,
+        file_path=db_file,
+    )
+    loaded: list[tuple[int, list[str]]] = []
+    errors: list[tuple[int, str]] = []
+    legacy_worker.tracks_loaded.connect(lambda req_id, names: loaded.append((req_id, names)))
+    legacy_worker.error_occurred.connect(lambda req_id, msg: errors.append((req_id, msg)))
+    legacy_worker.run()
+    assert loaded == [(11, ["track_from_pack-1.pklz"])]
+    assert errors == []
+
+    # 2. Modern service accepting cancel_event receives worker's cancel_event; cancel emits no error
+    received_events: list[threading.Event | None] = []
+
+    class _CancelAwareTrackService:
+        def get_database_track_names(
+            self,
+            file_path: Path,
+            cancel_event: threading.Event | None = None,
+        ) -> list[str]:
+            received_events.append(cancel_event)
+            raise CatalogServiceCancelledError("cancelled while waiting for heavy slot")
+
+    cancel_worker = CatalogTrackLoaderWorker(
+        catalog_service=_CancelAwareTrackService(),  # type: ignore[arg-type]
+        request_id=12,
+        file_path=db_file,
+    )
+    cancel_loaded: list[tuple[int, list[str]]] = []
+    cancel_errors: list[tuple[int, str]] = []
+    cancel_finished: list[bool] = []
+    cancel_worker.tracks_loaded.connect(lambda req_id, names: cancel_loaded.append((req_id, names)))
+    cancel_worker.error_occurred.connect(lambda req_id, msg: cancel_errors.append((req_id, msg)))
+    cancel_worker.finished.connect(lambda: cancel_finished.append(True))
+    cancel_worker.run()
+
+    assert len(received_events) == 1
+    assert isinstance(received_events[0], threading.Event)
+    assert cancel_loaded == []
+    assert cancel_errors == []
+    assert cancel_finished == [True]

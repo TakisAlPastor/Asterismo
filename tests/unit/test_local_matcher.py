@@ -1405,3 +1405,172 @@ def test_batch_match_end_to_end_real_pklz_bounded_gzip_o_d_loading_and_match_sem
     assert persisted2 is not None and persisted2.status == ScanCandidateStatus.SCANNED
 
 
+def test_local_matcher_serializes_heavy_loads_via_shared_memory_coordinator(
+    memory_db: DatabaseManager,
+    tmp_path: Path,
+) -> None:
+    """Concurrent LocalMatcherService and FingerprintBuilderService heavy loads never overlap."""
+    from src.core.fingerprinter.builder import FingerprintBuilderService
+    from src.core.fingerprinter.memory_coordinator import PklzMemoryCoordinator
+
+    coordinator = PklzMemoryCoordinator(poll_interval=0.01)
+    repo = CandidateRepository(memory_db)
+    matcher = LocalMatcherService(
+        candidate_repo=repo,
+        memory_coordinator=coordinator,
+    )
+    builder = FingerprintBuilderService(
+        runner=MagicMock(spec=SilentProcessRunner),
+        locator=MagicMock(spec=BinaryLocator),
+        memory_coordinator=coordinator,
+    )
+    assert matcher.memory_coordinator is coordinator
+
+    db_path = tmp_path / "shared_coord.pklz"
+    db_path.write_bytes(b"PKLZ")
+    audio_path = tmp_path / "track.mp3"
+    audio_path.write_bytes(b"AUDIO")
+    out_pklz = tmp_path / "built.pklz"
+
+    active_lock = threading.Lock()
+    active_count = 0
+    peak_active = 0
+    errors: list[BaseException] = []
+
+    def _make_ht(*args, **kwargs):
+        nonlocal active_count, peak_active
+        with active_lock:
+            active_count += 1
+            peak_active = max(peak_active, active_count)
+        try:
+            time.sleep(0.06)
+            ht = MagicMock()
+            ht.names = ["Song A"]
+            ht.counts = np.array([10], dtype=np.int32)
+            ht.depth = 4
+            ht.hashbits = 8
+            ht.maxtimebits = 10
+            ht.params = {"samplerate": 11025}
+            ht.save.side_effect = lambda p: Path(p).write_bytes(b"SAVED")
+            return ht
+        finally:
+            with active_lock:
+                active_count -= 1
+
+    def _run_matcher() -> None:
+        try:
+            matcher.match_hashes_against_database(
+                query_hashes=np.array([[10, 100]], dtype=np.int32),
+                database_path=db_path,
+            )
+        except BaseException as exc:
+            errors.append(exc)
+
+    def _run_builder() -> None:
+        try:
+            builder.build_batch_inprocess(
+                audio_files=[audio_path],
+                output_pklz=out_pklz,
+                worker_count=1,
+            )
+        except BaseException as exc:
+            errors.append(exc)
+
+    with (
+        patch("hash_table.HashTable", side_effect=_make_ht),
+        patch("audfprint_analyze.Analyzer") as mock_analyzer_cls,
+        patch("audfprint_match.Matcher") as mock_matcher_cls,
+    ):
+        mock_analyzer = MagicMock()
+        mock_analyzer.n_hop = 256
+        mock_analyzer.target_sr = 11025
+        mock_analyzer.ingest.return_value = (10.0, 20)
+        mock_analyzer_cls.return_value = mock_analyzer
+
+        mock_matcher = MagicMock()
+        mock_matcher.match_hashes.return_value = np.empty((0, 7))
+        mock_matcher_cls.return_value = mock_matcher
+
+        t1 = threading.Thread(target=_run_matcher)
+        t2 = threading.Thread(target=_run_builder)
+        t1.start()
+        t2.start()
+        t1.join(timeout=5.0)
+        t2.join(timeout=5.0)
+
+    assert errors == []
+    assert peak_active == 1
+    assert coordinator.active_holders == 0
+
+
+def test_local_matcher_translates_heavy_load_cancellation(
+    memory_db: DatabaseManager,
+    tmp_path: Path,
+) -> None:
+    """Waiting match_hashes_against_database and match_batch_against_databases raise LocalMatcherCancelledError."""
+    from src.core.fingerprinter.memory_coordinator import PklzMemoryCoordinator
+
+    coordinator = PklzMemoryCoordinator(poll_interval=0.01)
+    repo = CandidateRepository(memory_db)
+    matcher = LocalMatcherService(
+        candidate_repo=repo,
+        memory_coordinator=coordinator,
+    )
+
+    db_path = tmp_path / "blocked.pklz"
+    db_path.write_bytes(b"PKLZ")
+    query_hashes = np.array([[10, 100]], dtype=np.int32)
+
+    slot_held = threading.Event()
+    release_slot = threading.Event()
+
+    def _hold_slot() -> None:
+        with coordinator.acquire_heavy_load(owner="builder_holder"):
+            slot_held.set()
+            release_slot.wait(timeout=5.0)
+
+    holder = threading.Thread(target=_hold_slot, daemon=True)
+    holder.start()
+    assert slot_held.wait(timeout=2.0)
+
+    try:
+        # 1. Single-DB matching translates HeavyLoadCancelledError
+        cancel_single = threading.Event()
+        timer1 = threading.Timer(0.05, cancel_single.set)
+        timer1.start()
+        try:
+            with pytest.raises(LocalMatcherCancelledError):
+                matcher.match_hashes_against_database(
+                    query_hashes=query_hashes,
+                    database_path=db_path,
+                    cancel_event=cancel_single,
+                )
+        finally:
+            timer1.cancel()
+
+        # 2. Batch matching translates HeavyLoadCancelledError without swallowing as corrupt DB
+        cancel_batch = threading.Event()
+        timer2 = threading.Timer(0.05, cancel_batch.set)
+        timer2.start()
+        try:
+            with pytest.raises(LocalMatcherCancelledError):
+                matcher.match_batch_against_databases(
+                    query_items=[
+                        BatchQueryItem(
+                            item_key="0",
+                            candidate_key="0",
+                            candidate_id=1,
+                            query_hashes=query_hashes,
+                        )
+                    ],
+                    target_databases=[db_path],
+                    cancel_event=cancel_batch,
+                )
+        finally:
+            timer2.cancel()
+    finally:
+        release_slot.set()
+        holder.join(timeout=2.0)
+
+
+

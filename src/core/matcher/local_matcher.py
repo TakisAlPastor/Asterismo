@@ -35,6 +35,11 @@ from src.core.config.models import (
 )
 from src.core.database.candidate_repository import CandidateRepository
 from src.core.fingerprinter.builder import ensure_audfprint_importable
+from src.core.fingerprinter.memory_coordinator import (
+    HeavyLoadCancelledError,
+    PklzMemoryCoordinator,
+    get_default_pklz_memory_coordinator,
+)
 from src.core.matcher.progress import ScanProgressTracker
 from src.core.process.binary_locator import BinaryLocator
 from src.core.process.env_utils import prepend_path_dir
@@ -71,12 +76,21 @@ class LocalMatcherService:
         candidate_repo: CandidateRepository,
         locator: BinaryLocator | None = None,
         runner: SilentProcessRunner | None = None,
+        memory_coordinator: PklzMemoryCoordinator | None = None,
     ) -> None:
         self._repo = candidate_repo
         self._locator = locator or BinaryLocator()
         self._runner = runner or SilentProcessRunner()
+        self._memory_coordinator = (
+            memory_coordinator or get_default_pklz_memory_coordinator()
+        )
         self._env_lock = threading.Lock()
         self._ensure_environment()
+
+    @property
+    def memory_coordinator(self) -> PklzMemoryCoordinator:
+        """Shared coordinator serializing heavy full-table .pklz loads."""
+        return self._memory_coordinator
 
     @property
     def runner(self) -> SilentProcessRunner:
@@ -349,8 +363,12 @@ class LocalMatcherService:
         candidate_id: int | None = None,
         min_aligned_hashes: int = LOCAL_MATCH_MIN_HASH_THRESHOLD,
         density: float = AUDFPRINT_DEFAULT_DENSITY,
+        cancel_event: threading.Event | None = None,
     ) -> list[ScanMatchRecord]:
         """Query in-memory hashes against a single .pklz hash table and return matching hits."""
+        if cancel_event is not None and cancel_event.is_set():
+            raise LocalMatcherCancelledError("Scan cancelled by user.")
+
         import audfprint_analyze  # type: ignore[import-not-found]
         import hash_table  # type: ignore[import-not-found]
 
@@ -362,25 +380,34 @@ class LocalMatcherService:
         if len(query_hashes) == 0:
             return []
 
-        ht = None
         try:
-            ht = hash_table.HashTable(str(resolved_db))
-            analyzer = audfprint_analyze.Analyzer(density=density)
-            hop_time = analyzer.n_hop / float(analyzer.target_sr)
-            return self._match_hashes_against_loaded_table(
-                query_hashes=query_hashes,
-                ht=ht,
-                db_name=resolved_db.name,
-                candidate_id=candidate_id,
-                min_aligned_hashes=min_aligned_hashes,
-                hop_time=hop_time,
-            )
+            with self._memory_coordinator.acquire_heavy_load(
+                cancel_event=cancel_event,
+                owner="matcher.match_hashes_against_database",
+            ):
+                ht = None
+                try:
+                    ht = hash_table.HashTable(str(resolved_db))
+                    analyzer = audfprint_analyze.Analyzer(density=density)
+                    hop_time = analyzer.n_hop / float(analyzer.target_sr)
+                    return self._match_hashes_against_loaded_table(
+                        query_hashes=query_hashes,
+                        ht=ht,
+                        db_name=resolved_db.name,
+                        candidate_id=candidate_id,
+                        min_aligned_hashes=min_aligned_hashes,
+                        hop_time=hop_time,
+                    )
+                finally:
+                    del ht
+        except HeavyLoadCancelledError as exc:
+            raise LocalMatcherCancelledError(str(exc)) from exc
+        except LocalMatcherCancelledError:
+            raise
         except Exception as exc:
             raise LocalMatcherError(
                 f"Matching failed against {database_path.name}: {exc}"
             ) from exc
-        finally:
-            del ht
 
     def match_batch_against_databases(
         self,
@@ -446,35 +473,45 @@ class LocalMatcherService:
                     on_database_completed(db_index, total_dbs, db_path)
                 continue
 
-            ht = None
+            db_hits_by_item: dict[str, list[ScanMatchRecord]] | None = None
             try:
-                ht = hash_table.HashTable(str(resolved_db))
-                db_hits_by_item: dict[str, list[ScanMatchRecord]] = {}
+                with self._memory_coordinator.acquire_heavy_load(
+                    cancel_event=cancel_event,
+                    owner="matcher.match_batch_against_databases",
+                ):
+                    ht = None
+                    try:
+                        ht = hash_table.HashTable(str(resolved_db))
+                        db_hits_by_item = {}
 
-                for item in active_items:
-                    if cancel_event is not None and cancel_event.is_set():
-                        raise LocalMatcherCancelledError("Batch scan cancelled by user.")
-                    if item.candidate_key in early_stopped_candidates:
-                        continue
+                        for item in active_items:
+                            if cancel_event is not None and cancel_event.is_set():
+                                raise LocalMatcherCancelledError("Batch scan cancelled by user.")
+                            if item.candidate_key in early_stopped_candidates:
+                                continue
 
-                    item_hits = self._match_hashes_against_loaded_table(
-                        query_hashes=item.query_hashes,
-                        ht=ht,
-                        db_name=resolved_db.name,
-                        candidate_id=item.candidate_id,
-                        min_aligned_hashes=opts.min_aligned_hashes,
-                        hop_time=hop_time,
-                    )
-                    if item_hits:
-                        results_by_item[item.item_key].extend(item_hits)
-                        db_hits_by_item[item.item_key] = item_hits
-                        if opts.stop_on_first_match:
-                            top_hit = max(m.aligned_hashes for m in item_hits)
-                            if top_hit >= opts.early_stop_threshold:
-                                early_stopped_candidates.add(item.candidate_key)
+                            item_hits = self._match_hashes_against_loaded_table(
+                                query_hashes=item.query_hashes,
+                                ht=ht,
+                                db_name=resolved_db.name,
+                                candidate_id=item.candidate_id,
+                                min_aligned_hashes=opts.min_aligned_hashes,
+                                hop_time=hop_time,
+                            )
+                            if item_hits:
+                                results_by_item[item.item_key].extend(item_hits)
+                                db_hits_by_item[item.item_key] = item_hits
+                                if opts.stop_on_first_match:
+                                    top_hit = max(m.aligned_hashes for m in item_hits)
+                                    if top_hit >= opts.early_stop_threshold:
+                                        early_stopped_candidates.add(item.candidate_key)
+                    finally:
+                        del ht
 
-                if on_database_matched is not None:
+                if on_database_matched is not None and db_hits_by_item is not None:
                     on_database_matched(db_path, db_hits_by_item)
+            except HeavyLoadCancelledError as exc:
+                raise LocalMatcherCancelledError(str(exc)) from exc
             except LocalMatcherCancelledError:
                 raise
             except Exception as exc:
@@ -483,8 +520,6 @@ class LocalMatcherService:
                     db_path.name,
                     exc,
                 )
-            finally:
-                del ht
 
             if on_database_completed is not None:
                 on_database_completed(db_index, total_dbs, db_path)
@@ -592,7 +627,10 @@ class LocalMatcherService:
                     database_path=resolved_db,
                     candidate_id=candidate.id,
                     min_aligned_hashes=opts.min_aligned_hashes,
+                    cancel_event=cancel_event,
                 )
+            except LocalMatcherCancelledError:
+                raise
             except LocalMatcherError as err:
                 logger.warning("Error matching against %s: %s",
                                db_path.name, err)

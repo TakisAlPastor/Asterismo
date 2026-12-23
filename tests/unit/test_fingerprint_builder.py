@@ -1439,3 +1439,286 @@ def test_build_batches_invokes_on_batch_built_incrementally_after_catalog_regist
     assert cancelled_batches == [1]
     assert catalog_repo.get_by_path(output_dir_cancel / "cancel_multi-1.pklz") is not None
     assert catalog_repo.get_by_path(output_dir_cancel / "cancel_multi-2.pklz") is None
+
+
+# ==============================================================================
+# Lightweight Metadata Inspection & PklzMemoryCoordinator Integration Tests
+# ==============================================================================
+
+
+def _create_real_small_pklz(pklz_path: Path) -> None:
+    """Write a small valid .pklz archive using vendored HashTable."""
+    ensure_audfprint_importable()
+    import hash_table  # type: ignore[import-not-found]
+
+    ht = hash_table.HashTable(hashbits=8, depth=4, maxtime=1024)
+    ht.params["samplerate"] = 11025
+    ht.params["table"] = "keep_metadata_key"
+    ht.store("track_one.mp3", np.array([[10, 1], [20, 2], [30, 3]], dtype=np.int32))
+    ht.store("track_two.mp3", np.array([[15, 4], [25, 5]], dtype=np.int32))
+    ht.save(str(pklz_path))
+
+
+def test_inspect_pklz_uses_lightweight_metadata_without_hashtable_or_coordinator(
+    tmp_path: Path,
+) -> None:
+    """inspect_pklz routes through load_pkl_metadata without allocating HashTable or acquiring heavy slot."""
+    from src.core.fingerprinter.memory_coordinator import PklzMemoryCoordinator
+
+    pklz_path = tmp_path / "lightweight-1.pklz"
+    _create_real_small_pklz(pklz_path)
+
+    coordinator = PklzMemoryCoordinator(poll_interval=0.01)
+    service = FingerprintBuilderService(
+        runner=MagicMock(spec=SilentProcessRunner),
+        locator=MagicMock(spec=BinaryLocator),
+        memory_coordinator=coordinator,
+    )
+
+    slot_held = threading.Event()
+    release_slot = threading.Event()
+
+    def _hold_heavy_slot() -> None:
+        with coordinator.acquire_heavy_load(owner="test_blocker"):
+            slot_held.set()
+            release_slot.wait(timeout=5.0)
+
+    holder = threading.Thread(target=_hold_heavy_slot, daemon=True)
+    holder.start()
+    assert slot_held.wait(timeout=2.0)
+
+    try:
+        with (
+            patch(
+                "hash_table.HashTable.__init__",
+                side_effect=AssertionError("Full HashTable must not be instantiated"),
+            ),
+            patch(
+                "hash_table.HashTable.load_pkl",
+                side_effect=AssertionError("Full HashTable.load_pkl must not be called"),
+            ),
+        ):
+            stats = service.inspect_pklz(pklz_path, compute_sha256=True)
+    finally:
+        release_slot.set()
+        holder.join(timeout=2.0)
+
+    assert stats.file_path == pklz_path
+    assert stats.track_count == 2
+    assert stats.track_names == ("track_one.mp3", "track_two.mp3")
+    assert stats.total_hashes == 5
+    assert stats.stored_hashes == 5
+    assert stats.dropped_hashes == 0
+    assert stats.sample_rate == 11025
+    assert stats.hashbits == 8
+    assert stats.bucketsize == 4
+    assert stats.maxtime == 1024
+    assert stats.sha256_hash == compute_file_sha256(pklz_path)
+
+
+def test_inspect_pklz_fallback_uses_coordinator_and_cancels(tmp_path: Path) -> None:
+    """inspect_pklz falls back to coordinated HashTable for .mat or _MetadataFallbackRequired."""
+    ensure_audfprint_importable()
+    import hash_table  # type: ignore[import-not-found]
+    from src.core.fingerprinter.memory_coordinator import PklzMemoryCoordinator
+
+    pklz_path = tmp_path / "fallback-1.pklz"
+    _create_real_small_pklz(pklz_path)
+    mat_path = tmp_path / "legacy-1.mat"
+    mat_path.write_bytes(b"MAT_PLACEHOLDER")
+
+    coordinator = PklzMemoryCoordinator(poll_interval=0.01)
+    service = FingerprintBuilderService(
+        runner=MagicMock(spec=SilentProcessRunner),
+        locator=MagicMock(spec=BinaryLocator),
+        memory_coordinator=coordinator,
+    )
+
+    observed_active_holders: list[int] = []
+    real_load_pkl = hash_table.HashTable.load_pkl
+
+    def _tracking_load_pkl(self_ht, path: str, file_object=None):
+        observed_active_holders.append(coordinator.active_holders)
+        return real_load_pkl(self_ht, path, file_object=file_object)
+
+    def _tracking_load_matlab(self_ht, path: str):
+        observed_active_holders.append(coordinator.active_holders)
+        self_ht.names = ["mat_track.mp3"]
+        self_ht.counts = np.array([3], dtype=np.int32)
+        self_ht.depth = 4
+        self_ht.hashbits = 8
+        self_ht.maxtimebits = 10
+        self_ht.params = {"samplerate": 11025}
+
+    with (
+        patch(
+            "hash_table.load_pkl_metadata",
+            side_effect=hash_table._MetadataFallbackRequired("memo reuse"),
+        ),
+        patch.object(hash_table.HashTable, "load_pkl", _tracking_load_pkl),
+    ):
+        stats_fb = service.inspect_pklz(pklz_path, compute_sha256=False)
+
+    assert stats_fb.track_names == ("track_one.mp3", "track_two.mp3")
+    assert observed_active_holders == [1]
+    assert coordinator.active_holders == 0
+
+    with patch.object(hash_table.HashTable, "load_matlab", _tracking_load_matlab):
+        stats_mat = service.inspect_pklz(mat_path, compute_sha256=False)
+
+    assert stats_mat.track_names == ("mat_track.mp3",)
+    assert observed_active_holders == [1, 1]
+    assert coordinator.active_holders == 0
+
+    # Waiting fallback aborts with FingerprintBuilderCancelledError when coordinator is busy
+    slot_held = threading.Event()
+    release_slot = threading.Event()
+
+    def _hold_heavy_slot() -> None:
+        with coordinator.acquire_heavy_load(owner="test_blocker"):
+            slot_held.set()
+            release_slot.wait(timeout=5.0)
+
+    holder = threading.Thread(target=_hold_heavy_slot, daemon=True)
+    holder.start()
+    assert slot_held.wait(timeout=2.0)
+
+    cancel_ev = threading.Event()
+    timer = threading.Timer(0.05, cancel_ev.set)
+    timer.start()
+    try:
+        with patch(
+            "hash_table.load_pkl_metadata",
+            side_effect=hash_table._MetadataFallbackRequired("memo reuse"),
+        ):
+            with pytest.raises(FingerprintBuilderCancelledError):
+                service.inspect_pklz(
+                    pklz_path, compute_sha256=False, cancel_event=cancel_ev
+                )
+    finally:
+        timer.cancel()
+        release_slot.set()
+        holder.join(timeout=2.0)
+
+
+def test_inspect_pklz_propagates_security_rejection_without_fallback(
+    tmp_path: Path,
+) -> None:
+    """pickle.UnpicklingError during metadata inspection never falls back to HashTable."""
+    import pickle
+
+    pklz_path = tmp_path / "malicious-1.pklz"
+    pklz_path.write_bytes(b"FAKE")
+
+    service = FingerprintBuilderService(
+        runner=MagicMock(spec=SilentProcessRunner),
+        locator=MagicMock(spec=BinaryLocator),
+    )
+
+    with (
+        patch(
+            "hash_table.load_pkl_metadata",
+            side_effect=pickle.UnpicklingError("Forbidden global: os.system"),
+        ),
+        patch(
+            "hash_table.HashTable",
+            side_effect=AssertionError("Security rejection must never trigger fallback"),
+        ),
+    ):
+        with pytest.raises(FingerprintBuilderError, match="Forbidden global"):
+            service.inspect_pklz(pklz_path, compute_sha256=False)
+
+
+def test_builder_inprocess_and_multipart_coordination_and_extract_skip(
+    tmp_path: Path,
+) -> None:
+    """In-process build and subprocess assemble acquire coordinator, while multi-part extract skips it."""
+    from src.core.fingerprinter.memory_coordinator import PklzMemoryCoordinator
+
+    coordinator = PklzMemoryCoordinator(poll_interval=0.01)
+    runner = MagicMock(spec=SilentProcessRunner)
+    locator = MagicMock(spec=BinaryLocator)
+    locator.locate.return_value = None
+
+    service = FingerprintBuilderService(
+        runner=runner,
+        locator=locator,
+        memory_coordinator=coordinator,
+    )
+
+    audio_files = [tmp_path / f"song_{i}.mp3" for i in range(4)]
+    for f in audio_files:
+        f.write_bytes(b"AUDIO")
+
+    # 1. In-process build cancels cleanly when coordinator slot is held by another thread
+    slot_held = threading.Event()
+    release_slot = threading.Event()
+
+    def _hold_slot() -> None:
+        with coordinator.acquire_heavy_load(owner="scanner_holder"):
+            slot_held.set()
+            release_slot.wait(timeout=5.0)
+
+    holder = threading.Thread(target=_hold_slot, daemon=True)
+    holder.start()
+    assert slot_held.wait(timeout=2.0)
+
+    cancel_ev = threading.Event()
+    timer = threading.Timer(0.05, cancel_ev.set)
+    timer.start()
+    try:
+        with pytest.raises(FingerprintBuilderCancelledError):
+            service.build_batch_inprocess(
+                audio_files=[audio_files[0]],
+                output_pklz=tmp_path / "out_inproc.pklz",
+                worker_count=1,
+                cancel_event=cancel_ev,
+            )
+    finally:
+        timer.cancel()
+        release_slot.set()
+        holder.join(timeout=2.0)
+
+    # 2. Multi-part subprocess: extract runs without heavy slot; assemble acquires heavy slot
+    extract_active_counts: list[int] = []
+    assemble_active_counts: list[int] = []
+    out_pklz = tmp_path / "out_multi.pklz"
+    work_dir = tmp_path / "work_multi"
+
+    def _fake_run_streaming(cmd, **kwargs):
+        if "extract" in cmd:
+            extract_active_counts.append(coordinator.active_holders)
+            bundle_path = Path(cmd[cmd.index("--dbase") + 1])
+            bundle_path.write_bytes(b"BUNDLE")
+            return ProcessResult(command=cmd, returncode=0, stdout="", stderr="")
+        if "assemble" in cmd:
+            assemble_active_counts.append(coordinator.active_holders)
+            tmp_path_arg = Path(cmd[cmd.index("--dbase") + 1])
+            tmp_path_arg.write_bytes(b"PKLZ")
+            on_line = kwargs.get("on_stdout_line")
+            if on_line is not None:
+                payload = {
+                    "track_count": 4,
+                    "total_hashes": 100,
+                    "stored_hashes": 100,
+                    "track_names": [f.name for f in audio_files],
+                }
+                on_line(f"ASTERISMO_PKLZ_STATS {json.dumps(payload)}")
+            return ProcessResult(command=cmd, returncode=0, stdout="", stderr="")
+        raise AssertionError(f"Unexpected command: {cmd}")
+
+    runner.run_streaming.side_effect = _fake_run_streaming
+
+    final_path, unreadable, stats = service._build_batch_subprocess_with_stats(
+        audio_files=audio_files,
+        output_pklz=out_pklz,
+        work_dir=work_dir,
+        parts=2,
+        compute_sha256=False,
+    )
+    assert final_path == out_pklz
+    assert unreadable == []
+    assert stats.track_count == 4
+    assert extract_active_counts == [0, 0]
+    assert assemble_active_counts == [1]
+    assert coordinator.active_holders == 0

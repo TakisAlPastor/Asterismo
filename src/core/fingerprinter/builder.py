@@ -51,6 +51,11 @@ from src.core.fingerprinter.audfprint_runtime import (
     build_audfprint_command,
     ensure_audfprint_importable,
 )
+from src.core.fingerprinter.memory_coordinator import (
+    HeavyLoadCancelledError,
+    PklzMemoryCoordinator,
+    get_default_pklz_memory_coordinator,
+)
 from src.core.process.binary_locator import BinaryLocator
 from src.core.process.env_utils import extract_crossplatform_filename, prepend_path_dir
 from src.core.process.runner import SilentProcessRunner
@@ -160,11 +165,20 @@ class FingerprintBuilderService:
         runner: SilentProcessRunner,
         locator: BinaryLocator,
         catalog_repo: CatalogRepository | None = None,
+        memory_coordinator: PklzMemoryCoordinator | None = None,
     ) -> None:
         self._runner = runner
         self._locator = locator
         self._catalog_repo = catalog_repo
+        self._memory_coordinator = (
+            memory_coordinator or get_default_pklz_memory_coordinator()
+        )
         ensure_audfprint_importable()
+
+    @property
+    def memory_coordinator(self) -> PklzMemoryCoordinator:
+        """Shared coordinator serializing heavy full-table .pklz operations."""
+        return self._memory_coordinator
 
     @staticmethod
     def _sanitize_hashtable_names(pklz_path: Path) -> int:
@@ -195,6 +209,7 @@ class FingerprintBuilderService:
         self,
         pklz_path: Path,
         compute_sha256: bool = True,
+        cancel_event: threading.Event | None = None,
     ) -> PklzInspectionStats:
         """Load a .pklz once, sanitize non-bare track names if needed, and return stats."""
         ensure_audfprint_importable()
@@ -204,25 +219,36 @@ class FingerprintBuilderService:
             raise FingerprintBuilderError(f"Database file not found: {pklz_path}")
 
         try:
-            ht = hash_table.HashTable(str(pklz_path))
-        except Exception as exc:
-            raise FingerprintBuilderError(
-                f"Failed loading {pklz_path.name}: {exc}"
-            ) from exc
+            with self._memory_coordinator.acquire_heavy_load(
+                cancel_event=cancel_event,
+                owner="builder.sanitize_and_inspect",
+            ):
+                ht = None
+                try:
+                    try:
+                        ht = hash_table.HashTable(str(pklz_path))
+                    except Exception as exc:
+                        raise FingerprintBuilderError(
+                            f"Failed loading {pklz_path.name}: {exc}"
+                        ) from exc
 
-        changed = False
-        for i in range(len(ht.names)):
-            if ht.names[i] is not None:
-                clean = extract_crossplatform_filename(str(ht.names[i]))
-                if clean != ht.names[i]:
-                    ht.names[i] = clean
-                    changed = True
-        if changed:
-            ht.save(str(pklz_path))
+                    changed = False
+                    for i in range(len(ht.names)):
+                        if ht.names[i] is not None:
+                            clean = extract_crossplatform_filename(str(ht.names[i]))
+                            if clean != ht.names[i]:
+                                ht.names[i] = clean
+                                changed = True
+                    if changed:
+                        ht.save(str(pklz_path))
 
-        return self.inspect_hashtable(
-            ht, file_path=pklz_path, compute_sha256=compute_sha256
-        )
+                    return self.inspect_hashtable(
+                        ht, file_path=pklz_path, compute_sha256=compute_sha256
+                    )
+                finally:
+                    del ht
+        except HeavyLoadCancelledError as exc:
+            raise FingerprintBuilderCancelledError(str(exc)) from exc
 
     @staticmethod
     def _parse_stats_marker_line(line: str) -> dict[str, Any] | None:
@@ -320,8 +346,62 @@ class FingerprintBuilderService:
             track_names=track_names,
         )
 
-    def inspect_pklz(self, pklz_path: Path, compute_sha256: bool = True) -> PklzInspectionStats:
+    @staticmethod
+    def _build_stats_from_metadata(
+        meta: Any,
+        file_path: Path,
+        compute_sha256: bool = True,
+    ) -> PklzInspectionStats:
+        """Construct PklzInspectionStats from lightweight HashTableMetadata."""
+        track_names = tuple(str(n) for n in meta.names if n is not None)
+        track_count = len(track_names)
+        total_hashes = int(meta.total_hashes)
+        stored_hashes = int(meta.stored_hashes)
+        dropped_hashes = max(0, int(meta.dropped_hashes))
+        dropped_pct = (
+            (100.0 * dropped_hashes / max(1, total_hashes))
+            if total_hashes > 0
+            else 0.0
+        )
+        sample_rate = int(
+            meta.params.get("samplerate", AUDFPRINT_DEFAULT_SAMPLERATE)
+        )
+        hashbits = int(meta.hashbits)
+        bucketsize = int(meta.depth)
+        maxtime = int(1 << int(meta.maxtimebits))
+        file_size = file_path.stat().st_size if file_path.exists() else 0
+        sha256 = (
+            compute_file_sha256(file_path)
+            if (compute_sha256 and file_path.exists())
+            else ""
+        )
+
+        return PklzInspectionStats(
+            file_path=file_path,
+            track_count=track_count,
+            total_hashes=total_hashes,
+            stored_hashes=stored_hashes,
+            dropped_hashes=dropped_hashes,
+            dropped_percent=dropped_pct,
+            sample_rate=sample_rate,
+            hashbits=hashbits,
+            bucketsize=bucketsize,
+            maxtime=maxtime,
+            file_size_bytes=file_size,
+            sha256_hash=sha256,
+            track_names=track_names,
+        )
+
+    def inspect_pklz(
+        self,
+        pklz_path: Path,
+        compute_sha256: bool = True,
+        cancel_event: threading.Event | None = None,
+    ) -> PklzInspectionStats:
         """Inspect and parse an existing .pklz file from disk into a PklzInspectionStats summary."""
+        if cancel_event is not None and cancel_event.is_set():
+            raise FingerprintBuilderCancelledError("Inspection cancelled by user.")
+
         ensure_audfprint_importable()
         import hash_table  # type: ignore[import-not-found]
 
@@ -329,13 +409,42 @@ class FingerprintBuilderService:
             raise FingerprintBuilderError(
                 f"Database file not found: {pklz_path}")
 
-        try:
-            ht = hash_table.HashTable(str(pklz_path))
-        except Exception as exc:
-            raise FingerprintBuilderError(
-                f"Failed loading {pklz_path.name}: {exc}") from exc
+        if pklz_path.suffix.lower() != ".mat":
+            try:
+                meta = hash_table.load_pkl_metadata(str(pklz_path))
+                return self._build_stats_from_metadata(
+                    meta, file_path=pklz_path, compute_sha256=compute_sha256
+                )
+            except hash_table._MetadataFallbackRequired as exc:
+                logger.debug(
+                    "Falling back to coordinated full load for %s: %s",
+                    pklz_path.name,
+                    exc,
+                )
+            except Exception as exc:
+                raise FingerprintBuilderError(
+                    f"Failed loading {pklz_path.name}: {exc}"
+                ) from exc
 
-        return self.inspect_hashtable(ht, file_path=pklz_path, compute_sha256=compute_sha256)
+        try:
+            with self._memory_coordinator.acquire_heavy_load(
+                cancel_event=cancel_event,
+                owner="builder.inspect_pklz_fallback",
+            ):
+                ht = None
+                try:
+                    ht = hash_table.HashTable(str(pklz_path))
+                    return self.inspect_hashtable(
+                        ht, file_path=pklz_path, compute_sha256=compute_sha256
+                    )
+                except Exception as exc:
+                    raise FingerprintBuilderError(
+                        f"Failed loading {pklz_path.name}: {exc}"
+                    ) from exc
+                finally:
+                    del ht
+        except HeavyLoadCancelledError as exc:
+            raise FingerprintBuilderCancelledError(str(exc)) from exc
 
     def register_in_catalog(
         self,
@@ -489,66 +598,95 @@ class FingerprintBuilderService:
                     )
 
                 # Allocate HashTable only after parallel extraction finishes with valid hashes
-                ht = hash_table.HashTable(
-                    hashbits=hashbits, depth=bucketsize, maxtime=maxtime
-                )
-                ht.params["samplerate"] = sample_rate
-
-                for idx, file_path in enumerate(audio_files):
-                    if cancel_event is not None and cancel_event.is_set():
-                        raise FingerprintBuilderCancelledError(
-                            "Fingerprinting cancelled before storing hashes."
+                try:
+                    with self._memory_coordinator.acquire_heavy_load(
+                        cancel_event=cancel_event,
+                        owner="builder.build_batch_inprocess",
+                    ):
+                        ht = hash_table.HashTable(
+                            hashbits=hashbits, depth=bucketsize, maxtime=maxtime
                         )
-                    hashes = extracted[idx]
-                    extracted[idx] = None
-                    if hashes is None or len(hashes) == 0:
-                        unreadable.append(file_path)
-                    else:
-                        ht.store(file_path.name, hashes)
-                    del hashes
-                del extracted
+                        ht.params["samplerate"] = sample_rate
+
+                        for idx, file_path in enumerate(audio_files):
+                            if cancel_event is not None and cancel_event.is_set():
+                                raise FingerprintBuilderCancelledError(
+                                    "Fingerprinting cancelled before storing hashes."
+                                )
+                            hashes = extracted[idx]
+                            extracted[idx] = None
+                            if hashes is None or len(hashes) == 0:
+                                unreadable.append(file_path)
+                            else:
+                                ht.store(file_path.name, hashes)
+                            del hashes
+                        del extracted
+
+                        if cancel_event is not None and cancel_event.is_set():
+                            raise FingerprintBuilderCancelledError(
+                                "Fingerprinting cancelled before saving.")
+
+                        total_hashes = int(np.sum(ht.counts))
+                        if total_hashes <= 0:
+                            raise FingerprintBuilderError(
+                                f"Compiled 0 acoustic hashes from {total_files} file(s) "
+                                f"({len(unreadable)} unreadable). Check that FFmpeg can decode the input audio."
+                            )
+
+                        ht.save(str(tmp_pklz))
+                        os.replace(tmp_pklz, output_pklz)
+                        return output_pklz, unreadable, ht
+                except HeavyLoadCancelledError as exc:
+                    raise FingerprintBuilderCancelledError(str(exc)) from exc
             else:
-                ht = hash_table.HashTable(
-                    hashbits=hashbits, depth=bucketsize, maxtime=maxtime
-                )
-                ht.params["samplerate"] = sample_rate
-                analyzer = _make_analyzer()
-                for idx, file_path in enumerate(audio_files):
-                    if cancel_event is not None and cancel_event.is_set():
-                        raise FingerprintBuilderCancelledError(
-                            f"Fingerprinting cancelled at #{idx}")
+                try:
+                    with self._memory_coordinator.acquire_heavy_load(
+                        cancel_event=cancel_event,
+                        owner="builder.build_batch_inprocess",
+                    ):
+                        ht = hash_table.HashTable(
+                            hashbits=hashbits, depth=bucketsize, maxtime=maxtime
+                        )
+                        ht.params["samplerate"] = sample_rate
+                        analyzer = _make_analyzer()
+                        for idx, file_path in enumerate(audio_files):
+                            if cancel_event is not None and cancel_event.is_set():
+                                raise FingerprintBuilderCancelledError(
+                                    f"Fingerprinting cancelled at #{idx}")
 
-                    file_str = str(file_path.resolve())
-                    if progress_callback is not None:
-                        progress_callback(idx + 1, total_files, file_path.name)
+                            file_str = str(file_path.resolve())
+                            if progress_callback is not None:
+                                progress_callback(idx + 1, total_files, file_path.name)
 
-                    try:
-                        dur, num_hashes = analyzer.ingest(ht, file_str)
-                        if dur <= 0.0 or num_hashes == 0:
-                            unreadable.append(file_path)
-                        else:
-                            # Ensure track name in hash table is clean canonical filename, not staging directory
-                            if len(ht.names) > 0 and ht.names[-1] is not None:
-                                ht.names[-1] = file_path.name
-                    except Exception as exc:
-                        logger.warning("Failed ingesting %s: %s",
-                                       file_path.name, exc)
-                        unreadable.append(file_path)
+                            try:
+                                dur, num_hashes = analyzer.ingest(ht, file_str)
+                                if dur <= 0.0 or num_hashes == 0:
+                                    unreadable.append(file_path)
+                                else:
+                                    # Ensure track name in hash table is clean canonical filename, not staging directory
+                                    if len(ht.names) > 0 and ht.names[-1] is not None:
+                                        ht.names[-1] = file_path.name
+                            except Exception as exc:
+                                logger.warning("Failed ingesting %s: %s",
+                                               file_path.name, exc)
+                                unreadable.append(file_path)
 
-            if cancel_event is not None and cancel_event.is_set():
-                raise FingerprintBuilderCancelledError(
-                    "Fingerprinting cancelled before saving.")
+                        if cancel_event is not None and cancel_event.is_set():
+                            raise FingerprintBuilderCancelledError(
+                                "Fingerprinting cancelled before saving.")
 
-            total_hashes = int(np.sum(ht.counts))
-            if total_hashes <= 0:
-                raise FingerprintBuilderError(
-                    f"Compiled 0 acoustic hashes from {total_files} file(s) "
-                    f"({len(unreadable)} unreadable). Check that FFmpeg can decode the input audio."
-                )
+                        total_hashes = int(np.sum(ht.counts))
+                        if total_hashes <= 0:
+                            raise FingerprintBuilderError(
+                                f"Compiled 0 acoustic hashes from {total_files} file(s) "
+                                f"({len(unreadable)} unreadable). Check that FFmpeg can decode the input audio."
+                            )
 
-            ht.save(str(tmp_pklz))
-            os.replace(tmp_pklz, output_pklz)
-            return output_pklz, unreadable, ht
+                        ht.save(str(tmp_pklz))
+                        os.replace(tmp_pklz, output_pklz)
+                        return output_pklz, unreadable, ht
+                except HeavyLoadCancelledError as exc:
+                    raise FingerprintBuilderCancelledError(str(exc)) from exc
 
         finally:
             if tmp_pklz.exists():
@@ -633,7 +771,7 @@ class FingerprintBuilderService:
 
             # Fallback when structured stats marker is absent: single load to sanitize & inspect
             fallback_stats = self._sanitize_and_inspect_hashtable(
-                tmp_pklz, compute_sha256=False
+                tmp_pklz, compute_sha256=False, cancel_event=cancel_event
             )
             if fallback_stats.total_hashes <= 0:
                 tmp_pklz.unlink(missing_ok=True)
@@ -698,23 +836,32 @@ class FingerprintBuilderService:
                     progress_callback(done_idx, total_files, track_name)
 
             try:
-                res = self._runner.run_streaming(
-                    cmd,
-                    on_stdout_line=_handle_line,
-                    cancel_event=cancel_event,
-                    timeout=AUDFPRINT_BATCH_TIMEOUT_SEC,
-                    env=env,
-                    cwd=str(work_dir),
-                )
-                if cancel_event is not None and cancel_event.is_set():
-                    raise FingerprintBuilderCancelledError(
-                        "Subprocess batch cancelled.")
-                if not res.is_success or not tmp_pklz.is_file():
-                    raise FingerprintBuilderError(
-                        f"audfprint failed with code {res.returncode}: {res.stderr or res.stdout}"
-                    )
+                try:
+                    with self._memory_coordinator.acquire_heavy_load(
+                        cancel_event=cancel_event,
+                        owner="builder.subprocess_new",
+                    ):
+                        res = self._runner.run_streaming(
+                            cmd,
+                            on_stdout_line=_handle_line,
+                            cancel_event=cancel_event,
+                            timeout=AUDFPRINT_BATCH_TIMEOUT_SEC,
+                            env=env,
+                            cwd=str(work_dir),
+                        )
+                        if cancel_event is not None and cancel_event.is_set():
+                            raise FingerprintBuilderCancelledError(
+                                "Subprocess batch cancelled.")
+                        if not res.is_success or not tmp_pklz.is_file():
+                            raise FingerprintBuilderError(
+                                f"audfprint failed with code {res.returncode}: {res.stderr or res.stdout}"
+                            )
 
-                return _finalize_tmp_pklz(captured_stats[-1] if captured_stats else None)
+                        return _finalize_tmp_pklz(
+                            captured_stats[-1] if captured_stats else None
+                        )
+                except HeavyLoadCancelledError as exc:
+                    raise FingerprintBuilderCancelledError(str(exc)) from exc
             finally:
                 list_file.unlink(missing_ok=True)
                 if tmp_pklz.exists():
@@ -821,31 +968,38 @@ class FingerprintBuilderService:
                     if parsed is not None:
                         assemble_stats.append(parsed)
 
-                assemble_res = self._runner.run_streaming(
-                    assemble_cmd,
-                    on_stdout_line=_handle_assemble_line,
-                    cancel_event=cancel_event,
-                    timeout=AUDFPRINT_BATCH_TIMEOUT_SEC,
-                    env=env,
-                    cwd=str(work_dir),
-                )
-                if cancel_event is not None and cancel_event.is_set():
-                    raise FingerprintBuilderCancelledError(
-                        "Cancelled while assembling parts.")
-                if not assemble_res.is_success:
-                    raise FingerprintBuilderError(
-                        f"audfprint assemble failed with code {assemble_res.returncode}: {assemble_res.stderr}"
-                    )
+                try:
+                    with self._memory_coordinator.acquire_heavy_load(
+                        cancel_event=cancel_event,
+                        owner="builder.subprocess_assemble",
+                    ):
+                        assemble_res = self._runner.run_streaming(
+                            assemble_cmd,
+                            on_stdout_line=_handle_assemble_line,
+                            cancel_event=cancel_event,
+                            timeout=AUDFPRINT_BATCH_TIMEOUT_SEC,
+                            env=env,
+                            cwd=str(work_dir),
+                        )
+                        if cancel_event is not None and cancel_event.is_set():
+                            raise FingerprintBuilderCancelledError(
+                                "Cancelled while assembling parts.")
+                        if not assemble_res.is_success:
+                            raise FingerprintBuilderError(
+                                f"audfprint assemble failed with code {assemble_res.returncode}: {assemble_res.stderr}"
+                            )
 
-                parsed_stats = assemble_stats[-1] if assemble_stats else None
-                if parsed_stats is not None and int(parsed_stats.get("total_hashes", 0)) <= 0:
-                    return _finalize_tmp_pklz(parsed_stats)
-                if not tmp_pklz.is_file():
-                    raise FingerprintBuilderError(
-                        f"audfprint assemble failed to create archive: {assemble_res.stderr}"
-                    )
+                        parsed_stats = assemble_stats[-1] if assemble_stats else None
+                        if parsed_stats is not None and int(parsed_stats.get("total_hashes", 0)) <= 0:
+                            return _finalize_tmp_pklz(parsed_stats)
+                        if not tmp_pklz.is_file():
+                            raise FingerprintBuilderError(
+                                f"audfprint assemble failed to create archive: {assemble_res.stderr}"
+                            )
 
-                return _finalize_tmp_pklz(parsed_stats)
+                        return _finalize_tmp_pklz(parsed_stats)
+                except HeavyLoadCancelledError as exc:
+                    raise FingerprintBuilderCancelledError(str(exc)) from exc
             finally:
                 for path in (*part_lists, *part_bundles):
                     path.unlink(missing_ok=True)
@@ -937,7 +1091,9 @@ class FingerprintBuilderService:
                     # Release in-memory HashTable before SQLite/UI callbacks run
                     in_memory_ht = None
                 else:
-                    stats = self.inspect_pklz(final_path, compute_sha256=True)
+                    stats = self.inspect_pklz(
+                        final_path, compute_sha256=True, cancel_event=cancel_event
+                    )
                 catalog_entry = self.register_in_catalog(
                     stats, prefix_label=archive_prefix, batch_index=batch_idx)
 

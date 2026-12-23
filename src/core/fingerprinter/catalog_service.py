@@ -2,12 +2,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import inspect
 import logging
 import os
 from pathlib import Path
 import re
 import threading
-from typing import Callable, Sequence
+from typing import Any, Callable, Sequence
 
 from src.core.config.constants import BUFFER_CHUNK_SIZE_BYTES, PKLZ_EXTENSION
 from src.core.config.models import (
@@ -23,6 +24,11 @@ from src.core.fingerprinter.builder import (
     FingerprintBuilderService,
     PklzInspectionStats,
     ensure_audfprint_importable,
+)
+from src.core.fingerprinter.memory_coordinator import (
+    HeavyLoadCancelledError,
+    PklzMemoryCoordinator,
+    get_default_pklz_memory_coordinator,
 )
 from src.core.process.binary_locator import BinaryLocator
 from src.core.process.runner import SilentProcessRunner
@@ -78,6 +84,40 @@ def extract_prefix_and_batch(file_path: Path, root_dir: Path | None = None) -> t
     return prefix, batch_idx
 
 
+def call_with_optional_cancel_event(
+    func: Callable[..., Any],
+    *args: Any,
+    cancel_event: threading.Event | None = None,
+    **kwargs: Any,
+) -> Any:
+    """Invoke ``func``, forwarding ``cancel_event`` only when non-None and accepted by signature."""
+    if cancel_event is None:
+        return func(*args, **kwargs)
+
+    side_effect = getattr(func, "side_effect", None)
+    if (
+        callable(side_effect)
+        and not (isinstance(side_effect, type) and issubclass(side_effect, BaseException))
+    ):
+        target = side_effect
+    else:
+        target = func
+
+    accepts_cancel = False
+    try:
+        sig = inspect.signature(target)
+        accepts_cancel = "cancel_event" in sig.parameters or any(
+            param.kind == inspect.Parameter.VAR_KEYWORD
+            for param in sig.parameters.values()
+        )
+    except (TypeError, ValueError):
+        accepts_cancel = False
+
+    if accepts_cancel:
+        return func(*args, cancel_event=cancel_event, **kwargs)
+    return func(*args, **kwargs)
+
+
 class CatalogService:
     """Domain service orchestrating .pklz reference database discovery, inspection, and catalog synchronization."""
 
@@ -87,19 +127,39 @@ class CatalogService:
         builder: FingerprintBuilderService | None = None,
         runner: SilentProcessRunner | None = None,
         locator: BinaryLocator | None = None,
+        memory_coordinator: PklzMemoryCoordinator | None = None,
     ) -> None:
         self._repo = catalog_repo
         self._mutation_lock = threading.Lock()
         if builder is not None:
             self._builder = builder
+            builder_coord = getattr(builder, "memory_coordinator", None)
+            self._memory_coordinator = (
+                memory_coordinator
+                or (
+                    builder_coord
+                    if isinstance(builder_coord, PklzMemoryCoordinator)
+                    else None
+                )
+                or get_default_pklz_memory_coordinator()
+            )
         else:
+            self._memory_coordinator = (
+                memory_coordinator or get_default_pklz_memory_coordinator()
+            )
             effective_runner = runner or SilentProcessRunner()
             effective_locator = locator or BinaryLocator()
             self._builder = FingerprintBuilderService(
                 runner=effective_runner,
                 locator=effective_locator,
                 catalog_repo=catalog_repo,
+                memory_coordinator=self._memory_coordinator,
             )
+
+    @property
+    def memory_coordinator(self) -> PklzMemoryCoordinator:
+        """Shared coordinator serializing heavy full-table .pklz fallback loads."""
+        return self._memory_coordinator
 
     # ------------------- Concurrency Mutation Gate -------------------
 
@@ -180,6 +240,7 @@ class CatalogService:
                     resolved_file,
                     root_dir=enclosing_folder,
                     force_reindex=force_reindex,
+                    cancel_event=cancel_event,
                 )
                 if enclosing_folder is None:
                     self._repo.upsert_source(
@@ -192,6 +253,8 @@ class CatalogService:
                         on_entry_indexed(entry)
                 else:
                     skipped_unchanged += 1
+            except FingerprintBuilderCancelledError as exc:
+                raise CatalogServiceCancelledError(str(exc)) from exc
             except (FingerprintBuilderError, OSError) as exc:
                 logger.warning(
                     "Failed to inspect %s during add_pklz_files: %s",
@@ -248,6 +311,7 @@ class CatalogService:
                     resolved_file,
                     root_dir=resolved_folder,
                     force_reindex=force_reindex,
+                    cancel_event=cancel_event,
                 )
                 added_paths.append(resolved_file)
                 if entry is not None:
@@ -256,6 +320,8 @@ class CatalogService:
                         on_entry_indexed(entry)
                 else:
                     skipped_unchanged += 1
+            except FingerprintBuilderCancelledError as exc:
+                raise CatalogServiceCancelledError(str(exc)) from exc
             except (FingerprintBuilderError, OSError) as exc:
                 logger.warning(
                     "Failed to inspect %s during link_folder: %s",
@@ -372,6 +438,7 @@ class CatalogService:
                     resolved_file,
                     root_dir=root_dir,
                     force_reindex=force_reindex,
+                    cancel_event=cancel_event,
                 )
                 if entry is not None:
                     new_or_updated += 1
@@ -380,6 +447,8 @@ class CatalogService:
                         on_entry_indexed(entry)
                 else:
                     skipped_unchanged += 1
+            except FingerprintBuilderCancelledError as exc:
+                raise CatalogServiceCancelledError(str(exc)) from exc
             except (FingerprintBuilderError, OSError) as exc:
                 logger.warning(
                     "Failed to inspect %s during sync_all_sources: %s",
@@ -460,7 +529,15 @@ class CatalogService:
             ) from exc
 
         try:
-            stats = self._builder.inspect_pklz(dest_path, compute_sha256=True)
+            stats = call_with_optional_cancel_event(
+                self._builder.inspect_pklz,
+                dest_path,
+                compute_sha256=True,
+                cancel_event=cancel_event,
+            )
+        except FingerprintBuilderCancelledError as exc:
+            dest_path.unlink(missing_ok=True)
+            raise CatalogServiceCancelledError(str(exc)) from exc
         except (FingerprintBuilderError, OSError) as exc:
             dest_path.unlink(missing_ok=True)
             raise CatalogServiceError(
@@ -523,11 +600,14 @@ class CatalogService:
                     resolved_file,
                     root_dir=resolved_root,
                     force_reindex=force_reindex,
+                    cancel_event=cancel_event,
                 )
                 if entry is not None:
                     new_or_updated += 1
                     if on_entry_indexed is not None:
                         on_entry_indexed(entry)
+            except FingerprintBuilderCancelledError as exc:
+                raise CatalogServiceCancelledError(str(exc)) from exc
             except (FingerprintBuilderError, OSError) as exc:
                 logger.warning(
                     "Failed to inspect %s during reconciliation: %s",
@@ -554,10 +634,22 @@ class CatalogService:
             total_size_bytes=summary["total_size_bytes"],
         )
 
-    def inspect_database(self, file_path: Path, compute_sha256: bool = True) -> PklzInspectionStats:
+    def inspect_database(
+        self,
+        file_path: Path,
+        compute_sha256: bool = True,
+        cancel_event: threading.Event | None = None,
+    ) -> PklzInspectionStats:
         """Inspect a single .pklz database directly from disk."""
         try:
-            return self._builder.inspect_pklz(file_path, compute_sha256=compute_sha256)
+            return call_with_optional_cancel_event(
+                self._builder.inspect_pklz,
+                file_path,
+                compute_sha256=compute_sha256,
+                cancel_event=cancel_event,
+            )
+        except FingerprintBuilderCancelledError as exc:
+            raise CatalogServiceCancelledError(str(exc)) from exc
         except FingerprintBuilderError as exc:
             raise CatalogServiceError(
                 f"Inspection failed for {file_path.name}: {exc}") from exc
@@ -584,8 +676,15 @@ class CatalogService:
             return None
         return cached_names
 
-    def get_database_track_names(self, file_path: Path) -> list[str]:
-        """Load and extract track title strings from SQLite cache or a target .pklz hash table."""
+    def get_database_track_names(
+        self,
+        file_path: Path,
+        cancel_event: threading.Event | None = None,
+    ) -> list[str]:
+        """Load and extract track title strings from SQLite cache or a target .pklz archive."""
+        if cancel_event is not None and cancel_event.is_set():
+            raise CatalogServiceCancelledError("Track inspection cancelled by user.")
+
         resolved_path = file_path.resolve()
         if not resolved_path.is_file():
             raise CatalogServiceError(
@@ -598,12 +697,42 @@ class CatalogService:
         ensure_audfprint_importable()
         import hash_table  # type: ignore[import-not-found]
 
-        try:
-            ht = hash_table.HashTable(str(resolved_path))
-            names = [str(n) for n in getattr(ht, "names", []) if n is not None]
-        except Exception as exc:
-            raise CatalogServiceError(
-                f"Failed to read track names from {file_path.name}: {exc}") from exc
+        names: list[str] | None = None
+        if resolved_path.suffix.lower() != ".mat":
+            try:
+                meta = hash_table.load_pkl_metadata(str(resolved_path))
+                names = [str(n) for n in getattr(meta, "names", []) if n is not None]
+            except hash_table._MetadataFallbackRequired as exc:
+                logger.debug(
+                    "Falling back to coordinated full load for track names in %s: %s",
+                    file_path.name,
+                    exc,
+                )
+            except Exception as exc:
+                raise CatalogServiceError(
+                    f"Failed to read track names from {file_path.name}: {exc}"
+                ) from exc
+
+        if names is None:
+            try:
+                with self._memory_coordinator.acquire_heavy_load(
+                    cancel_event=cancel_event,
+                    owner="catalog.get_database_track_names_fallback",
+                ):
+                    ht = None
+                    try:
+                        ht = hash_table.HashTable(str(resolved_path))
+                        names = [
+                            str(n) for n in getattr(ht, "names", []) if n is not None
+                        ]
+                    except Exception as exc:
+                        raise CatalogServiceError(
+                            f"Failed to read track names from {file_path.name}: {exc}"
+                        ) from exc
+                    finally:
+                        del ht
+            except HeavyLoadCancelledError as exc:
+                raise CatalogServiceCancelledError(str(exc)) from exc
 
         # Backfill SQLite track cache when the archive is registered in pklz_catalog
         entry = self._repo.get_by_path(resolved_path)
@@ -698,6 +827,7 @@ class CatalogService:
         resolved_file: Path,
         root_dir: Path | None,
         force_reindex: bool = False,
+        cancel_event: threading.Event | None = None,
     ) -> PklzCatalogEntry | None:
         """Inspect and upsert a single .pklz file. Returns the persisted entry, or None if skipped."""
         curr_size = resolved_file.stat().st_size
@@ -707,7 +837,12 @@ class CatalogService:
         if not force_reindex and existing is not None and existing.file_size_bytes == curr_size:
             return None
 
-        stats = self._builder.inspect_pklz(resolved_file, compute_sha256=True)
+        stats = call_with_optional_cancel_event(
+            self._builder.inspect_pklz,
+            resolved_file,
+            compute_sha256=True,
+            cancel_event=cancel_event,
+        )
         prefix, batch_idx = extract_prefix_and_batch(resolved_file, root_dir)
 
         entry = self._repo.upsert_entry(

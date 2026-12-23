@@ -106,6 +106,10 @@ def test_bootstrap_assigns_isolated_process_runner_to_dependency_doctor(
     try:
         assert window._doctor_service.process_runner is not window._process_runner
         assert window._doctor_service.binary_locator is window._binary_locator
+        # Shared PklzMemoryCoordinator is injected across builder, catalog, and matcher services
+        coord = window._catalog_service.memory_coordinator
+        assert window._matcher_service.memory_coordinator is coord
+        assert window._harvester_service._builder.memory_coordinator is coord
     finally:
         window.close()
         db_manager.close()

@@ -907,3 +907,222 @@ def test_sync_all_sources_and_reconcile_directory_on_entry_indexed(
     rec_res2 = service.reconcile_directory(rec_dir, on_entry_indexed=on_reconcile_entry)
     assert rec_res2.new_or_updated == 0
     assert reconciled == []
+
+
+def test_get_database_track_names_uses_lightweight_metadata_without_hashtable_or_coordinator(
+    memory_db: DatabaseManager,
+    tmp_path: Path,
+) -> None:
+    """Uncached get_database_track_names uses load_pkl_metadata without full HashTable or heavy slot."""
+    from unittest.mock import patch
+    import numpy as np
+
+    from src.core.fingerprinter.audfprint_runtime import ensure_audfprint_importable
+    from src.core.fingerprinter.memory_coordinator import PklzMemoryCoordinator
+
+    ensure_audfprint_importable()
+    import hash_table  # type: ignore[import-not-found]
+
+    pklz_path = tmp_path / "tracks-1.pklz"
+    ht = hash_table.HashTable(hashbits=8, depth=4, maxtime=1024)
+    ht.params["samplerate"] = 11025
+    ht.params["table"] = "preserve_me"
+    ht.store("Alpha.mp3", np.array([[10, 1], [20, 2]], dtype=np.int32))
+    ht.store("Beta.mp3", np.array([[30, 3]], dtype=np.int32))
+    ht.save(str(pklz_path))
+
+    repo = CatalogRepository(memory_db)
+    entry = repo.upsert_entry(
+        file_path=pklz_path.resolve(),
+        prefix_label="tracks",
+        batch_index=1,
+        track_count=2,
+        total_hashes=3,
+        file_size_bytes=pklz_path.stat().st_size,
+        sha256_hash="sha_tracks",
+    )
+
+    coordinator = PklzMemoryCoordinator(poll_interval=0.01)
+    service = CatalogService(catalog_repo=repo, memory_coordinator=coordinator)
+
+    slot_held = threading.Event()
+    release_slot = threading.Event()
+
+    def _hold_slot() -> None:
+        with coordinator.acquire_heavy_load(owner="test_blocker"):
+            slot_held.set()
+            release_slot.wait(timeout=5.0)
+
+    holder = threading.Thread(target=_hold_slot, daemon=True)
+    holder.start()
+    assert slot_held.wait(timeout=2.0)
+
+    try:
+        with (
+            patch(
+                "hash_table.HashTable.__init__",
+                side_effect=AssertionError("Full HashTable must not be instantiated"),
+            ),
+            patch(
+                "hash_table.HashTable.load_pkl",
+                side_effect=AssertionError("Full HashTable.load_pkl must not be called"),
+            ),
+        ):
+            names = service.get_database_track_names(pklz_path)
+    finally:
+        release_slot.set()
+        holder.join(timeout=2.0)
+
+    assert names == ["Alpha.mp3", "Beta.mp3"]
+    # SQLite track cache was backfilled
+    cached = repo.get_track_cache(entry.file_path)
+    assert cached is not None
+    assert cached[1] == ["Alpha.mp3", "Beta.mp3"]
+
+
+def test_get_database_track_names_fallback_uses_coordinator_and_rejects_security_error(
+    memory_db: DatabaseManager,
+    tmp_path: Path,
+) -> None:
+    """Fallback acquires coordinator and cancels cleanly; UnpicklingError never falls back."""
+    import pickle
+    from unittest.mock import patch
+    import numpy as np
+
+    from src.core.fingerprinter.audfprint_runtime import ensure_audfprint_importable
+    from src.core.fingerprinter.memory_coordinator import PklzMemoryCoordinator
+
+    ensure_audfprint_importable()
+    import hash_table  # type: ignore[import-not-found]
+
+    pklz_path = tmp_path / "fallback_tracks-1.pklz"
+    ht = hash_table.HashTable(hashbits=8, depth=4, maxtime=1024)
+    ht.store("Gamma.mp3", np.array([[10, 1]], dtype=np.int32))
+    ht.save(str(pklz_path))
+
+    repo = CatalogRepository(memory_db)
+    coordinator = PklzMemoryCoordinator(poll_interval=0.01)
+    service = CatalogService(catalog_repo=repo, memory_coordinator=coordinator)
+
+    # 1. Security rejection never triggers fallback
+    with (
+        patch(
+            "hash_table.load_pkl_metadata",
+            side_effect=pickle.UnpicklingError("Forbidden global: builtins.eval"),
+        ),
+        patch(
+            "hash_table.HashTable",
+            side_effect=AssertionError("Must not fall back on security rejection"),
+        ),
+    ):
+        with pytest.raises(CatalogServiceError, match="Forbidden global"):
+            service.get_database_track_names(pklz_path)
+
+    # 2. _MetadataFallbackRequired acquires coordinator slot
+    observed_active: list[int] = []
+    real_load_pkl = hash_table.HashTable.load_pkl
+
+    def _tracking_load_pkl(self_ht, path: str, file_object=None):
+        observed_active.append(coordinator.active_holders)
+        return real_load_pkl(self_ht, path, file_object=file_object)
+
+    with (
+        patch(
+            "hash_table.load_pkl_metadata",
+            side_effect=hash_table._MetadataFallbackRequired("fallback needed"),
+        ),
+        patch.object(hash_table.HashTable, "load_pkl", _tracking_load_pkl),
+    ):
+        names = service.get_database_track_names(pklz_path)
+
+    assert names == ["Gamma.mp3"]
+    assert observed_active == [1]
+    assert coordinator.active_holders == 0
+
+    # 3. Cancelled wait during fallback translates to CatalogServiceCancelledError
+    slot_held = threading.Event()
+    release_slot = threading.Event()
+
+    def _hold_slot() -> None:
+        with coordinator.acquire_heavy_load(owner="test_blocker"):
+            slot_held.set()
+            release_slot.wait(timeout=5.0)
+
+    holder = threading.Thread(target=_hold_slot, daemon=True)
+    holder.start()
+    assert slot_held.wait(timeout=2.0)
+
+    cancel_ev = threading.Event()
+    timer = threading.Timer(0.05, cancel_ev.set)
+    timer.start()
+    try:
+        with patch(
+            "hash_table.load_pkl_metadata",
+            side_effect=hash_table._MetadataFallbackRequired("fallback needed"),
+        ):
+            with pytest.raises(CatalogServiceCancelledError):
+                service.get_database_track_names(pklz_path, cancel_event=cancel_ev)
+    finally:
+        timer.cancel()
+        release_slot.set()
+        holder.join(timeout=2.0)
+
+
+def test_catalog_service_inherits_builder_coordinator_and_forwards_cancel_event_safely(
+    memory_db: DatabaseManager,
+    tmp_path: Path,
+) -> None:
+    """CatalogService inherits builder.memory_coordinator and forwards cancel_event based on signature."""
+    from src.core.fingerprinter.builder import FingerprintBuilderCancelledError
+    from src.core.fingerprinter.memory_coordinator import PklzMemoryCoordinator
+    from src.core.process.binary_locator import BinaryLocator
+    from src.core.process.runner import SilentProcessRunner
+
+    repo = CatalogRepository(memory_db)
+    coordinator = PklzMemoryCoordinator(poll_interval=0.01)
+    real_builder = FingerprintBuilderService(
+        runner=MagicMock(spec=SilentProcessRunner),
+        locator=MagicMock(spec=BinaryLocator),
+        catalog_repo=repo,
+        memory_coordinator=coordinator,
+    )
+    service = CatalogService(catalog_repo=repo, builder=real_builder)
+    assert service.memory_coordinator is coordinator
+
+    # Legacy stub builder without cancel_event parameter still works during add_pklz_files
+    class _LegacyStubBuilder:
+        def inspect_pklz(self, file_path: Path, compute_sha256: bool = True) -> PklzInspectionStats:
+            return _make_stats(file_path)
+
+    legacy_file = tmp_path / "legacy_stub-1.pklz"
+    legacy_file.write_bytes(b"PKLZ")
+    legacy_service = CatalogService(
+        catalog_repo=repo,
+        builder=_LegacyStubBuilder(),  # type: ignore[arg-type]
+    )
+    cancel_ev = threading.Event()
+    res = legacy_service.add_pklz_files([legacy_file], cancel_event=cancel_ev)
+    assert res.new_or_updated == 1
+
+    # Modern builder accepting cancel_event receives it and cancellation propagates as CatalogServiceCancelledError
+    received_events: list[threading.Event | None] = []
+
+    class _CancelAwareBuilder:
+        def inspect_pklz(
+            self,
+            file_path: Path,
+            compute_sha256: bool = True,
+            cancel_event: threading.Event | None = None,
+        ) -> PklzInspectionStats:
+            received_events.append(cancel_event)
+            raise FingerprintBuilderCancelledError("cancelled in builder")
+
+    cancel_file = tmp_path / "cancel_aware-1.pklz"
+    cancel_file.write_bytes(b"PKLZ")
+    cancel_service = CatalogService(
+        catalog_repo=repo,
+        builder=_CancelAwareBuilder(),  # type: ignore[arg-type]
+    )
+    with pytest.raises(CatalogServiceCancelledError):
+        cancel_service.add_pklz_files([cancel_file], cancel_event=cancel_ev)
+    assert received_events == [cancel_ev]
