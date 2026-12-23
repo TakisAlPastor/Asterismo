@@ -388,10 +388,6 @@ class FingerprintBuilderService:
             os.environ["PATH"] = prepend_path_dir(os.environ, ffmpeg_path.parent)["PATH"]
             os.environ[ENV_ASTERISMO_FFMPEG_BIN] = str(ffmpeg_path)
 
-        ht = hash_table.HashTable(
-            hashbits=hashbits, depth=bucketsize, maxtime=maxtime)
-        ht.params["samplerate"] = sample_rate
-
         unreadable: list[Path] = []
         total_files = len(audio_files)
 
@@ -458,6 +454,11 @@ class FingerprintBuilderService:
                             completed_count += 1
                             if progress_callback is not None:
                                 progress_callback(completed_count, total_files, file_path.name)
+                        # Drop completed Future/hash references immediately so extracted[]
+                        # is the sole owner of each track's hash array.
+                        done = set()
+                        fut = None
+                        hashes = None
                 except FingerprintBuilderCancelledError:
                     if not cancelled:
                         audio_read.terminate_active_ffmpeg_processes()
@@ -469,15 +470,47 @@ class FingerprintBuilderService:
                 else:
                     pool.shutdown(wait=True)
 
-                for file_path, hashes in zip(audio_files, extracted):
+                if cancel_event is not None and cancel_event.is_set():
+                    del extracted
+                    raise FingerprintBuilderCancelledError(
+                        "Fingerprinting cancelled before storing hashes."
+                    )
+
+                has_valid_hashes = any(
+                    item is not None and len(item) > 0 for item in extracted
+                )
+                if not has_valid_hashes:
+                    unreadable.extend(audio_files)
+                    del extracted
+                    raise FingerprintBuilderError(
+                        f"Compiled 0 acoustic hashes from {total_files} file(s) "
+                        f"({len(unreadable)} unreadable). Check that FFmpeg can decode the input audio."
+                    )
+
+                # Allocate HashTable only after parallel extraction finishes with valid hashes
+                ht = hash_table.HashTable(
+                    hashbits=hashbits, depth=bucketsize, maxtime=maxtime
+                )
+                ht.params["samplerate"] = sample_rate
+
+                for idx, file_path in enumerate(audio_files):
                     if cancel_event is not None and cancel_event.is_set():
                         raise FingerprintBuilderCancelledError(
-                            "Fingerprinting cancelled before storing hashes.")
+                            "Fingerprinting cancelled before storing hashes."
+                        )
+                    hashes = extracted[idx]
+                    extracted[idx] = None
                     if hashes is None or len(hashes) == 0:
                         unreadable.append(file_path)
                     else:
                         ht.store(file_path.name, hashes)
+                    del hashes
+                del extracted
             else:
+                ht = hash_table.HashTable(
+                    hashbits=hashbits, depth=bucketsize, maxtime=maxtime
+                )
+                ht.params["samplerate"] = sample_rate
                 analyzer = _make_analyzer()
                 for idx, file_path in enumerate(audio_files):
                     if cancel_event is not None and cancel_event.is_set():
@@ -889,6 +922,8 @@ class FingerprintBuilderService:
                 elif in_memory_ht is not None:
                     stats = self.inspect_hashtable(
                         in_memory_ht, final_path, compute_sha256=True)
+                    # Release in-memory HashTable before SQLite/UI callbacks run
+                    in_memory_ht = None
                 else:
                     stats = self.inspect_pklz(final_path, compute_sha256=True)
                 catalog_entry = self.register_in_catalog(

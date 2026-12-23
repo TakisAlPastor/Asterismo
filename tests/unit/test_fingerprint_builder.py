@@ -1,6 +1,7 @@
 """Unit tests for fingerprint builder helpers and FingerprintBuilderService."""
 from __future__ import annotations
 
+import gc
 import hashlib
 import io
 import json
@@ -8,6 +9,7 @@ import os
 import sys
 import threading
 import time
+import weakref
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -471,6 +473,246 @@ def test_builder_inprocess_parallel_cancellation_terminates_decoders(
     mock_terminate.assert_called()
     assert not cancel_out.exists()
     assert list(tmp_path.glob("cancel_parallel*.tmp")) == []
+
+
+class _WeakRefHashArray(np.ndarray):
+    """Weakref-capable int32 ndarray subclass for verifying intermediate hash GC."""
+
+    def __new__(cls, data: object) -> _WeakRefHashArray:
+        return np.asarray(data, dtype=np.int32).view(cls)
+
+
+def test_builder_inprocess_parallel_defers_hashtable_until_extraction_completes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Parallel build_batch_inprocess completes all wavfile2hashes calls before HashTable.__init__."""
+    ensure_audfprint_importable()
+    import audfprint_analyze
+    import hash_table
+
+    mock_locator = MagicMock(spec=BinaryLocator)
+    mock_locator.locate.return_value = None
+    service = FingerprintBuilderService(
+        runner=MagicMock(spec=SilentProcessRunner), locator=mock_locator
+    )
+
+    files = [tmp_path / f"track_{i}.wav" for i in range(3)]
+    for f in files:
+        f.write_bytes(b"RIFF")
+
+    events: list[str] = []
+    events_lock = threading.Lock()
+    real_init = hash_table.HashTable.__init__
+
+    def _fake_wavfile2hashes(self_analyzer, filename: str) -> np.ndarray:
+        with events_lock:
+            events.append(f"extract:{Path(filename).name}")
+        return np.array([[10, 100], [20, 200]], dtype=np.int32)
+
+    def _spy_ht_init(self_ht, *args, **kwargs) -> None:
+        with events_lock:
+            events.append("ht_init")
+        real_init(self_ht, *args, **kwargs)
+
+    monkeypatch.setattr(audfprint_analyze.Analyzer, "wavfile2hashes", _fake_wavfile2hashes)
+    monkeypatch.setattr(hash_table.HashTable, "__init__", _spy_ht_init)
+
+    out_pklz = tmp_path / "deferred.pklz"
+    built_path, unreadable, ht = service.build_batch_inprocess(
+        files, out_pklz, hashbits=8, bucketsize=8, maxtime=1024, worker_count=2
+    )
+
+    assert built_path == out_pklz
+    assert unreadable == []
+    assert ht.names == [f.name for f in files]
+    assert events.count("ht_init") == 1
+    assert events.index("ht_init") == len(files)
+    assert all(ev.startswith("extract:") for ev in events[: len(files)])
+
+
+def test_builder_inprocess_parallel_releases_extracted_hashes_before_save(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Parallel build_batch_inprocess releases each hash array after store and before ht.save()."""
+    ensure_audfprint_importable()
+    import audfprint_analyze
+    import hash_table
+
+    mock_locator = MagicMock(spec=BinaryLocator)
+    mock_locator.locate.return_value = None
+    service = FingerprintBuilderService(
+        runner=MagicMock(spec=SilentProcessRunner), locator=mock_locator
+    )
+
+    files = [tmp_path / f"track_{i}.wav" for i in range(3)]
+    for f in files:
+        f.write_bytes(b"RIFF")
+
+    refs_lock = threading.Lock()
+    hash_refs: dict[str, weakref.ReferenceType[object]] = {}
+    stored_names: list[str] = []
+    save_checked = False
+
+    def _fake_wavfile2hashes(self_analyzer, filename: str) -> _WeakRefHashArray:
+        name = Path(filename).name
+        arr = _WeakRefHashArray([[10, 100], [20, 200]])
+        with refs_lock:
+            hash_refs[name] = weakref.ref(arr)
+        return arr
+
+    real_store = hash_table.HashTable.store
+    real_save = hash_table.HashTable.save
+
+    def _spy_store(self_ht, name: str, hashes: object) -> None:
+        if stored_names:
+            gc.collect()
+            prev_name = stored_names[-1]
+            assert hash_refs[prev_name]() is None, (
+                f"Hash array for {prev_name} was not released immediately after ht.store()"
+            )
+        real_store(self_ht, name, hashes)
+        stored_names.append(name)
+
+    def _spy_save(self_ht, name: str, *args, **kwargs) -> None:
+        nonlocal save_checked
+        gc.collect()
+        assert len(hash_refs) == len(files)
+        assert all(ref() is None for ref in hash_refs.values()), (
+            "Extracted hash arrays were still alive when ht.save() ran"
+        )
+        save_checked = True
+        real_save(self_ht, name, *args, **kwargs)
+
+    monkeypatch.setattr(audfprint_analyze.Analyzer, "wavfile2hashes", _fake_wavfile2hashes)
+    monkeypatch.setattr(hash_table.HashTable, "store", _spy_store)
+    monkeypatch.setattr(hash_table.HashTable, "save", _spy_save)
+
+    out_pklz = tmp_path / "released.pklz"
+    built_path, unreadable, _ht = service.build_batch_inprocess(
+        files, out_pklz, hashbits=8, bucketsize=8, maxtime=1024, worker_count=2
+    )
+
+    assert built_path == out_pklz
+    assert unreadable == []
+    assert save_checked is True
+
+
+def test_builder_inprocess_parallel_all_unreadable_skips_hashtable_allocation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """All-unreadable parallel batch raises FingerprintBuilderError without instantiating HashTable."""
+    ensure_audfprint_importable()
+    import audfprint_analyze
+    import hash_table
+
+    mock_locator = MagicMock(spec=BinaryLocator)
+    mock_locator.locate.return_value = None
+    service = FingerprintBuilderService(
+        runner=MagicMock(spec=SilentProcessRunner), locator=mock_locator
+    )
+
+    files = [tmp_path / f"bad_{i}.mp3" for i in range(3)]
+    for f in files:
+        f.write_bytes(b"NOT_AUDIO")
+
+    def _empty_hashes(self_analyzer, filename: str) -> np.ndarray:
+        return np.empty((0, 2), dtype=np.int32)
+
+    def _forbid_ht_init(self_ht, *args, **kwargs) -> None:
+        raise AssertionError("HashTable must not be instantiated when all tracks fail")
+
+    monkeypatch.setattr(audfprint_analyze.Analyzer, "wavfile2hashes", _empty_hashes)
+    monkeypatch.setattr(hash_table.HashTable, "__init__", _forbid_ht_init)
+
+    out_pklz = tmp_path / "out" / "all_bad.pklz"
+    with pytest.raises(FingerprintBuilderError, match="3 unreadable"):
+        service.build_batch_inprocess(
+            files, out_pklz, hashbits=8, bucketsize=8, maxtime=1024, worker_count=2
+        )
+
+    assert not out_pklz.exists()
+    assert list(out_pklz.parent.glob("*.pklz*")) == []
+
+
+def test_build_batches_releases_in_memory_hashtable_before_catalog_and_callback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """build_batches drops its in_memory_ht reference after inspect_hashtable and before catalog/callback."""
+    ensure_audfprint_importable()
+    import audfprint_analyze
+    import hash_table
+
+    mock_locator = MagicMock(spec=BinaryLocator)
+    mock_locator.locate.return_value = None
+    service = FingerprintBuilderService(
+        runner=MagicMock(spec=SilentProcessRunner), locator=mock_locator
+    )
+
+    files = [tmp_path / "01.wav", tmp_path / "02.wav"]
+    for f in files:
+        f.write_bytes(b"RIFF")
+
+    ht_refs: list[weakref.ReferenceType[object]] = []
+
+    class _DummyHashTable:
+        def __init__(self, **kwargs: object) -> None:
+            self.names: list[str] = []
+            self.counts = np.zeros(8, dtype=np.int32)
+            self.depth = 8
+            self.params: dict[str, int] = {}
+            self.hashbits = 8
+            self.maxtimebits = 10
+            ht_refs.append(weakref.ref(self))
+
+        def store(self, name: str, hashes: np.ndarray) -> None:
+            self.names.append(name)
+            self.counts[0] += len(hashes)
+
+        def save(self, path: str) -> None:
+            Path(path).write_bytes(b"PKLZ")
+
+    monkeypatch.setattr(hash_table, "HashTable", _DummyHashTable)
+    monkeypatch.setattr(
+        audfprint_analyze.Analyzer,
+        "wavfile2hashes",
+        lambda self_analyzer, filename: np.array([[10, 100]], dtype=np.int32),
+    )
+
+    checked_points: list[str] = []
+
+    def _spy_register(stats: PklzInspectionStats, prefix_label: str, batch_index: int = 1):
+        gc.collect()
+        assert len(ht_refs) == 1
+        assert ht_refs[0]() is None, (
+            "in_memory_ht was still alive when register_in_catalog() was called"
+        )
+        checked_points.append("register")
+        return None
+
+    def _spy_on_batch_built(batch_result: FingerprintBatchResult) -> None:
+        gc.collect()
+        assert len(ht_refs) == 1
+        assert ht_refs[0]() is None, (
+            "in_memory_ht was still alive when on_batch_built() was called"
+        )
+        checked_points.append("callback")
+
+    monkeypatch.setattr(service, "register_in_catalog", _spy_register)
+
+    results = service.build_batches(
+        audio_files=files,
+        output_dir=tmp_path / "dbs",
+        archive_prefix="pack",
+        worker_count=2,
+        on_batch_built=_spy_on_batch_built,
+    )
+
+    assert len(results) == 1
+    assert checked_points == ["register", "callback"]
 
 
 # ==============================================================================
