@@ -122,6 +122,7 @@ TRACKING_QUERY_PREFIX: str = "utm_"
 PART_FILE_SUFFIX: str = ".part"
 PKLZ_EXTENSION: str = ".pklz"
 PKLZ_TEMP_SUFFIX: str = ".pklz.tmp"
+PKLZ_HASH_BUNDLE_SUFFIX: str = ".afhb"
 PKLZ_DEFAULT_COMPRESSLEVEL: int = 2
 PKLZ_STREAM_READ_CHUNK_BYTES: int = 4 * 1024 * 1024  # 4 MiB bounded gzip stream read chunk
 PKLZ_STATS_MARKER_PREFIX: str = "ASTERISMO_PKLZ_STATS "

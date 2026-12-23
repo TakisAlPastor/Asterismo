@@ -768,7 +768,7 @@ def test_builder_subprocess_single_part_progress_and_errors(tmp_path: Path) -> N
 
 
 def test_builder_subprocess_multipart_merge_and_part_failure(tmp_path: Path) -> None:
-    """Verify multi-part subprocess execution merges parts, cleans temp files, and raises on failure."""
+    """Verify multi-part subprocess execution runs extract + assemble, cleans temp files, and raises on failure."""
     mock_runner = MagicMock(spec=SilentProcessRunner)
     mock_locator = MagicMock(spec=BinaryLocator)
     mock_locator.locate.return_value = None
@@ -780,12 +780,19 @@ def test_builder_subprocess_multipart_merge_and_part_failure(tmp_path: Path) -> 
 
     work_dir = tmp_path / "work"
     out_pklz = tmp_path / "merged.pklz"
+    captured_cmds: list[list[str]] = []
 
     def _run_ok(cmd, on_stdout_line=None, **kwargs):
+        captured_cmds.append(list(cmd))
         db_path = Path(cmd[cmd.index("--dbase") + 1])
-        db_path.write_bytes(b"MERGED" if "newmerge" in cmd else b"PART")
-        if on_stdout_line is not None and "newmerge" not in cmd:
-            on_stdout_line(f"ingesting #0: {files[0]}")
+        if "assemble" in cmd:
+            db_path.write_bytes(b"ASSEMBLED")
+        else:
+            assert "extract" in cmd
+            assert db_path.suffix == ".afhb"
+            db_path.write_bytes(b"AFHB0001")
+            if on_stdout_line is not None:
+                on_stdout_line(f"ingesting #0: {files[0]}")
         return ProcessResult(returncode=0, stdout="", stderr="", command=tuple(cmd))
 
     mock_runner.run_streaming.side_effect = _run_ok
@@ -798,6 +805,9 @@ def test_builder_subprocess_multipart_merge_and_part_failure(tmp_path: Path) -> 
     assert out_pklz.is_file()
     assert unreadable == []
     assert mock_runner.run_streaming.call_count == 3
+    assert sum(1 for c in captured_cmds if "extract" in c) == 2
+    assert sum(1 for c in captured_cmds if "assemble" in c) == 1
+    assert not any("newmerge" in c for c in captured_cmds)
     mock_runner.run.assert_not_called()
     assert list(work_dir.glob("*.part*")) == []
 
@@ -886,7 +896,7 @@ def test_builder_subprocess_frozen_single_part_command_and_env(
 def test_builder_subprocess_frozen_multipart_command_and_env(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Frozen multi-part build invokes --audfprint-worker for parts and newmerge without PYTHONPATH."""
+    """Frozen multi-part build invokes --audfprint-worker for extract and assemble without PYTHONPATH."""
     mock_runner = MagicMock(spec=SilentProcessRunner)
     mock_locator = MagicMock(spec=BinaryLocator)
     mock_locator.locate.return_value = None
@@ -909,7 +919,7 @@ def test_builder_subprocess_frozen_multipart_command_and_env(
         captured_cmds.append(list(cmd))
         captured_envs.append(kwargs["env"])
         Path(cmd[cmd.index("--dbase") + 1]).write_bytes(
-            b"MERGED" if "newmerge" in cmd else b"PKLZ"
+            b"ASSEMBLED" if "assemble" in cmd else b"AFHB0001"
         )
         return ProcessResult(returncode=0, stdout="", stderr="", command=tuple(cmd))
 
@@ -926,7 +936,19 @@ def test_builder_subprocess_frozen_multipart_command_and_env(
         assert not any("audfprint.py" in part for part in cmd)
         assert env["PYTHONUNBUFFERED"] == "1"
         assert "PYTHONPATH" not in env
-    assert any(cmd[2] == "newmerge" for cmd in captured_cmds)
+
+    extract_cmds = [c for c in captured_cmds if c[2] == "extract"]
+    assemble_cmds = [c for c in captured_cmds if c[2] == "assemble"]
+    assert len(extract_cmds) == 2
+    assert len(assemble_cmds) == 1
+    for ec in extract_cmds:
+        assert "--index-offset" in ec
+        assert ec[ec.index("--index-stride") + 1] == "2"
+        assert "--basename-only" not in ec
+        assert ec[ec.index("--dbase") + 1].endswith(".afhb")
+    assert assemble_cmds[0][assemble_cmds[0].index("--compress-level") + 1] == "2"
+    assert "--basename-only" in assemble_cmds[0]
+    assert assemble_cmds[0][assemble_cmds[0].index("--dbase") + 1].endswith(".pklz.tmp")
 
 
 def test_builder_subprocess_rejects_zero_hash_batch_and_uses_single_tmp_suffix(
@@ -1003,14 +1025,18 @@ def test_builder_subprocess_sanitizes_windows_and_posix_track_names_in_pklz(
     assert hash_table.HashTable(str(out_pklz)).names == ["win_song.mp3", "posix_song.flac"]
 
 
-def test_build_batches_multipart_uses_raw_parts_and_zero_reloads(
+def test_build_batches_multipart_uses_extract_assemble_and_zero_reloads(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Multi-part build_batches uses --compress-level 0 parts and parses stats with zero .pklz reloads."""
+    """Multi-part build_batches runs parallel extract (.afhb) + single assemble with zero .pklz reloads."""
     mock_runner = MagicMock(spec=SilentProcessRunner)
     mock_locator = MagicMock(spec=BinaryLocator)
     mock_locator.locate.return_value = None
     service = FingerprintBuilderService(runner=mock_runner, locator=mock_locator)
+
+    monkeypatch.setattr(sys, "frozen", False, raising=False)
+    monkeypatch.delenv("PYTHONPATH", raising=False)
 
     tracks = [tmp_path / f"track_{i:02d}.wav" for i in range(16)]
     for t in tracks:
@@ -1018,13 +1044,17 @@ def test_build_batches_multipart_uses_raw_parts_and_zero_reloads(
 
     cancel_ev = threading.Event()
     captured_cmds: list[list[str]] = []
+    captured_envs: list[dict[str, str]] = []
     captured_cancel_events: list[object] = []
 
     def _run_streaming(cmd, on_stdout_line=None, cancel_event=None, **kwargs):
         captured_cmds.append(list(cmd))
+        captured_envs.append(kwargs["env"])
         captured_cancel_events.append(cancel_event)
-        Path(cmd[cmd.index("--dbase") + 1]).write_bytes(b"PKLZ_PAYLOAD")
-        if "newmerge" in cmd and on_stdout_line is not None:
+        Path(cmd[cmd.index("--dbase") + 1]).write_bytes(
+            b"PKLZ_PAYLOAD" if "assemble" in cmd else b"AFHB0001"
+        )
+        if "assemble" in cmd and on_stdout_line is not None:
             stats_json = json.dumps(
                 {
                     "track_count": 16,
@@ -1057,22 +1087,87 @@ def test_build_batches_multipart_uses_raw_parts_and_zero_reloads(
     assert results[0].stats.track_names == tuple(t.name for t in tracks)
     mock_runner.run.assert_not_called()
 
-    part_cmds = [c for c in captured_cmds if "new" in c]
-    merge_cmds = [c for c in captured_cmds if "newmerge" in c]
-    assert len(part_cmds) == 2
-    assert len(merge_cmds) == 1
-    for pc in part_cmds:
-        assert pc[pc.index("--compress-level") + 1] == "0"
-        assert "--basename-only" in pc
-    assert merge_cmds[0][merge_cmds[0].index("--compress-level") + 1] == "2"
-    assert "--basename-only" in merge_cmds[0]
+    # Source mode parity for both extract and assemble
+    for cmd, env in zip(captured_cmds, captured_envs):
+        assert cmd[:2] == [sys.executable, "-u"]
+        assert cmd[2].endswith("audfprint.py")
+        assert env["PYTHONUNBUFFERED"] == "1"
+        assert "PYTHONPATH" in env and not env["PYTHONPATH"].endswith(os.pathsep)
+
+    extract_cmds = [c for c in captured_cmds if "extract" in c]
+    assemble_cmds = [c for c in captured_cmds if "assemble" in c]
+    assert len(extract_cmds) == 2
+    assert len(assemble_cmds) == 1
+    assert not any("new" in c or "newmerge" in c for c in captured_cmds)
+
+    observed_offsets = set()
+    bundle_paths: list[str] = []
+    for ec in extract_cmds:
+        observed_offsets.add(ec[ec.index("--index-offset") + 1])
+        assert ec[ec.index("--index-stride") + 1] == "2"
+        assert "--list" in ec
+        assert "--compress-level" not in ec
+        assert "--basename-only" not in ec
+        db_arg = ec[ec.index("--dbase") + 1]
+        assert db_arg.endswith(".afhb")
+        bundle_paths.append(db_arg)
+    assert observed_offsets == {"0", "1"}
+
+    asm_cmd = assemble_cmds[0]
+    assert asm_cmd[asm_cmd.index("--compress-level") + 1] == "2"
+    assert "--basename-only" in asm_cmd
+    assert asm_cmd[asm_cmd.index("--dbase") + 1].endswith(".pklz.tmp")
+    for bp in bundle_paths:
+        assert bp in asm_cmd
     assert all(ce is cancel_ev for ce in captured_cancel_events)
+
+
+def test_build_batches_multipart_extract_cancellation_skips_assemble_and_cleans_artifacts(
+    tmp_path: Path,
+) -> None:
+    """Cancelling during extract skips assemble and removes all .part*.txt, .part*.afhb, and .tmp files."""
+    mock_runner = MagicMock(spec=SilentProcessRunner)
+    mock_locator = MagicMock(spec=BinaryLocator)
+    mock_locator.locate.return_value = None
+    service = FingerprintBuilderService(runner=mock_runner, locator=mock_locator)
+
+    tracks = [tmp_path / f"track_{i:02d}.wav" for i in range(16)]
+    for t in tracks:
+        t.write_bytes(b"RIFF")
+
+    out_dir = tmp_path / "dbs"
+    work_dir = tmp_path / "cancel_extract_work"
+    cancel_ev = threading.Event()
+    seen_cmds: list[list[str]] = []
+
+    def _run_cancel_on_extract(cmd, on_stdout_line=None, cancel_event=None, **kwargs):
+        seen_cmds.append(list(cmd))
+        Path(cmd[cmd.index("--dbase") + 1]).write_bytes(b"AFHB0001")
+        if "extract" in cmd and cancel_event is not None:
+            cancel_event.set()
+            return ProcessResult(returncode=-1, stdout="", stderr="cancelled", command=tuple(cmd))
+        return ProcessResult(returncode=0, stdout="", stderr="", command=tuple(cmd))
+
+    mock_runner.run_streaming.side_effect = _run_cancel_on_extract
+    with pytest.raises(FingerprintBuilderCancelledError):
+        service.build_batches(
+            audio_files=tracks,
+            output_dir=out_dir,
+            archive_prefix="cancel_ext",
+            work_dir=work_dir,
+            worker_count=2,
+            cancel_event=cancel_ev,
+        )
+
+    assert not any("assemble" in c for c in seen_cmds)
+    assert list(out_dir.glob("*.pklz*")) == []
+    assert list(work_dir.glob("*.part*")) == []
 
 
 def test_build_batches_multipart_merge_cancellation_cleans_artifacts(
     tmp_path: Path,
 ) -> None:
-    """Cancelling during newmerge via build_batches raises and removes .tmp and .part files."""
+    """Cancelling during assemble via build_batches raises and removes .tmp and .part* files."""
     mock_runner = MagicMock(spec=SilentProcessRunner)
     mock_locator = MagicMock(spec=BinaryLocator)
     mock_locator.locate.return_value = None
@@ -1084,16 +1179,18 @@ def test_build_batches_multipart_merge_cancellation_cleans_artifacts(
 
     out_dir = tmp_path / "dbs"
     work_dir = tmp_path / "cancel_work"
-    cancel_merge_ev = threading.Event()
+    cancel_assemble_ev = threading.Event()
 
-    def _run_cancel_on_merge(cmd, on_stdout_line=None, cancel_event=None, **kwargs):
-        Path(cmd[cmd.index("--dbase") + 1]).write_bytes(b"PART")
-        if "newmerge" in cmd and cancel_event is not None:
+    def _run_cancel_on_assemble(cmd, on_stdout_line=None, cancel_event=None, **kwargs):
+        Path(cmd[cmd.index("--dbase") + 1]).write_bytes(
+            b"TMP" if "assemble" in cmd else b"AFHB0001"
+        )
+        if "assemble" in cmd and cancel_event is not None:
             cancel_event.set()
             return ProcessResult(returncode=-1, stdout="", stderr="cancelled", command=tuple(cmd))
         return ProcessResult(returncode=0, stdout="", stderr="", command=tuple(cmd))
 
-    mock_runner.run_streaming.side_effect = _run_cancel_on_merge
+    mock_runner.run_streaming.side_effect = _run_cancel_on_assemble
     with pytest.raises(FingerprintBuilderCancelledError):
         service.build_batches(
             audio_files=tracks,
@@ -1101,8 +1198,63 @@ def test_build_batches_multipart_merge_cancellation_cleans_artifacts(
             archive_prefix="cancel_pack",
             work_dir=work_dir,
             worker_count=2,
-            cancel_event=cancel_merge_ev,
+            cancel_event=cancel_assemble_ev,
         )
+
+    assert list(out_dir.glob("*.pklz*")) == []
+    assert list(work_dir.glob("*.part*")) == []
+
+
+def test_build_batches_multipart_zero_hash_fast_path_rejects_without_tmp_pklz(
+    tmp_path: Path,
+) -> None:
+    """Zero-hash assemble stats reject cleanly with FingerprintBuilderError even when tmp_pklz is skipped."""
+    mock_runner = MagicMock(spec=SilentProcessRunner)
+    mock_locator = MagicMock(spec=BinaryLocator)
+    mock_locator.locate.return_value = None
+    service = FingerprintBuilderService(runner=mock_runner, locator=mock_locator)
+
+    tracks = [tmp_path / f"bad_{i:02d}.mp3" for i in range(16)]
+    for t in tracks:
+        t.write_bytes(b"NOT_AUDIO")
+
+    out_dir = tmp_path / "dbs"
+    work_dir = tmp_path / "zero_work"
+
+    def _run_zero_hash(cmd, on_stdout_line=None, **kwargs):
+        if "extract" in cmd:
+            Path(cmd[cmd.index("--dbase") + 1]).write_bytes(b"AFHB0001")
+            if on_stdout_line is not None:
+                on_stdout_line(f"wavfile2peaks: Error reading {tracks[0]} skipping")
+        else:
+            assert "assemble" in cmd
+            # Zero-hash fast path: assemble emits 0-hash stats and does NOT write tmp_pklz
+            if on_stdout_line is not None:
+                stats_json = json.dumps(
+                    {
+                        "track_count": 0,
+                        "total_hashes": 0,
+                        "stored_hashes": 0,
+                        "sample_rate": 11025,
+                        "hashbits": 20,
+                        "bucketsize": 100,
+                        "maxtime": 16384,
+                        "track_names": [],
+                    }
+                )
+                on_stdout_line(f"ASTERISMO_PKLZ_STATS {stats_json}")
+        return ProcessResult(returncode=0, stdout="", stderr="", command=tuple(cmd))
+
+    mock_runner.run_streaming.side_effect = _run_zero_hash
+    with patch("hash_table.HashTable", side_effect=AssertionError("Unexpected .pklz load")):
+        with pytest.raises(FingerprintBuilderError, match="Compiled 0 acoustic hashes"):
+            service.build_batches(
+                audio_files=tracks,
+                output_dir=out_dir,
+                archive_prefix="zero_pack",
+                work_dir=work_dir,
+                worker_count=2,
+            )
 
     assert list(out_dir.glob("*.pklz*")) == []
     assert list(work_dir.glob("*.part*")) == []
@@ -1111,7 +1263,7 @@ def test_build_batches_multipart_merge_cancellation_cleans_artifacts(
 def test_build_batches_multipart_fallback_single_load_when_stats_absent(
     tmp_path: Path,
 ) -> None:
-    """When ASTERISMO_PKLZ_STATS is omitted, build_batches loads .pklz once and populates stats."""
+    """When ASTERISMO_PKLZ_STATS is omitted on assemble, build_batches loads .pklz once and populates stats."""
     ensure_audfprint_importable()
     import hash_table
 
@@ -1126,10 +1278,14 @@ def test_build_batches_multipart_fallback_single_load_when_stats_absent(
 
     def _run_without_stats(cmd, on_stdout_line=None, **kwargs):
         db_path = Path(cmd[cmd.index("--dbase") + 1])
-        ht = hash_table.HashTable(hashbits=8, depth=8, maxtime=1024)
-        ht.params["samplerate"] = 11025
-        ht.store(r"C:\music\fallback.wav", np.array([[10, 12], [20, 34]], dtype=np.int32))
-        ht.save(str(db_path))
+        if "extract" in cmd:
+            db_path.write_bytes(b"AFHB0001")
+        else:
+            assert "assemble" in cmd
+            ht = hash_table.HashTable(hashbits=8, depth=8, maxtime=1024)
+            ht.params["samplerate"] = 11025
+            ht.store(r"C:\music\fallback.wav", np.array([[10, 12], [20, 34]], dtype=np.int32))
+            ht.save(str(db_path))
         return ProcessResult(returncode=0, stdout="", stderr="", command=tuple(cmd))
 
     mock_runner.run_streaming.side_effect = _run_without_stats
