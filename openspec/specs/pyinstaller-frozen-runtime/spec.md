@@ -30,7 +30,7 @@ Defines the complete cross-platform PyInstaller bundle specification, `_MEIPASS`
 - **THEN** both `EXE(...)` and `COLLECT(...)` SHALL set `upx=False`, `packaging/binaries.json` SHALL be included in `datas` targeting `"packaging"`, and `packaging/THIRD_PARTY_LICENSES.txt` SHALL NOT be included in `datas` or `binaries`.
 
 ### Requirement: Frozen-Safe Vendored audfprint Directory Resolution and Command Construction
-A centralized `audfprint` runtime helper (`src/core/fingerprinter/audfprint_runtime.py`) SHALL resolve the vendored `audfprint` directory under `sys._MEIPASS` when frozen and construct frozen-safe CLI commands for both `FingerprintBuilderService` and `DependencyDoctorService` without modifying vendored `audfprint` internals.
+A centralized `audfprint` runtime helper (`src/core/fingerprinter/audfprint_runtime.py`) SHALL resolve the vendored `audfprint` directory under `sys._MEIPASS` when frozen and construct frozen-safe CLI commands for both `FingerprintBuilderService` (single-part `new`, multi-part `extract` + `assemble`, and `merge`/`newmerge`) and `DependencyDoctorService`.
 
 #### Scenario: Frozen runtime resolves audfprint directory inside _MEIPASS
 - **GIVEN** a frozen runtime (`sys.frozen == True` with `sys._MEIPASS`)
@@ -43,8 +43,8 @@ A centralized `audfprint` runtime helper (`src/core/fingerprinter/audfprint_runt
 - **THEN** it SHALL return `[sys.executable, str(audfprint_dir / "audfprint.py"), *args]` (with `"-u"` inserted after `sys.executable` when `unbuffered=True`), and `PYTHONPATH` SHALL omit any trailing `os.pathsep` when existing `PYTHONPATH` is empty.
 
 #### Scenario: Frozen mode emits worker flag command for single-part, multi-part, merge, and doctor probes
-- **GIVEN** a frozen runtime (`sys.frozen == True`)
-- **WHEN** `DependencyDoctorService.check_audfprint()` or `FingerprintBuilderService.build_batch_subprocess()` (single-part, multi-part `>= 16` tracks, and `newmerge`) builds subprocess commands
+- **GIVEN** a frozen runtime (`sys.frozen == True`) on Windows, Linux, or macOS
+- **WHEN** `DependencyDoctorService.check_audfprint()` or `FingerprintBuilderService.build_batch_subprocess()` (single-part `new`, multi-part `>= 16` tracks `extract` + `assemble`, and `merge`/`newmerge`) builds subprocess commands
 - **THEN** every command SHALL be `[sys.executable, "--audfprint-worker", *args]` with NO `"-u"` flag and NO `audfprint.py` path argument, and `FingerprintBuilderService` subprocess environments SHALL set `PYTHONUNBUFFERED="1"` and omit setting `PYTHONPATH`.
 
 ### Requirement: Early Headless Worker Entrypoint in src/main.py Without Recursive GUI Launch
