@@ -22,8 +22,8 @@
 
 ## 5. End-to-End Integration and Full Regression Verification
 
-- [ ] 5.1 Update `test_real_multipart_subprocess_build_batches` in `tests/integration/test_pklz_pipeline.py` to assert exact deterministic input track ordering (`mp_res.stats.track_names == tuple(t.name for t in shared_wav_tracks)`), valid gzip `.pklz` readable by `HashTable`, zero leftover `.part*` artifacts, and catalog registration, and add an integration test for an all-unreadable multi-part batch rejecting cleanly without leaving `.pklz`/`.part*`/`.tmp` files or catalog entries; verify via `.venv/bin/pytest -m integration tests/integration/test_pklz_pipeline.py`.
-- [ ] 5.2 Run the full test suite (`.venv/bin/pytest`) and verify zero regressions across all unit tests, `AUDFPRINT_INTEGRITY_MARKERS`, `tests/unit/test_packaging_spec.py`, and frozen worker dispatch tests (`tests/unit/test_main_bootstrap.py`).
+- [x] 5.1 Update `test_real_multipart_subprocess_build_batches` in `tests/integration/test_pklz_pipeline.py` to assert exact deterministic input track ordering (`mp_res.stats.track_names == tuple(t.name for t in shared_wav_tracks)`), valid gzip `.pklz` readable by `HashTable`, zero leftover `.part*` artifacts, and catalog registration, and add an integration test for an all-unreadable multi-part batch rejecting cleanly without leaving `.pklz`/`.part*`/`.tmp` files or catalog entries; verify via `.venv/bin/pytest -m integration tests/integration/test_pklz_pipeline.py`.
+- [x] 5.2 Run the full test suite (`.venv/bin/pytest`) and verify zero regressions across all unit tests, `AUDFPRINT_INTEGRITY_MARKERS`, `tests/unit/test_packaging_spec.py`, and frozen worker dispatch tests (`tests/unit/test_main_bootstrap.py`).
 
 ## Workflow follow-up
 

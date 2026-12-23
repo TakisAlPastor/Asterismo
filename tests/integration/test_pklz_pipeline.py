@@ -15,6 +15,7 @@ from src.core.config.constants import (
 from src.core.database.catalog_repository import CatalogRepository
 from src.core.database.connection import DatabaseManager
 from src.core.fingerprinter.builder import (
+    FingerprintBuilderError,
     FingerprintBuilderService,
     ensure_audfprint_importable,
 )
@@ -210,7 +211,10 @@ def test_real_multipart_subprocess_build_batches(
     monkeypatch: pytest.MonkeyPatch,
     require_ffmpeg: None,
 ) -> None:
-    """Verify real multi-part subprocess newmerge via the public build_batches seam."""
+    """Verify real multi-part subprocess extract + assemble via the public build_batches seam."""
+    ensure_audfprint_importable()
+    import hash_table
+
     catalog_repo = CatalogRepository(memory_db)
     builder = FingerprintBuilderService(
         runner=SilentProcessRunner(),
@@ -221,10 +225,11 @@ def test_real_multipart_subprocess_build_batches(
     monkeypatch.setattr(builder_module, "AUDFPRINT_MIN_FILES_FOR_MULTIPART", 4)
     monkeypatch.setattr(builder_module, "AUDFPRINT_MIN_FILES_PER_PART", 2)
 
+    mp_out = tmp_path / "mp_out"
     mp_work = tmp_path / "mp_work"
     mp_results = builder.build_batches(
         audio_files=list(shared_wav_tracks),
-        output_dir=tmp_path / "mp_out",
+        output_dir=mp_out,
         archive_prefix="@MultipartPack",
         work_dir=mp_work,
         batch_size=10,
@@ -233,15 +238,77 @@ def test_real_multipart_subprocess_build_batches(
 
     assert len(mp_results) == 1
     mp_res = mp_results[0]
+    expected_names = tuple(t.name for t in shared_wav_tracks)
+    assert mp_res.pklz_path.is_file()
     assert mp_res.pklz_path.read_bytes()[:2] == b"\x1f\x8b"
     assert mp_res.unreadable_files == ()
     assert mp_res.stats.track_count == 4
     assert mp_res.stats.total_hashes > 0
-    assert sorted(mp_res.stats.track_names) == sorted(t.name for t in shared_wav_tracks)
+    assert mp_res.stats.track_names == expected_names
     assert all("/" not in name and "\\" not in name for name in mp_res.stats.track_names)
+
+    ht = hash_table.HashTable(str(mp_res.pklz_path))
+    assert tuple(ht.names) == expected_names
+    assert int(ht.totalhashes()) == mp_res.stats.total_hashes
+
     assert list(mp_work.glob("*.part*")) == []
+    assert list(mp_out.glob("*.part*")) == []
+    assert list(mp_out.glob("*.tmp")) == []
+
     assert mp_res.catalog_entry is not None
-    assert catalog_repo.get_by_path(mp_res.pklz_path) is not None
+    saved_entry = catalog_repo.get_by_path(mp_res.pklz_path)
+    assert saved_entry is not None
+    assert saved_entry.prefix_label == "@MultipartPack"
+    assert saved_entry.track_count == 4
+    assert saved_entry.total_hashes == mp_res.stats.total_hashes
+    assert saved_entry.sha256_hash == mp_res.stats.sha256_hash
+
+
+def test_real_multipart_subprocess_all_unreadable_rejects_cleanly(
+    tmp_path: Path,
+    memory_db: DatabaseManager,
+    monkeypatch: pytest.MonkeyPatch,
+    require_ffmpeg: None,
+) -> None:
+    """Verify an all-unreadable multi-part batch rejects cleanly with zero leftover files or catalog rows."""
+    catalog_repo = CatalogRepository(memory_db)
+    builder = FingerprintBuilderService(
+        runner=SilentProcessRunner(),
+        locator=BinaryLocator(),
+        catalog_repo=catalog_repo,
+    )
+
+    monkeypatch.setattr(builder_module, "AUDFPRINT_MIN_FILES_FOR_MULTIPART", 4)
+    monkeypatch.setattr(builder_module, "AUDFPRINT_MIN_FILES_PER_PART", 2)
+
+    corrupt_dir = tmp_path / "corrupt_inputs"
+    corrupt_dir.mkdir()
+    corrupt_tracks = []
+    for idx in range(4):
+        bad_wav = corrupt_dir / f"corrupt_{idx}.wav"
+        bad_wav.write_bytes(b"NOT_A_VALID_WAV")
+        corrupt_tracks.append(bad_wav)
+
+    mp_out = tmp_path / "mp_unreadable_out"
+    mp_work = tmp_path / "mp_unreadable_work"
+
+    with pytest.raises(FingerprintBuilderError):
+        builder.build_batches(
+            audio_files=corrupt_tracks,
+            output_dir=mp_out,
+            archive_prefix="@AllUnreadablePack",
+            work_dir=mp_work,
+            batch_size=10,
+            worker_count=2,
+        )
+
+    assert list(mp_out.rglob("*.pklz")) == [] if mp_out.exists() else True
+    assert list(mp_out.rglob("*.part*")) == [] if mp_out.exists() else True
+    assert list(mp_out.rglob("*.tmp")) == [] if mp_out.exists() else True
+    assert list(mp_work.rglob("*.pklz")) == [] if mp_work.exists() else True
+    assert list(mp_work.rglob("*.part*")) == [] if mp_work.exists() else True
+    assert list(mp_work.rglob("*.tmp")) == [] if mp_work.exists() else True
+    assert catalog_repo.list_entries() == []
 
 
 def test_real_linked_pklz_library_sync_offline_and_copy_to_builtin(
