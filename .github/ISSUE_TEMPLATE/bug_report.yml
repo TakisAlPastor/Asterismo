@@ -1,0 +1,77 @@
+name: Bug Report
+description: Report a crash, unexpected behavior, or broken workflow in Asterismo.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! Please fill in the details below so the issue can be reproduced and fixed quickly.
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System & Distribution
+      options:
+        - Windows (x64 portable .zip)
+        - Linux (x86_64 AppImage)
+        - Linux (x86_64 portable .tar.gz)
+        - Running from source (Windows)
+        - Running from source (Linux)
+        - Running from source (macOS)
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Asterismo Version
+      description: Release version (e.g. `v0.1.0`) or commit SHA if running from source.
+      placeholder: "e.g. v1.0.0 or commit SHA"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Affected Area
+      options:
+        - Multi-Engine Scanner
+        - Media Harvester
+        - Database Catalog
+        - Settings / Credentials / Webhooks
+        - Dependency Doctor / External Binaries
+        - App Startup / Packaging
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: A clear description of the bug and what you expected to happen instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      description: Exact steps to trigger the issue.
+      placeholder: |
+        1. Open Multi-Engine Scanner
+        2. Add candidate file '...'
+        3. Click 'Start Scan'
+        4. Observe error
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or Dependency Doctor Diagnostics (optional)
+      description: Paste relevant lines from the Activity & Diagnostics Log or the Dependency Doctor "Copy" button. Please remove any API keys or webhook URLs before posting.
+      render: text
+    validations:
+      required: false
