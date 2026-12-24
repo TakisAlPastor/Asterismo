@@ -26,8 +26,8 @@ body:
     id: version
     attributes:
       label: Asterismo Version
-      description: Release version (e.g. `v0.1.0`) or commit hash if running from source.
-      placeholder: "v0.1.0"
+      description: Release version (e.g. `v0.1.0`) or commit SHA if running from source.
+      placeholder: "e.g. v1.0.0 or commit SHA"
     validations:
       required: true
 

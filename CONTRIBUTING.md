@@ -49,9 +49,9 @@ Please keep contributions aligned with the existing structure and invariants:
 - **Cross-platform compatibility**: Preserve compatibility across Windows and Linux (use `pathlib.Path`, avoid shell-specific assumptions, and keep subprocess handling safe for frozen PyInstaller builds).
 - **Secrets & third-party binaries**: Never hardcode, log, or commit API keys, webhooks, `.secrets.json`, or third-party binaries
 
-### Reference Documentation (Optional)
+### Reference Documentation
 
-The maintainer uses [OpenSpec](openspec/) (`openspec/specs/`) for behavioral specifications and `DESIGN.md` / `PRODUCT.md` for UI and product guidelines. **You do not need to learn or use OpenSpec or any specific AI tooling to contribute**, these documents are simply available as reference if you want to understand existing design decisions.
+The repository includes behavioral specifications under [`openspec/specs/`](openspec/specs/) along with [`DESIGN.md`](DESIGN.md) and [`PRODUCT.md`](PRODUCT.md) for UI and product guidelines. These documents are useful reference material for understanding existing design decisions, though you do not need to learn or use OpenSpec to submit a contribution.
 
 ## Pull Request Titles & Conventional Commits
 
@@ -69,10 +69,14 @@ Only use `feat`, `fix`, or `perf` when the change has direct user-visible impact
 
 ## AI-Assisted Contributions
 
-AI-assisted contributions are welcome as long as **you take full responsibility for the code**:
+Asterismo itself is developed using AI coding agents under a structured engineering workflow—relying on **OpenSpec** for behavioral specifications, **TDD** for domain logic and bug fixes, **Impeccable** (`DESIGN.md` / `PRODUCT.md`) for UI consistency, and automated cross-platform CI as a safety net.
 
-- Read, understand, and locally test every line you submit.
-- Keep diffs minimal and scoped to the issue—unreviewed bulk refactors or low-context generated PRs may be closed without review.
+Both manual and AI-assisted contributions are welcome (especially idiomatic Python and PySide6 improvements). If you contribute with an AI agent, I **strongly recommend** following a similar discipline to keep changes consistent with the codebase:
+
+- Feed your agent relevant specs from `openspec/specs/` and guidelines from `DESIGN.md` before generating code.
+- Use a test-first (TDD) workflow for domain logic, persistence, and bug fixes.
+- Understand, and locally test what you submit.
+- Keep diffs minimal and scoped to a single issue—unreviewed bulk refactors or low-context generated PRs may be closed without review.
 
 ## Reporting Security Issues
 

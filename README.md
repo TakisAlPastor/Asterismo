@@ -61,7 +61,9 @@ Asterismo is conceptually and functionally inspired by:
 - [**Fingerprinter**](https://github.com/EierkuchenHD/fingerprinter): For pioneering automated batch downloading via `yt-dlp`, audio segmentation, and `.pklz` acoustic database compilation.
 - [**audfprint**](https://github.com/dpwe/audfprint) (and the [WerZatSong fork](https://github.com/Nel80s/WerZatSong/tree/main/libs/audfprint)): The landmark-based acoustic fingerprinting algorithm powering local lostwave databases.
 
-*(Note: Asterismo is an independent reimplementation built from scratch; it does not reuse the codebases of WerZatSonGUI or Fingerprinter).*
+This is an independent reimplementation built from scratch; it does not reuse the codebases of WerZatSonGUI or Fingerprinter.
+
+*(Development note: Asterismo is built using AI-assisted engineering workflows backed by behavioral specifications in `openspec/`, test-driven development, and automated cross-platform CI. See [CONTRIBUTING.md](CONTRIBUTING.md) for details.)*
 
 ## License
 
