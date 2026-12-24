@@ -13,6 +13,7 @@ from src.core.fingerprinter.catalog_service import (
     CatalogService,
     CatalogServiceCancelledError,
     CatalogServiceError,
+    call_with_optional_cancel_event,
 )
 from src.ui import strings as ui_strings
 
@@ -228,9 +229,17 @@ class CatalogTrackLoaderWorker(QObject):
         try:
             if self._cancel_event.is_set():
                 return
-            track_names = self._service.get_database_track_names(self._file_path)
+            track_names = call_with_optional_cancel_event(
+                self._service.get_database_track_names,
+                self._file_path,
+                cancel_event=self._cancel_event,
+            )
             if not self._cancel_event.is_set():
                 self.tracks_loaded.emit(self._request_id, track_names)
+        except CatalogServiceCancelledError:
+            logger.info(
+                "CatalogTrackLoaderWorker cancelled for %s.", self._file_path.name
+            )
         except Exception as exc:
             logger.warning(
                 "CatalogTrackLoaderWorker failed for %s: %s", self._file_path.name, exc

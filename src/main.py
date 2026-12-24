@@ -40,6 +40,7 @@ from src.core.matcher.candidate_reconciler import CandidateReconciler
 from src.core.matcher.local_matcher import LocalMatcherService
 from src.core.fingerprinter.builder import FingerprintBuilderService
 from src.core.fingerprinter.catalog_service import CatalogService
+from src.core.fingerprinter.memory_coordinator import PklzMemoryCoordinator
 from src.core.harvester.audio_splitter import AudioSplitterService
 from src.core.harvester.service import HarvesterService
 from src.core.harvester.web_crawler import WebDirectoryCrawler
@@ -99,6 +100,7 @@ def _bootstrap_with_resources(
             process_runner=doctor_process_runner,
         )
 
+        memory_coordinator = PklzMemoryCoordinator()
         audio_splitter = AudioSplitterService(
             runner=process_runner,
             locator=binary_locator,
@@ -107,6 +109,7 @@ def _bootstrap_with_resources(
             runner=process_runner,
             locator=binary_locator,
             catalog_repo=catalog_repo,
+            memory_coordinator=memory_coordinator,
         )
         web_crawler = WebDirectoryCrawler()
 
@@ -121,6 +124,7 @@ def _bootstrap_with_resources(
         catalog_service = CatalogService(
             catalog_repo=catalog_repo,
             builder=builder_service,
+            memory_coordinator=memory_coordinator,
         )
         catalog_service.ensure_builtin_source(app_settings.paths.db_dir)
         candidate_repo = CandidateRepository(db=db_manager)
@@ -132,6 +136,7 @@ def _bootstrap_with_resources(
             candidate_repo=candidate_repo,
             locator=binary_locator,
             runner=process_runner,
+            memory_coordinator=memory_coordinator,
         )
         # 4. Initialize Qt Application
         app = QApplication.instance()

@@ -9,10 +9,13 @@ used for the audfprint fingerprinter.
 """
 from __future__ import division, print_function
 
+import _codecs
+import dataclasses
 import gzip
 import math
 import os
 import random
+import struct
 import sys
 
 import numpy as np
@@ -569,7 +572,7 @@ class _SafeHashTableStub(HashTable):
         )
 
 
-def _validate_unpickled_hash_table(temp):
+def _validate_unpickled_hash_table(temp, allow_skipped_table=False):
     """Validate an unpickled HashTable object before mutating target state."""
     if not isinstance(temp, HashTable):
         raise pickle.UnpicklingError(
@@ -580,6 +583,16 @@ def _validate_unpickled_hash_table(temp):
         raise pickle.UnpicklingError(
             f"Incomplete HashTable payload; missing attributes: {', '.join(missing)}"
         )
+    if allow_skipped_table:
+        if not isinstance(temp.table, (np.ndarray, _SkippedTableArray)):
+            raise pickle.UnpicklingError(
+                f"Invalid HashTable table type: {type(temp.table).__name__}"
+            )
+    else:
+        if isinstance(temp.table, (_SkippedTableArray, _SkippedTableBuffer)):
+            raise pickle.UnpicklingError(
+                "Skipped table sentinel is not valid for full HashTable load"
+            )
     if not (hasattr(temp, "maxtimebits") or hasattr(temp, "maxtime")):
         raise pickle.UnpicklingError(
             "Incomplete HashTable payload; missing 'maxtimebits' or 'maxtime'"
@@ -592,3 +605,371 @@ def _validate_unpickled_hash_table(temp):
         raise pickle.UnpicklingError(
             f"Invalid HashTable params type: {type(temp.params).__name__}"
         )
+
+
+@dataclasses.dataclass(frozen=True)
+class HashTableMetadata:
+    """Lightweight metadata extracted from a .pklz archive without allocating table."""
+
+    names: list
+    counts: np.ndarray
+    hashesperid: np.ndarray
+    hashbits: int
+    depth: int
+    maxtimebits: int
+    ht_version: int
+    params: dict
+    total_hashes: int
+    stored_hashes: int
+    dropped_hashes: int
+    table_skipped: bool = False
+
+
+class _SkippedTableBuffer(object):
+    """Sentinel representing raw bytes skipped while streaming HashTable.table."""
+
+    __slots__ = ("nbytes",)
+
+    def __init__(self, nbytes):
+        self.nbytes = nbytes
+
+
+class _SkippedTableArray(object):
+    """Sentinel representing a skipped HashTable.table ndarray without allocating it."""
+
+    __slots__ = ("shape", "dtype", "nbytes")
+
+    def __init__(self, shape, dtype, nbytes):
+        self.shape = shape
+        self.dtype = dtype
+        self.nbytes = nbytes
+
+
+class _MetadataFallbackRequired(Exception):
+    """Internal signal that a valid archive layout requires allowlisted full loading."""
+
+
+def _metadata_frombuffer(buf, dtype, shape, order):
+    """Intercept NumPy protocol-5 _frombuffer calls for skipped table buffers."""
+    if isinstance(buf, _SkippedTableBuffer):
+        return _SkippedTableArray(shape=shape, dtype=dtype, nbytes=buf.nbytes)
+    real_frombuffer = (
+        np._core.numeric._frombuffer
+        if _HAS_NUMPY_MODERN_CORE
+        else np.core.numeric._frombuffer
+    )
+    return real_frombuffer(buf, dtype, shape, order)
+
+
+def _metadata_codecs_encode(obj, encoding="utf-8", errors="strict"):
+    """Pass skipped table buffers through protocol-2 _codecs.encode unchanged."""
+    if isinstance(obj, _SkippedTableBuffer):
+        return obj
+    return _codecs.encode(obj, encoding, errors)
+
+
+class _MetadataOnlyUnpickler(pickle._Unpickler):
+    """Allowlist-enforced streaming unpickler that skips allocating HashTable.table."""
+
+    dispatch = pickle._Unpickler.dispatch.copy()
+
+    def find_class(self, module, name):
+        if name == "HashTable" and module in _HASH_TABLE_ALLOWED_MODULES:
+            return _SafeHashTableStub
+        rewritten_module = _rewrite_numpy_core_module(module)
+        if (rewritten_module, name) not in _ALLOWED_PICKLE_GLOBALS:
+            raise pickle.UnpicklingError(
+                f"Disallowed pickle global: {module}.{name}"
+            )
+        if name == "_frombuffer" and rewritten_module.endswith(".numeric"):
+            return _metadata_frombuffer
+        if rewritten_module == "_codecs" and name == "encode":
+            return _metadata_codecs_encode
+        return super().find_class(rewritten_module, name)
+
+    @staticmethod
+    def _is_ndarray_setstate_prefix(items):
+        return (
+            len(items) == 4
+            and isinstance(items[0], int)
+            and not isinstance(items[0], bool)
+            and isinstance(items[1], tuple)
+            and isinstance(items[2], np.dtype)
+            and isinstance(items[3], bool)
+        )
+
+    def _is_reading_table_buffer(self):
+        """Return True only when the next payload opcode is the root HashTable.table buffer."""
+        if len(self.metastack) < 2:
+            return False
+        root_frame = self.metastack[0]
+        if not (
+            len(root_frame) == 2
+            and isinstance(root_frame[0], HashTable)
+            and isinstance(root_frame[1], dict)
+        ):
+            return False
+        dict_items = self.metastack[1]
+        if (
+            len(dict_items) < 2
+            or (len(dict_items) % 2 != 0)
+            or dict_items[-2] != "table"
+        ):
+            return False
+        target = dict_items[-1]
+        if target is _metadata_frombuffer:
+            return len(self.metastack) == 2 and len(self.stack) == 0
+        if isinstance(target, np.ndarray):
+            if len(self.metastack) == 2:
+                if self._is_ndarray_setstate_prefix(self.stack):
+                    return True
+                if (
+                    len(self.stack) == 5
+                    and self.stack[4] is _metadata_codecs_encode
+                    and self._is_ndarray_setstate_prefix(self.stack[:4])
+                ):
+                    return True
+            elif len(self.metastack) == 3 and len(self.stack) == 0:
+                inner = self.metastack[2]
+                if (
+                    len(inner) == 5
+                    and inner[4] is _metadata_codecs_encode
+                    and self._is_ndarray_setstate_prefix(inner[:4])
+                ):
+                    return True
+        return False
+
+    def _drain_skipped_bytes(self, n):
+        """Discard *n* payload bytes in bounded chunks and push a skipped-buffer sentinel."""
+        if n > sys.maxsize:
+            raise pickle.UnpicklingError(
+                f"Skipped payload exceeds system's maximum size of {sys.maxsize} bytes"
+            )
+        remaining = n
+        chunk_size = PKLZ_STREAM_READ_CHUNK_BYTES
+        while remaining > 0:
+            chunk = self.read(min(remaining, chunk_size))
+            if not chunk:
+                raise EOFError
+            remaining -= len(chunk)
+        self.append(_SkippedTableBuffer(nbytes=n))
+
+    def load_frame(self):
+        frame_size, = struct.unpack("<Q", self.read(8))
+        if frame_size > sys.maxsize:
+            raise ValueError("frame size > sys.maxsize: %d" % frame_size)
+        if frame_size > PKLZ_STREAM_READ_CHUNK_BYTES:
+            # PEP 3154 FRAME is a read-ahead hint; skip full-frame buffering for oversized
+            # frames so large table payloads stream without allocating the whole frame.
+            if self._unframer.current_frame and self._unframer.current_frame.read() != b"":
+                raise pickle.UnpicklingError(
+                    "beginning of a new frame before end of current frame"
+                )
+            self._unframer.current_frame = None
+            return
+        self._unframer.load_frame(frame_size)
+
+    dispatch[pickle.FRAME[0]] = load_frame
+
+    def load_bytearray8(self):
+        n, = struct.unpack("<Q", self.read(8))
+        if self._is_reading_table_buffer():
+            self._drain_skipped_bytes(n)
+            return
+        if n > sys.maxsize:
+            raise pickle.UnpicklingError(
+                "BYTEARRAY8 exceeds system's maximum size of %d bytes" % sys.maxsize
+            )
+        b = bytearray(n)
+        self.readinto(b)
+        self.append(b)
+
+    dispatch[pickle.BYTEARRAY8[0]] = load_bytearray8
+
+    def load_binbytes8(self):
+        n, = struct.unpack("<Q", self.read(8))
+        if self._is_reading_table_buffer():
+            self._drain_skipped_bytes(n)
+            return
+        if n > sys.maxsize:
+            raise pickle.UnpicklingError(
+                "BINBYTES8 exceeds system's maximum size of %d bytes" % sys.maxsize
+            )
+        self.append(self.read(n))
+
+    dispatch[pickle.BINBYTES8[0]] = load_binbytes8
+
+    def load_binbytes(self):
+        n, = struct.unpack("<I", self.read(4))
+        if self._is_reading_table_buffer():
+            self._drain_skipped_bytes(n)
+            return
+        if n > sys.maxsize:
+            raise pickle.UnpicklingError(
+                "BINBYTES exceeds system's maximum size of %d bytes" % sys.maxsize
+            )
+        self.append(self.read(n))
+
+    dispatch[pickle.BINBYTES[0]] = load_binbytes
+
+    def load_short_binbytes(self):
+        n = self.read(1)[0]
+        if self._is_reading_table_buffer():
+            self._drain_skipped_bytes(n)
+            return
+        self.append(self.read(n))
+
+    dispatch[pickle.SHORT_BINBYTES[0]] = load_short_binbytes
+
+    def load_binunicode(self):
+        n, = struct.unpack("<I", self.read(4))
+        if self._is_reading_table_buffer():
+            self._drain_skipped_bytes(n)
+            return
+        if n > sys.maxsize:
+            raise pickle.UnpicklingError(
+                "BINUNICODE exceeds system's maximum size of %d bytes" % sys.maxsize
+            )
+        self.append(str(self.read(n), "utf-8", "surrogatepass"))
+
+    dispatch[pickle.BINUNICODE[0]] = load_binunicode
+
+    def load_binunicode8(self):
+        n, = struct.unpack("<Q", self.read(8))
+        if self._is_reading_table_buffer():
+            self._drain_skipped_bytes(n)
+            return
+        if n > sys.maxsize:
+            raise pickle.UnpicklingError(
+                "BINUNICODE8 exceeds system's maximum size of %d bytes" % sys.maxsize
+            )
+        self.append(str(self.read(n), "utf-8", "surrogatepass"))
+
+    dispatch[pickle.BINUNICODE8[0]] = load_binunicode8
+
+    def load_binstring(self):
+        n, = struct.unpack("<i", self.read(4))
+        if n < 0:
+            raise pickle.UnpicklingError("BINSTRING pickle has negative byte count")
+        if self._is_reading_table_buffer():
+            self._drain_skipped_bytes(n)
+            return
+        self.append(self._decode_string(self.read(n)))
+
+    dispatch[pickle.BINSTRING[0]] = load_binstring
+
+    def load_short_binstring(self):
+        n = self.read(1)[0]
+        if self._is_reading_table_buffer():
+            self._drain_skipped_bytes(n)
+            return
+        self.append(self._decode_string(self.read(n)))
+
+    dispatch[pickle.SHORT_BINSTRING[0]] = load_short_binstring
+
+    def load_build(self):
+        if len(self.stack) >= 2:
+            state = self.stack[-1]
+            inst = self.stack[-2]
+            if (
+                isinstance(inst, np.ndarray)
+                and isinstance(state, tuple)
+                and len(state) == 5
+                and isinstance(state[4], _SkippedTableBuffer)
+            ):
+                self.stack.pop()
+                self.stack[-1] = _SkippedTableArray(
+                    shape=state[1],
+                    dtype=state[2],
+                    nbytes=state[4].nbytes,
+                )
+                return
+        pickle._Unpickler.load_build(self)
+
+    dispatch[pickle.BUILD[0]] = load_build
+
+
+def _contains_skipped_sentinel(value, _seen=None):
+    """Return True if *value* or any nested container holds a skipped-table sentinel."""
+    if isinstance(value, (_SkippedTableBuffer, _SkippedTableArray)):
+        return True
+    if isinstance(value, (int, float, bool, str, bytes, bytearray, np.ndarray)) or value is None:
+        return False
+    if _seen is None:
+        _seen = set()
+    obj_id = id(value)
+    if obj_id in _seen:
+        return False
+    _seen.add(obj_id)
+    if isinstance(value, dict):
+        return any(
+            _contains_skipped_sentinel(k, _seen) or _contains_skipped_sentinel(v, _seen)
+            for k, v in value.items()
+        )
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return any(_contains_skipped_sentinel(item, _seen) for item in value)
+    if hasattr(value, "__dict__"):
+        return _contains_skipped_sentinel(value.__dict__, _seen)
+    return False
+
+
+def load_pkl_metadata(name, file_object=None):
+    """Read HashTable metadata from a .pklz or uncompressed pickle without allocating table."""
+    if file_object is not None:
+        temp = _MetadataOnlyUnpickler(file_object, **pickle_options).load()
+    else:
+        with open(name, "rb") as raw_f:
+            magic = raw_f.read(2)
+            if magic != b"\x1f\x8b":
+                raw_f.seek(0)
+                temp = _MetadataOnlyUnpickler(raw_f, **pickle_options).load()
+            else:
+                temp = None
+        if magic == b"\x1f\x8b":
+            with gzip.open(name, "rb") as f:
+                chunked = _ChunkedGzipReader(f, PKLZ_STREAM_READ_CHUNK_BYTES)
+                temp = _MetadataOnlyUnpickler(chunked, **pickle_options).load()
+                # Trigger gzip EOF trailer (CRC32/ISIZE) verification even when
+                # framed pickle protocols stop at the exact last payload byte.
+                chunked.read(1)
+
+    _validate_unpickled_hash_table(temp, allow_skipped_table=True)
+
+    for attr_name, attr_val in temp.__dict__.items():
+        if attr_name != "table" and _contains_skipped_sentinel(attr_val):
+            raise _MetadataFallbackRequired(
+                f"Skipped table sentinel leaked into metadata attribute '{attr_name}'"
+            )
+
+    if temp.ht_version < HT_OLD_COMPAT_VERSION:
+        raise ValueError(
+            "Version of " + name + " is " + str(temp.ht_version)
+            + " which is not at least " + str(HT_OLD_COMPAT_VERSION)
+        )
+
+    if hasattr(temp, "maxtimebits"):
+        maxtimebits = temp.maxtimebits
+    else:
+        maxtimebits = _bitsfor(temp.maxtime)
+
+    ht_version = HT_VERSION if temp.ht_version < HT_COMPAT_VERSION else temp.ht_version
+    counts = temp.counts
+    depth = temp.depth
+    total_hashes = int(np.sum(counts))
+    stored_hashes = int(np.sum(np.minimum(depth, counts)))
+    dropped_hashes = total_hashes - stored_hashes
+
+    return HashTableMetadata(
+        names=temp.names,
+        counts=counts,
+        hashesperid=np.array(temp.hashesperid).astype(np.uint32),
+        hashbits=temp.hashbits,
+        depth=depth,
+        maxtimebits=maxtimebits,
+        ht_version=ht_version,
+        params=temp.params,
+        total_hashes=total_hashes,
+        stored_hashes=stored_hashes,
+        dropped_hashes=dropped_hashes,
+        table_skipped=isinstance(temp.table, _SkippedTableArray),
+    )

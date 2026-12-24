@@ -11,6 +11,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from src.core.config import STREAM_MAX_RETAINED_LINES
 from src.core.config.constants import (
     WIN32_CREATE_NO_WINDOW,
     WIN32_SW_HIDE,
@@ -618,3 +619,135 @@ class TestSilentProcessRunner:
             canceller.join(timeout=2.0)
 
         assert len(runner._active_processes) == 0
+
+    def test_run_streaming_caps_retained_tails_by_default_when_callback_provided(self) -> None:
+        """Verify run_streaming delivers all stdout lines to callback while capping retained stdout/stderr tails."""
+        assert STREAM_MAX_RETAINED_LINES == 200
+        runner = SilentProcessRunner()
+        total_lines = STREAM_MAX_RETAINED_LINES + 60
+        streamed: list[str] = []
+        script = (
+            "import sys\n"
+            f"for i in range({total_lines}):\n"
+            "    print(f'out_{i}')\n"
+            "    sys.stderr.write(f'err_{i}\\n')\n"
+            "sys.exit(3)\n"
+        )
+
+        result = runner.run_streaming(
+            [sys.executable, "-c", script],
+            on_stdout_line=streamed.append,
+            timeout=10.0,
+        )
+
+        assert result.returncode == 3
+        assert result.is_success is False
+        assert streamed == [f"out_{i}" for i in range(total_lines)]
+        expected_stdout_tail = [
+            f"out_{i}" for i in range(total_lines - STREAM_MAX_RETAINED_LINES, total_lines)
+        ]
+        expected_stderr_tail = [
+            f"err_{i}" for i in range(total_lines - STREAM_MAX_RETAINED_LINES, total_lines)
+        ]
+        assert result.stdout.splitlines() == expected_stdout_tail
+        assert result.stderr.splitlines() == expected_stderr_tail
+
+    def test_run_streaming_explicit_positive_max_retained_lines_cap(self) -> None:
+        """Verify explicit positive max_retained_lines bounds stdout while keeping stderr diagnostics bounded."""
+        runner = SilentProcessRunner()
+        total_lines = STREAM_MAX_RETAINED_LINES + 50
+        streamed: list[str] = []
+        script = (
+            "import sys\n"
+            f"for i in range({total_lines}):\n"
+            "    print(f'out_{i}')\n"
+            "    sys.stderr.write(f'err_{i}\\n')\n"
+        )
+
+        result = runner.run_streaming(
+            [sys.executable, "-c", script],
+            on_stdout_line=streamed.append,
+            max_retained_lines=10,
+            timeout=10.0,
+        )
+
+        assert result.is_success is True
+        assert streamed == [f"out_{i}" for i in range(total_lines)]
+        assert result.stdout.splitlines() == [
+            f"out_{i}" for i in range(total_lines - 10, total_lines)
+        ]
+        assert result.stderr.splitlines() == [
+            f"err_{i}" for i in range(total_lines - STREAM_MAX_RETAINED_LINES, total_lines)
+        ]
+
+        # Explicit positive cap without callback also bounds stdout and stderr
+        result_no_cb = runner.run_streaming(
+            [sys.executable, "-c", script],
+            max_retained_lines=5,
+            timeout=10.0,
+        )
+        assert result_no_cb.is_success is True
+        assert result_no_cb.stdout.splitlines() == [
+            f"out_{i}" for i in range(total_lines - 5, total_lines)
+        ]
+        assert result_no_cb.stderr.splitlines() == [
+            f"err_{i}" for i in range(total_lines - STREAM_MAX_RETAINED_LINES, total_lines)
+        ]
+
+    def test_run_streaming_zero_max_retained_lines_omits_stdout_keeps_callback_and_stderr(self) -> None:
+        """Verify max_retained_lines=0 returns empty stdout without suppressing callback or stderr diagnostics."""
+        runner = SilentProcessRunner()
+        total_lines = STREAM_MAX_RETAINED_LINES + 40
+        streamed: list[str] = []
+        script = (
+            "import sys\n"
+            f"for i in range({total_lines}):\n"
+            "    print(f'out_{i}')\n"
+            "    sys.stderr.write(f'err_{i}\\n')\n"
+        )
+
+        result = runner.run_streaming(
+            [sys.executable, "-c", script],
+            on_stdout_line=streamed.append,
+            max_retained_lines=0,
+            timeout=10.0,
+        )
+
+        assert result.is_success is True
+        assert streamed == [f"out_{i}" for i in range(total_lines)]
+        assert result.stdout == ""
+        assert result.stderr.splitlines() == [
+            f"err_{i}" for i in range(total_lines - STREAM_MAX_RETAINED_LINES, total_lines)
+        ]
+
+    def test_run_streaming_without_callback_or_cap_preserves_full_output(self) -> None:
+        """Verify run_streaming retains full stdout and stderr when on_stdout_line and max_retained_lines are None."""
+        runner = SilentProcessRunner()
+        total_lines = STREAM_MAX_RETAINED_LINES + 60
+        script = (
+            "import sys\n"
+            f"for i in range({total_lines}):\n"
+            "    print(f'out_{i}')\n"
+            "    sys.stderr.write(f'err_{i}\\n')\n"
+        )
+
+        result = runner.run_streaming(
+            [sys.executable, "-c", script],
+            timeout=10.0,
+        )
+
+        assert result.is_success is True
+        assert result.stdout.splitlines() == [f"out_{i}" for i in range(total_lines)]
+        assert result.stderr.splitlines() == [f"err_{i}" for i in range(total_lines)]
+
+    @patch("subprocess.Popen")
+    def test_run_streaming_negative_max_retained_lines_raises_before_spawning(
+        self, mock_popen: MagicMock
+    ) -> None:
+        """Verify negative max_retained_lines raises ValueError without spawning a subprocess."""
+        runner = SilentProcessRunner()
+
+        with pytest.raises(ValueError, match="max_retained_lines"):
+            runner.run_streaming(["dummy_cmd"], max_retained_lines=-1)
+
+        mock_popen.assert_not_called()

@@ -6,6 +6,7 @@ import gzip
 import io
 import logging
 import pickle
+import tracemalloc
 import warnings
 from pathlib import Path
 from unittest.mock import patch
@@ -938,5 +939,506 @@ class TestChunkedGzipStreamingDeserialization:
         assert stream.closed is False
         assert loaded_stream.names == source_ht.names
         assert np.array_equal(loaded_stream.table, source_ht.table)
+
+
+class TestLoadPklMetadataParityAndSkipping:
+    """Verify load_pkl_metadata() parity, table skipping, memory bounds, and oversized frames."""
+
+    @pytest.mark.parametrize("protocol", [0, 2, 3, 4, 5])
+    def test_load_pkl_metadata_matches_full_load_across_protocols_0_to_5(
+        self,
+        tmp_path: Path,
+        bare_hash_table: object,
+        protocol: int,
+    ) -> None:
+        source_ht = _make_populated_hash_table(bare_hash_table)
+        source_ht.params["table"] = "keep"
+        source_ht.params["nested"] = {"table": "also-keep"}
+        payload = pickle.dumps(source_ht, protocol=protocol)
+        pklz_path = _write_gzip_bytes(tmp_path / f"meta_proto_{protocol}.pklz", payload)
+
+        full_ht = pkg_hash_table.HashTable(hashbits=4, depth=2, maxtime=64)
+        full_ht.load_pkl(str(pklz_path))
+
+        meta = pkg_hash_table.load_pkl_metadata(str(pklz_path))
+
+        expected_total = int(np.sum(full_ht.counts))
+        expected_stored = int(np.sum(np.minimum(full_ht.depth, full_ht.counts)))
+        expected_dropped = expected_total - expected_stored
+
+        assert isinstance(meta, pkg_hash_table.HashTableMetadata)
+        assert meta.names == full_ht.names
+        assert np.array_equal(meta.counts, full_ht.counts)
+        assert np.array_equal(meta.hashesperid, full_ht.hashesperid)
+        assert meta.hashbits == full_ht.hashbits
+        assert meta.depth == full_ht.depth
+        assert meta.maxtimebits == full_ht.maxtimebits
+        assert meta.ht_version == full_ht.ht_version
+        assert meta.params == full_ht.params
+        assert meta.params["table"] == "keep"
+        assert meta.params["nested"] == {"table": "also-keep"}
+        assert meta.total_hashes == expected_total
+        assert meta.stored_hashes == expected_stored
+        assert meta.dropped_hashes == expected_dropped
+        if protocol >= 2:
+            assert meta.table_skipped is True
+
+    def test_load_pkl_metadata_supports_uncompressed_pickle(
+        self,
+        tmp_path: Path,
+        bare_hash_table: object,
+    ) -> None:
+        source_ht = _make_populated_hash_table(bare_hash_table)
+        source_ht.params["table"] = "keep"
+        raw_path = tmp_path / "meta_uncompressed.pklz"
+        source_ht.save(str(raw_path), compresslevel=0)
+
+        with patch.object(
+            pkg_hash_table.gzip,
+            "open",
+            side_effect=AssertionError("gzip.open must not be called for uncompressed pickles"),
+        ):
+            meta = pkg_hash_table.load_pkl_metadata(str(raw_path))
+
+        assert meta.names == source_ht.names
+        assert meta.params == source_ht.params
+        assert meta.params["table"] == "keep"
+        assert meta.hashbits == source_ht.hashbits
+        assert meta.depth == source_ht.depth
+        assert meta.maxtimebits == source_ht.maxtimebits
+        assert meta.ht_version == source_ht.ht_version
+        assert np.array_equal(meta.counts, source_ht.counts)
+        assert np.array_equal(meta.hashesperid, source_ht.hashesperid)
+        assert meta.table_skipped is True
+        raw_path.unlink()
+        assert not raw_path.exists()
+
+    @pytest.mark.parametrize(
+        "target_prefix",
+        [NUMPY_CORE_LEGACY_PREFIX, NUMPY_CORE_MODERN_PREFIX],
+    )
+    def test_load_pkl_metadata_numpy_1x_and_2x_prefixes_emit_zero_deprecation_warnings(
+        self,
+        tmp_path: Path,
+        bare_hash_table: object,
+        target_prefix: str,
+    ) -> None:
+        source_ht = _make_populated_hash_table(bare_hash_table)
+        raw = pickle.dumps(source_ht, protocol=2)
+        legacy_b = NUMPY_CORE_LEGACY_PREFIX.encode("ascii")
+        modern_b = NUMPY_CORE_MODERN_PREFIX.encode("ascii")
+
+        if target_prefix == NUMPY_CORE_LEGACY_PREFIX:
+            rewritten = raw.replace(modern_b, legacy_b)
+        else:
+            rewritten = raw.replace(legacy_b, modern_b)
+
+        pklz_path = _write_gzip_bytes(tmp_path / f"meta_numpy_{target_prefix}.pklz", rewritten)
+
+        with warnings.catch_warnings(record=True) as recorded:
+            warnings.simplefilter("always", DeprecationWarning)
+            meta = pkg_hash_table.load_pkl_metadata(str(pklz_path))
+
+        numpy_core_warnings = [
+            w for w in recorded
+            if issubclass(w.category, DeprecationWarning)
+            and NUMPY_CORE_LEGACY_PREFIX in str(w.message)
+        ]
+        assert numpy_core_warnings == []
+        assert meta.names == source_ht.names
+        assert np.array_equal(meta.counts, source_ht.counts)
+        assert meta.table_skipped is True
+
+    @pytest.mark.parametrize(
+        "encoded_module",
+        ["hash_table", "src.core.fingerprinter.audfprint.hash_table"],
+    )
+    def test_load_pkl_metadata_supports_dual_import_module_identities(
+        self,
+        tmp_path: Path,
+        bare_hash_table: object,
+        encoded_module: str,
+    ) -> None:
+        source_ht = _make_populated_hash_table(bare_hash_table)
+        raw = pickle.dumps(source_ht, protocol=2)
+        if encoded_module != "hash_table":
+            raw = raw.replace(
+                b"chash_table\nHashTable\n",
+                f"c{encoded_module}\nHashTable\n".encode("ascii"),
+            )
+            assert encoded_module.encode("ascii") in raw
+
+        pklz_path = _write_gzip_bytes(
+            tmp_path / f"meta_dual_{encoded_module.replace('.', '_')}.pklz",
+            raw,
+        )
+
+        bare_meta = bare_hash_table.load_pkl_metadata(str(pklz_path))
+        assert bare_meta.names == source_ht.names
+        assert bare_meta.table_skipped is True
+
+        pkg_meta = pkg_hash_table.load_pkl_metadata(str(pklz_path))
+        assert pkg_meta.names == source_ht.names
+        assert pkg_meta.table_skipped is True
+
+    @pytest.mark.parametrize("protocol", [2, 4, 5])
+    def test_load_pkl_metadata_skips_multi_mb_table_within_bounded_peak_memory(
+        self,
+        tmp_path: Path,
+        bare_hash_table: object,
+        protocol: int,
+    ) -> None:
+        # 2**15 * 64 * 4 bytes = 8 MiB table; counts is only 128 KiB.
+        ht = bare_hash_table.HashTable(hashbits=15, depth=64, maxtime=1024)
+        ht.store("Large Table Track", [(10, 100), (20, 200), (30, 300)])
+        ht.params["table"] = "keep"
+        assert ht.table.nbytes == 8 * 1024 * 1024
+
+        pklz_path = _write_gzip_bytes(
+            tmp_path / f"multi_mb_proto_{protocol}.pklz",
+            pickle.dumps(ht, protocol=protocol),
+        )
+        small_chunk = 256 * 1024
+
+        with patch.object(pkg_hash_table, "PKLZ_STREAM_READ_CHUNK_BYTES", small_chunk):
+            tracemalloc.start()
+            try:
+                meta = pkg_hash_table.load_pkl_metadata(str(pklz_path))
+                _current, peak = tracemalloc.get_traced_memory()
+            finally:
+                tracemalloc.stop()
+
+        assert meta.table_skipped is True
+        assert meta.names == ["Large Table Track"]
+        assert meta.params["table"] == "keep"
+        assert meta.total_hashes == 3
+        # Peak Python allocation must stay well below the 8 MiB table size.
+        assert peak < 4 * 1024 * 1024, f"Peak traced memory too high: {peak} bytes"
+
+    @pytest.mark.parametrize("protocol", [4, 5])
+    def test_load_pkl_metadata_handles_oversized_pickle_frame_without_full_buffering(
+        self,
+        tmp_path: Path,
+        bare_hash_table: object,
+        protocol: int,
+    ) -> None:
+        small_chunk = 512
+        source_ht = _make_multi_chunk_hash_table(bare_hash_table)
+        payload = pickle.dumps(source_ht, protocol=protocol)
+        assert len(payload) > small_chunk * 4
+        pklz_path = _write_gzip_bytes(tmp_path / f"oversized_frame_p{protocol}.pklz", payload)
+
+        spies: list[_RecordingGzipStream] = []
+        real_gzip_open = pkg_hash_table.gzip.open
+
+        def tracking_gzip_open(*args, **kwargs):
+            spy = _RecordingGzipStream(real_gzip_open(*args, **kwargs))
+            spies.append(spy)
+            return spy
+
+        with patch.object(pkg_hash_table, "PKLZ_STREAM_READ_CHUNK_BYTES", small_chunk):
+            with patch.object(pkg_hash_table.gzip, "open", side_effect=tracking_gzip_open):
+                meta = pkg_hash_table.load_pkl_metadata(str(pklz_path))
+
+        assert len(spies) == 1
+        spy = spies[0]
+        assert spy.closed is True
+        assert all(
+            size is not None and 0 <= size <= small_chunk
+            for size in spy.read_sizes
+        ), f"Unbounded read() sizes detected: {spy.read_sizes}"
+        assert all(
+            0 <= size <= small_chunk
+            for size in spy.readinto_sizes
+        ), f"Unbounded readinto() sizes detected: {spy.readinto_sizes}"
+        assert meta.table_skipped is True
+        assert meta.names == source_ht.names
+        assert np.array_equal(meta.counts, source_ht.counts)
+
+    def test_load_pkl_metadata_raises_fallback_when_skipped_table_leaks_via_memo(
+        self,
+        tmp_path: Path,
+        bare_hash_table: object,
+    ) -> None:
+        ht = _make_populated_hash_table(bare_hash_table)
+        # Alias ht.table inside params so pickle memoization reuses the skipped table object
+        ht.params["aliased_table"] = ht.table
+        pklz_path = _write_gzip_bytes(
+            tmp_path / "memo_leaked_table.pklz",
+            pickle.dumps(ht, protocol=5),
+        )
+
+        with pytest.raises(pkg_hash_table._MetadataFallbackRequired):
+            pkg_hash_table.load_pkl_metadata(str(pklz_path))
+
+
+class TestLoadPklMetadataSecurityAndLifecycle:
+    """Verify load_pkl_metadata() upholds allowlist safety, validation, and handle closure."""
+
+    @pytest.mark.parametrize(
+        ("module", "name"),
+        [
+            ("os", "system"),
+            ("posix", "system"),
+            ("nt", "system"),
+            ("subprocess", "Popen"),
+            ("builtins", "eval"),
+            ("builtins", "getattr"),
+        ],
+    )
+    def test_disallowed_globals_rejected_without_execution_or_fallback(
+        self,
+        tmp_path: Path,
+        module: str,
+        name: str,
+    ) -> None:
+        payload = _global_reduce_payload(module, name)
+        pklz_path = _write_gzip_bytes(tmp_path / f"meta_malicious_{module}_{name}.pklz", payload)
+
+        with patch("os.system", side_effect=AssertionError("os.system executed")):
+            with patch("subprocess.Popen", side_effect=AssertionError("Popen executed")):
+                with patch.object(
+                    pkg_hash_table.HashTable,
+                    "load_pkl",
+                    side_effect=AssertionError("Must not fall back to HashTable.load_pkl"),
+                ):
+                    with pytest.raises(pickle.UnpicklingError, match="Disallowed pickle global"):
+                        pkg_hash_table.load_pkl_metadata(str(pklz_path))
+
+    def test_uncompressed_disallowed_global_rejected_and_handle_closed(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        raw_bad = tmp_path / "meta_crafted_raw.pklz"
+        raw_bad.write_bytes(_global_reduce_payload("os", "system"))
+
+        with patch("os.system", side_effect=AssertionError("os.system executed")):
+            with pytest.raises(pickle.UnpicklingError, match="Disallowed pickle global"):
+                pkg_hash_table.load_pkl_metadata(str(raw_bad))
+
+        raw_bad.unlink()
+        assert not raw_bad.exists()
+
+    @pytest.mark.parametrize(
+        ("label", "payload"),
+        [
+            ("reduce", _global_reduce_payload("hash_table", "HashTable", arg="/nonexistent/evil.pklz")),
+            ("newobj_args", _newobj_with_args_payload("hash_table", "HashTable", arg="/nonexistent/evil.pklz")),
+            ("newobj_ex_kwargs", _newobj_ex_with_kwargs_payload("hash_table", "HashTable")),
+            ("reconstructor_str", _reconstructor_hashtable_base_payload("/nonexistent/evil.pklz")),
+            ("reconstructor_none", _reconstructor_hashtable_base_payload(None)),
+        ],
+    )
+    def test_constructor_abuse_rejected_without_init_or_fallback(
+        self,
+        tmp_path: Path,
+        label: str,
+        payload: bytes,
+    ) -> None:
+        pklz_path = _write_gzip_bytes(tmp_path / f"meta_abuse_{label}.pklz", payload)
+
+        with patch.object(
+            pkg_hash_table.HashTable,
+            "__init__",
+            side_effect=AssertionError("HashTable.__init__ must not run during unpickling"),
+        ):
+            with patch.object(
+                pkg_hash_table.HashTable,
+                "load_pkl",
+                side_effect=AssertionError("Must not fall back to HashTable.load_pkl"),
+            ):
+                with pytest.raises(pickle.UnpicklingError):
+                    pkg_hash_table.load_pkl_metadata(str(pklz_path))
+
+    @pytest.mark.parametrize(
+        "root_obj",
+        [
+            {"not": "a hash table"},
+            np.zeros((2, 2), dtype=np.uint32),
+            ["list", "root"],
+        ],
+    )
+    def test_non_hashtable_root_rejected_without_fallback(
+        self,
+        tmp_path: Path,
+        root_obj: object,
+    ) -> None:
+        pklz_path = _write_gzip_bytes(
+            tmp_path / "meta_non_ht_root.pklz",
+            pickle.dumps(root_obj, protocol=4),
+        )
+        with pytest.raises(pickle.UnpicklingError):
+            pkg_hash_table.load_pkl_metadata(str(pklz_path))
+
+    def test_empty_hashtable_shell_rejected(self, tmp_path: Path) -> None:
+        pklz_path = _write_gzip_bytes(
+            tmp_path / "meta_empty_shell.pklz",
+            _empty_hashtable_shell_payload(),
+        )
+        with pytest.raises(pickle.UnpicklingError):
+            pkg_hash_table.load_pkl_metadata(str(pklz_path))
+
+    @pytest.mark.parametrize(
+        ("mutated_field", "bad_value"),
+        [
+            ("hashesperid", None),
+            ("table", None),
+            ("ht_version", True),
+            ("params", "not-a-dict"),
+        ],
+    )
+    def test_incomplete_or_malformed_shell_rejected(
+        self,
+        tmp_path: Path,
+        mutated_field: str,
+        bad_value: object,
+    ) -> None:
+        valid_state = {
+            "ht_version": pkg_hash_table.HT_VERSION,
+            "params": {"k": "v"},
+            "hashbits": 9,
+            "depth": 7,
+            "maxtimebits": 14,
+            "table": np.zeros((1 << 4, 2), dtype=np.uint32),
+            "counts": np.zeros(1 << 4, dtype=np.int32),
+            "names": ["Partial"],
+            "hashesperid": np.zeros(1, dtype=np.uint32),
+        }
+        if bad_value is None:
+            del valid_state[mutated_field]
+        else:
+            valid_state[mutated_field] = bad_value
+
+        pklz_path = _write_gzip_bytes(
+            tmp_path / f"meta_partial_{mutated_field}.pklz",
+            _partial_hashtable_shell_payload(valid_state),
+        )
+        with pytest.raises(pickle.UnpicklingError):
+            pkg_hash_table.load_pkl_metadata(str(pklz_path))
+
+    def test_legacy_ht_version_below_compat_threshold_raises_value_error(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        legacy_state = {
+            "ht_version": pkg_hash_table.HT_OLD_COMPAT_VERSION - 1,
+            "params": {},
+            "hashbits": 4,
+            "depth": 2,
+            "maxtimebits": 10,
+            "table": np.zeros((1 << 4, 2), dtype=np.uint32),
+            "counts": np.zeros(1 << 4, dtype=np.int32),
+            "names": ["Old"],
+            "hashesperid": np.zeros(1, dtype=np.uint32),
+        }
+        pklz_path = _write_gzip_bytes(
+            tmp_path / "meta_legacy_version.pklz",
+            _partial_hashtable_shell_payload(legacy_state),
+        )
+        with pytest.raises(ValueError, match=str(pkg_hash_table.HT_OLD_COMPAT_VERSION)):
+            pkg_hash_table.load_pkl_metadata(str(pklz_path))
+
+    @pytest.mark.parametrize("corruption_mode", ["truncated", "corrupted_crc"])
+    def test_truncated_or_corrupted_gzip_fails_cleanly_and_closes_handle(
+        self,
+        tmp_path: Path,
+        bare_hash_table: object,
+        corruption_mode: str,
+    ) -> None:
+        small_chunk = 512
+        source_ht = _make_multi_chunk_hash_table(bare_hash_table)
+        valid_path = _write_gzip_bytes(
+            tmp_path / f"meta_source_{corruption_mode}.pklz",
+            pickle.dumps(source_ht, protocol=4),
+        )
+        raw_gz = valid_path.read_bytes()
+
+        corrupt_path = tmp_path / f"meta_bad_{corruption_mode}.pklz"
+        if corruption_mode == "truncated":
+            corrupt_path.write_bytes(raw_gz[: max(12, len(raw_gz) // 2)])
+        else:
+            tampered = bytearray(raw_gz)
+            tampered[-6] ^= 0xFF
+            tampered[-5] ^= 0xAA
+            corrupt_path.write_bytes(bytes(tampered))
+
+        spies: list[_RecordingGzipStream] = []
+        real_gzip_open = pkg_hash_table.gzip.open
+
+        def tracking_gzip_open(*args, **kwargs):
+            spy = _RecordingGzipStream(real_gzip_open(*args, **kwargs))
+            spies.append(spy)
+            return spy
+
+        with patch.object(pkg_hash_table, "PKLZ_STREAM_READ_CHUNK_BYTES", small_chunk):
+            with patch.object(pkg_hash_table.gzip, "open", side_effect=tracking_gzip_open):
+                with pytest.raises((EOFError, OSError, gzip.BadGzipFile, pickle.UnpicklingError)):
+                    pkg_hash_table.load_pkl_metadata(str(corrupt_path))
+
+        assert len(spies) == 1
+        assert spies[0].closed is True
+        corrupt_path.unlink()
+        assert not corrupt_path.exists()
+
+    def test_deterministic_gzip_handle_closure_on_success_and_failure(
+        self,
+        tmp_path: Path,
+        bare_hash_table: object,
+    ) -> None:
+        source_ht = _make_populated_hash_table(bare_hash_table)
+        valid_path = _write_gzip_bytes(
+            tmp_path / "meta_valid_close.pklz",
+            pickle.dumps(source_ht, protocol=4),
+        )
+        bad_path = _write_gzip_bytes(
+            tmp_path / "meta_bad_close.pklz",
+            _global_reduce_payload("os", "system"),
+        )
+
+        opened_handles: list[gzip.GzipFile] = []
+        real_gzip_open = pkg_hash_table.gzip.open
+
+        def tracking_open(*args, **kwargs):
+            fh = real_gzip_open(*args, **kwargs)
+            opened_handles.append(fh)
+            return fh
+
+        with patch.object(pkg_hash_table.gzip, "open", side_effect=tracking_open):
+            meta = pkg_hash_table.load_pkl_metadata(str(valid_path))
+        assert meta.names == source_ht.names
+        assert len(opened_handles) == 1
+        assert opened_handles[0].closed is True
+
+        with patch.object(pkg_hash_table.gzip, "open", side_effect=tracking_open):
+            with pytest.raises(pickle.UnpicklingError):
+                pkg_hash_table.load_pkl_metadata(str(bad_path))
+        assert len(opened_handles) == 2
+        assert opened_handles[1].closed is True
+        bad_path.unlink()
+        assert not bad_path.exists()
+
+    def test_caller_supplied_file_object_remains_open_even_when_falsy(
+        self,
+        tmp_path: Path,
+        bare_hash_table: object,
+    ) -> None:
+        source_ht = _make_populated_hash_table(bare_hash_table)
+        stream = _FalsyBytesStream()
+        unused_path = str(tmp_path / "meta_unused.pklz")
+        source_ht.save(unused_path, file_object=stream)
+        stream.seek(0)
+
+        with patch.object(
+            pkg_hash_table.gzip,
+            "open",
+            side_effect=AssertionError("gzip.open must not be called for caller file_object"),
+        ):
+            meta = pkg_hash_table.load_pkl_metadata(unused_path, file_object=stream)
+
+        assert stream.closed is False
+        assert meta.names == source_ht.names
+        assert meta.table_skipped is True
+        assert np.array_equal(meta.counts, source_ht.counts)
+
 
 
