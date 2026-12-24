@@ -1,10 +1,10 @@
-# Spec Delta
+# lightweight-pklz-metadata-inspection Specification
 
 ## Purpose
 
 Provides metadata-only `.pklz` acoustic database inspection without allocating the full hash table array, cross-service coordination for heavy full-table loads, and bounded diagnostic buffering for streaming subprocess execution across Windows, Linux, and macOS.
 
-## ADDED Requirements
+## Requirements
 
 ### Requirement: Metadata-Only .pklz Inspection Without Full Table Allocation
 The system SHALL extract `.pklz` archive metadata (`names`, `counts`, `hashesperid`, `hashbits`, `depth`, `maxtimebits`/`maxtime`, `ht_version`, and `params`) by streaming through the pickle payload while skipping allocation of the `table` array across pickle protocols 2–5, with safe allowlisted fallback for protocol 0, `.mat` files, or unusual valid layouts.
