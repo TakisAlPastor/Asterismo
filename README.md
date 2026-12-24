@@ -1,51 +1,70 @@
 # Asterismo
 
-**Asterismo** is a unified audio research tool for Windows and Linux. It brings together the whole process of grabbing media, building fingerprint databases, and identifying lostwaves into one single desktop app.
+**Asterismo** is a desktop audio research application for Windows and Linux. It combines media harvesting, `.pklz` acoustic fingerprint database management, and multi-engine lostwave identification into a single desktop app.
 
-1. **Archive Harvesting & Ingestion**: Downloading YouTube channels, sound archives, and mix-tapes, chopping up long audio files, and compiling `.pklz` landmark databases.
-2. **Song Identification & Acoustic Matching**: Running unknown snippets against local fingerprint collections as well as online recognition services, often trying out different pitch and speed tweaks to catch distorted or analog recordings.
+## Features
 
-**Asterismo** aims to roll this entire workflow into a clean, modern, all-in-one app.
+- **Multi-Engine Scanner**: Queue candidate audio snippets, run **Quick Scan** or **Long Scan** (pitch and analog speed-drift variations), and match against local `.pklz` databases and cloud services (**Shazam**, **AcoustID**, **AudioTag**). Supports CSV/JSON/Markdown report export, and Discord webhook alerts.
+- **Media Harvester**: Batch-download audio from YouTube, SoundCloud, and web directories or ingest local folders and compile `.pklz` landmark databases.
+- **Database Catalog**: Manage a `.pklz` library across different folders, and standalone `.pklz` files.
+
+## Download & Installation
+
+Download the latest version for your operating system from the [Releases page](https://github.com/TakisAlPastor/Asterismo/releases/latest):
+
+### Windows
+1. Download `Asterismo-<version>-windows-x64-portable.zip`.
+2. Extract the `.zip` folder anywhere you like (for example, `Documents` or `Desktop`).
+3. Open the extracted folder and double-click `Asterismo.exe` to launch the app.
+
+### Linux
+- **AppImage (recommended)**:
+  1. Download `Asterismo-<version>-x86_64.AppImage`.
+  2. Right-click the file → **Properties** → enable **Allow executing file as program** (or run `chmod +x Asterismo-*.AppImage`).
+  3. Double-click the file to launch Asterismo.
+- **Portable archive (`.tar.gz`)**: If AppImages are not supported on your system, download `Asterismo-<version>-linux-x86_64.tar.gz`, extract it, and run the `Asterismo` executable inside.
 
 ## External Binaries & Setup
 
-Asterismo uses `ffmpeg` (with automatic fallback when `librubberband` is not present), `ffprobe`, and `fpcalc` (Chromaprint) as external CLI tools.
+Asterismo uses `ffmpeg`, `ffprobe`, and `fpcalc` (Chromaprint) as external CLI tools. It checks its configured local `bin/` directory first and falls back to executables already installed on your system `PATH`. If `ffmpeg` or `ffprobe` is missing on launch, Asterismo displays a startup banner linking directly to **Dependency Doctor**, where you can install them atomically into a local directory with no administrator privileges required.
 
-- **System-first discovery**: Asterismo automatically checks its configured local `bin/` directory first and then falls back to executables already installed on your system `PATH`.
-- **In-app SHA-256-verified setup**: If `ffmpeg` or `ffprobe` is missing on launch, Asterismo displays a non-blocking startup banner linking directly to **Dependency Doctor**, where you can:
-  - Click **Download Missing Binaries** (Windows x64 & Linux x64) to fetch pinned upstream archives from `packaging/binaries.json`, verify SHA-256 checksums, and install atomically into your writable `bin/` directory with no administrator/`sudo` privileges required.
-  - Use **Microsoft `winget`** buttons on Windows, or copy the native package-manager command (`apt`, `dnf`, `pacman`, or `brew`) on Linux and macOS.
-- **Local development CLI**: When running from source, you can also provision `bin/` from the command line:
+## Running from Source
+
+Requires **Python 3.12+** and [`uv`](https://docs.astral.sh/uv/).
 
 ```bash
+# Install runtime and dev dependencies
+uv sync --group dev
+
+# (Optional) Provision and smoke-test pinned external binaries into bin/
 uv run python scripts/fetch_binaries.py --verify
+
+# Launch the desktop application
+uv run python -m src.main
+
+# Run the test suite
+uv run pytest
 ```
 
-Useful options:
+`scripts/fetch_binaries.py` options:
 - `--platform win-x64|linux-x64`: Override auto-detected target platform.
 - `--bin-dir <path>`: Destination directory for extracted executables (default: `bin/`).
 - `--manifest <path>`: Path to pinned binary manifest JSON (default: `packaging/binaries.json`).
 - `--force`: Re-download and re-extract binaries even if already present in `bin/`.
 - `--verify`: Smoke-test `ffmpeg -version`, `ffmpeg -filters` (`rubberband`), `ffprobe -version`, and `fpcalc -v`.
 
-## Release Distributions
-
-Automated releases (`.github/workflows/release.yml`) build and publish lean, self-contained application distributions bundling `packaging/binaries.json` (without redistributing third-party `ffmpeg`/`ffprobe`/`fpcalc` binaries) along with `SHA256SUMS.txt`:
-
-- **Windows (x64)**: `Asterismo-<version>-windows-x64-portable.zip` (portable directory archive; runtime state and downloaded binaries stored alongside the executable).
-- **Linux (x86_64) AppImage**: `Asterismo-<version>-x86_64.AppImage` (single-file executable; runtime state and downloaded binaries stored in `$XDG_DATA_HOME/Asterismo` or `~/.local/share/Asterismo`).
-- **Linux (x86_64) Portable Archive**: `Asterismo-<version>-linux-x86_64.tar.gz` (portable tarball for environments without FUSE).
-
 ## Functional Inspiration & Credits
 
-Asterismo is conceptually and functionally inspired by two foundational tools developed by the lostwave community:
+Asterismo is conceptually and functionally inspired by:
 
 - [**WerZatSonGUI**](https://github.com/LostwaveItalia/WerZatSonGUI): For establishing the multi-engine desktop workflow (Audfprint, Shazam, AcoustID, AudioTag) and tempo/pitch shift analysis.
 - [**Fingerprinter**](https://github.com/EierkuchenHD/fingerprinter): For pioneering automated batch downloading via `yt-dlp`, audio segmentation, and `.pklz` acoustic database compilation.
 - [**audfprint**](https://github.com/dpwe/audfprint) (and the [WerZatSong fork](https://github.com/Nel80s/WerZatSong/tree/main/libs/audfprint)): The landmark-based acoustic fingerprinting algorithm powering local lostwave databases.
 
-*(Note: Asterismo is an independent reimplementation built from scratch; it does not reuse the codebases of these tools).*
+This is an independent reimplementation built from scratch; it does not reuse the codebases of WerZatSonGUI or Fingerprinter.
 
-## 📄 License
+*(Development note: Asterismo is built using AI-assisted engineering workflows backed by behavioral specifications in `openspec/`, test-driven development, and automated cross-platform CI. See [CONTRIBUTING.md](CONTRIBUTING.md) for details.)*
+
+## License
 
 This project is licensed under the [MIT License](LICENSE).
