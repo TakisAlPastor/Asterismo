@@ -9,6 +9,10 @@ from typing import Any, Mapping
 from src.core.config.constants import (
     DEFAULT_ARCHIVE_DIRNAME,
     DEFAULT_DB_DIRNAME,
+    DEFAULT_DOWNLOAD_FORCE_IPV4,
+    DEFAULT_DOWNLOAD_MAX_RETRIES,
+    DEFAULT_DOWNLOAD_REQUEST_DELAY_SECONDS,
+    DEFAULT_DOWNLOAD_SOCKET_TIMEOUT_SECONDS,
     DEFAULT_FP_WORKER_COUNT,
     DEFAULT_LOGS_DIRNAME,
     DEFAULT_MAX_CONCURRENT_DOWNLOADS,
@@ -17,6 +21,12 @@ from src.core.config.constants import (
     DEFAULT_SPLIT_SEGMENT_SECONDS,
     DEFAULT_SPLIT_THRESHOLD_SECONDS,
     BIN_DIRNAME,
+    MAX_DOWNLOAD_MAX_RETRIES,
+    MAX_DOWNLOAD_REQUEST_DELAY_SECONDS,
+    MAX_DOWNLOAD_SOCKET_TIMEOUT_SECONDS,
+    MIN_DOWNLOAD_MAX_RETRIES,
+    MIN_DOWNLOAD_REQUEST_DELAY_SECONDS,
+    MIN_DOWNLOAD_SOCKET_TIMEOUT_SECONDS,
     MIN_POSITIVE_INT,
     REDACTED_SECRET_PLACEHOLDER,
     LOCAL_MATCH_MIN_HASH_THRESHOLD,
@@ -104,6 +114,7 @@ class HarvestTaskStatus(StrEnum):
     RUNNING = "running"
     PAUSED = "paused"
     COMPLETED = "completed"
+    PARTIAL = "partial"
     FAILED = "failed"
     SKIPPED = "skipped"
     STOPPED = "stopped"
@@ -218,6 +229,46 @@ class WorkspacePaths:
         )
 
 
+@dataclass(frozen=True, slots=True)
+class DownloadResilienceConfig:
+    """Validated network resilience parameters for media and web downloads."""
+
+    socket_timeout_seconds: int = DEFAULT_DOWNLOAD_SOCKET_TIMEOUT_SECONDS
+    max_retries: int = DEFAULT_DOWNLOAD_MAX_RETRIES
+    force_ipv4: bool = DEFAULT_DOWNLOAD_FORCE_IPV4
+    request_delay_seconds: float = DEFAULT_DOWNLOAD_REQUEST_DELAY_SECONDS
+
+    def __post_init__(self) -> None:
+        """Validate download resilience bounds and normalize scalar types."""
+        if (
+            self.socket_timeout_seconds < MIN_DOWNLOAD_SOCKET_TIMEOUT_SECONDS
+            or self.socket_timeout_seconds > MAX_DOWNLOAD_SOCKET_TIMEOUT_SECONDS
+        ):
+            raise ConfigurationError(
+                f"socket_timeout_seconds must be between {MIN_DOWNLOAD_SOCKET_TIMEOUT_SECONDS} "
+                f"and {MAX_DOWNLOAD_SOCKET_TIMEOUT_SECONDS}, got {self.socket_timeout_seconds}"
+            )
+        if (
+            self.max_retries < MIN_DOWNLOAD_MAX_RETRIES
+            or self.max_retries > MAX_DOWNLOAD_MAX_RETRIES
+        ):
+            raise ConfigurationError(
+                f"max_retries must be between {MIN_DOWNLOAD_MAX_RETRIES} "
+                f"and {MAX_DOWNLOAD_MAX_RETRIES}, got {self.max_retries}"
+            )
+        delay = float(self.request_delay_seconds)
+        if (
+            delay < MIN_DOWNLOAD_REQUEST_DELAY_SECONDS
+            or delay > MAX_DOWNLOAD_REQUEST_DELAY_SECONDS
+        ):
+            raise ConfigurationError(
+                f"request_delay_seconds must be between {MIN_DOWNLOAD_REQUEST_DELAY_SECONDS} "
+                f"and {MAX_DOWNLOAD_REQUEST_DELAY_SECONDS}, got {self.request_delay_seconds}"
+            )
+        object.__setattr__(self, "force_ipv4", bool(self.force_ipv4))
+        object.__setattr__(self, "request_delay_seconds", delay)
+
+
 @dataclass(slots=True)
 class AppSettings:
     """Portable application configuration stored in SQLite state store."""
@@ -229,11 +280,14 @@ class AppSettings:
     split_threshold_seconds: int = DEFAULT_SPLIT_THRESHOLD_SECONDS
     split_segment_seconds: int = DEFAULT_SPLIT_SEGMENT_SECONDS
     max_concurrent_downloads: int = DEFAULT_MAX_CONCURRENT_DOWNLOADS
+    download_socket_timeout_seconds: int = DEFAULT_DOWNLOAD_SOCKET_TIMEOUT_SECONDS
+    download_max_retries: int = DEFAULT_DOWNLOAD_MAX_RETRIES
+    download_force_ipv4: bool = DEFAULT_DOWNLOAD_FORCE_IPV4
+    download_request_delay_seconds: float = DEFAULT_DOWNLOAD_REQUEST_DELAY_SECONDS
     fp_worker_count: int = DEFAULT_FP_WORKER_COUNT
     keep_downloaded_audio: bool = False
     cookies_browser: BrowserCookieSource = BrowserCookieSource.NONE
     skip_already_fingerprinted: bool = True
-    extra_ytdlp_args: str = ""
     long_scan_semitones: tuple[float, ...] = DEFAULT_LONG_SCAN_SEMITONE_STEPS
     long_scan_speed_drifts: tuple[float,
                                   ...] = DEFAULT_LONG_SCAN_SPEED_DRIFT_STEPS
@@ -301,10 +355,51 @@ class AppSettings:
                 f"max_concurrent_downloads must be >= {MIN_POSITIVE_INT}, got {self.max_concurrent_downloads}"
             )
 
+        if (
+            self.download_socket_timeout_seconds < MIN_DOWNLOAD_SOCKET_TIMEOUT_SECONDS
+            or self.download_socket_timeout_seconds > MAX_DOWNLOAD_SOCKET_TIMEOUT_SECONDS
+        ):
+            raise ConfigurationError(
+                f"download_socket_timeout_seconds must be between {MIN_DOWNLOAD_SOCKET_TIMEOUT_SECONDS} "
+                f"and {MAX_DOWNLOAD_SOCKET_TIMEOUT_SECONDS}, got {self.download_socket_timeout_seconds}"
+            )
+
+        if (
+            self.download_max_retries < MIN_DOWNLOAD_MAX_RETRIES
+            or self.download_max_retries > MAX_DOWNLOAD_MAX_RETRIES
+        ):
+            raise ConfigurationError(
+                f"download_max_retries must be between {MIN_DOWNLOAD_MAX_RETRIES} "
+                f"and {MAX_DOWNLOAD_MAX_RETRIES}, got {self.download_max_retries}"
+            )
+
+        self.download_force_ipv4 = bool(self.download_force_ipv4)
+        self.download_request_delay_seconds = float(
+            self.download_request_delay_seconds
+        )
+        if (
+            self.download_request_delay_seconds < MIN_DOWNLOAD_REQUEST_DELAY_SECONDS
+            or self.download_request_delay_seconds > MAX_DOWNLOAD_REQUEST_DELAY_SECONDS
+        ):
+            raise ConfigurationError(
+                f"download_request_delay_seconds must be between {MIN_DOWNLOAD_REQUEST_DELAY_SECONDS} "
+                f"and {MAX_DOWNLOAD_REQUEST_DELAY_SECONDS}, got {self.download_request_delay_seconds}"
+            )
+
         if self.fp_worker_count < MIN_POSITIVE_INT:
             raise ConfigurationError(
                 f"fp_worker_count must be >= {MIN_POSITIVE_INT}, got {self.fp_worker_count}"
             )
+
+    @property
+    def download_resilience(self) -> DownloadResilienceConfig:
+        """Build a DownloadResilienceConfig snapshot from current settings."""
+        return DownloadResilienceConfig(
+            socket_timeout_seconds=self.download_socket_timeout_seconds,
+            max_retries=self.download_max_retries,
+            force_ipv4=self.download_force_ipv4,
+            request_delay_seconds=self.download_request_delay_seconds,
+        )
 
     @classmethod
     def default(cls, base_dir: Path) -> AppSettings:
@@ -321,11 +416,14 @@ class AppSettings:
             "split_threshold_seconds": self.split_threshold_seconds,
             "split_segment_seconds": self.split_segment_seconds,
             "max_concurrent_downloads": self.max_concurrent_downloads,
+            "download_socket_timeout_seconds": self.download_socket_timeout_seconds,
+            "download_max_retries": self.download_max_retries,
+            "download_force_ipv4": self.download_force_ipv4,
+            "download_request_delay_seconds": self.download_request_delay_seconds,
             "fp_worker_count": self.fp_worker_count,
             "keep_downloaded_audio": self.keep_downloaded_audio,
             "cookies_browser": str(self.cookies_browser.value),
             "skip_already_fingerprinted": self.skip_already_fingerprinted,
-            "extra_ytdlp_args": self.extra_ytdlp_args,
             "long_scan_semitones": list(self.long_scan_semitones),
             "long_scan_speed_drifts": list(self.long_scan_speed_drifts),
             "allow_cloud_long_scan": self.allow_cloud_long_scan,
@@ -353,6 +451,24 @@ class AppSettings:
                 data.get("split_segment_seconds", defaults.split_segment_seconds)),
             max_concurrent_downloads=int(
                 data.get("max_concurrent_downloads", defaults.max_concurrent_downloads)),
+            download_socket_timeout_seconds=int(
+                data.get(
+                    "download_socket_timeout_seconds",
+                    defaults.download_socket_timeout_seconds,
+                )
+            ),
+            download_max_retries=int(
+                data.get("download_max_retries", defaults.download_max_retries)
+            ),
+            download_force_ipv4=bool(
+                data.get("download_force_ipv4", defaults.download_force_ipv4)
+            ),
+            download_request_delay_seconds=float(
+                data.get(
+                    "download_request_delay_seconds",
+                    defaults.download_request_delay_seconds,
+                )
+            ),
             fp_worker_count=int(
                 data.get("fp_worker_count", defaults.fp_worker_count)),
             keep_downloaded_audio=bool(
@@ -361,8 +477,6 @@ class AppSettings:
                 "cookies_browser", defaults.cookies_browser),
             skip_already_fingerprinted=bool(
                 data.get("skip_already_fingerprinted", defaults.skip_already_fingerprinted)),
-            extra_ytdlp_args=str(
-                data.get("extra_ytdlp_args", defaults.extra_ytdlp_args)),
             long_scan_semitones=tuple(float(x) for x in data.get(
                 "long_scan_semitones", defaults.long_scan_semitones)),
             long_scan_speed_drifts=tuple(float(x) for x in data.get(
@@ -449,6 +563,7 @@ class HarvestTask:
     total_items: int = 0
     completed_items: int = 0
     skipped_items: int = 0
+    failed_items: int = 0
     error_message: str = ""
     created_at: str = ""
     updated_at: str = ""
@@ -470,6 +585,9 @@ class HarvestTask:
         if self.skipped_items < 0:
             raise ConfigurationError(
                 f"skipped_items must be >= 0, got {self.skipped_items}")
+        if self.failed_items < 0:
+            raise ConfigurationError(
+                f"failed_items must be >= 0, got {self.failed_items}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -485,6 +603,8 @@ class HarvestItemRecord:
     status: HarvestItemStatus = HarvestItemStatus.PENDING
     pklz_filename: str = ""
     fingerprinted_at: str | None = None
+    error_message: str = ""
+    local_path: str = ""
 
     def __post_init__(self) -> None:
         """Validate item key and task reference."""
