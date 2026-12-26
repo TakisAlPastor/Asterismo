@@ -1,0 +1,34 @@
+# Goldfish Review
+
+## Findings
+
+### Blocker
+1. **`PARTIAL` retry overwrites earlier `.pklz` databases** (`design.md:81` vs `src/core/fingerprinter/builder.py:130-150, 1048-1053`): `FingerprintBuilderService.build_batches()` hardcoded `overwrite=True`, which would overwrite `<prefix>-1.pklz` and destroy previously compiled tracks on `PARTIAL` retry. `builder.py` was also omitted from `proposal.md` Impact.
+2. **Per-track attribution and `STOPPED` staging resume gaps** (`design.md:80-81, 92` vs `src/core/harvester/audio_splitter.py:51-58, 334-345`, `src/core/harvester/ytdlp_adapter.py:217-220`, `src/core/harvester/service.py:467-473, 838`): `AudioSplitterService.process_directory()` lacked `original_path -> piece_paths` attribution, `YtDlpAdapter.download_track()` `mtime` glob fallback risked cross-worker file hijacking under concurrency >= 2, `harvest_items` lacked `local_path` for `STOPPED` resume, `WEB_DIRECTORY` basenames could collide across subfolders, and mid-split stops risked double-fingerprinting.
+3. **`PARTIAL` retry state transition and `skip_already_fingerprinted=False` conflict** (`design.md:85-86`, `spec.md:76-79, 99-102` vs `src/core/harvester/service.py:364-371, 484-488`): Retrying a `PARTIAL` task where remaining tracks fail again would downgrade `PARTIAL` to `FAILED` if computed only from current-run counts, and `Retry Failed` could re-download already-`FINGERPRINTED` tracks when `skip_already_fingerprinted=False`.
+
+### Major
+1. **`STOPPED` status persistence, cancellation exceptions, Skip coverage, and `ThreadPoolExecutor` blocking shutdown** (`design.md:51, 87, 92, 103`, `spec.md:17-20, 81-84` vs `src/core/harvester/service.py:396-509, 912-927`): `Stop` left tasks `RUNNING`, `*CancelledError` from splitter/builder fell into `except Exception` as `FAILED`, `Skip Link` was not propagated to crawler/splitter/builder, and `with ThreadPoolExecutor(...)` blocked on `wait=True`, risking `WORKER_SHUTDOWN_TIMEOUT_MS` (`5000ms`) violations.
+2. **`yt-dlp 2026.12.12` mismatches in `sleep_interval_requests`, custom `logger`, and `extract_info` cancellation** (`design.md:34, 48, 50` vs `src/core/harvester/ytdlp_adapter.py:130-136`): `sleep_interval_requests` calls blocking `time.sleep()`, `FileDownloader.report_retry()` logs via `logger.debug()`, and `extract_info()` wrapped `YtDlpCancelledError` as `YtDlpError`.
+3. **Incomplete model/repository/summary contracts and `UNIQUE(item_key)` cross-task sharing** (`design.md:82, 94-97, 130-132` vs `src/core/config/models.py:439-500`, `src/core/database/harvest_repository.py:165-308`, `src/core/harvester/service.py:75-82, 268-271`): Missing updates for `HarvestTask.failed_items`, `HarvestItemRecord.error_message`/`local_path`, `HarvestRunSummary.tasks_partial`, clearing `error_message` on `FINGERPRINTED`, resetting failed state in `reset_task_to_pending()`, and keying `mark_items_failed` by `item_key`.
+4. **Factory/crawler wiring and `WebDirectoryCrawler` root-crawl / `206` progress edge cases** (`design.md:55-63, 78` vs `src/core/harvester/service.py:95-104`, `src/core/harvester/web_crawler.py:314-368`): Missing replacement signatures for `ytdlp_factory` / `crawler_factory`, root crawl timeout swallowed into `COMPLETED` with 0 tracks, unsafe `Content-Length` parsing and missing offset on `206` progress, and unspecified pacing in `WebDirectoryCrawler`.
+5. **Error classification false positives and `Retry-After` / `429` ambiguity** (`design.md:68-76`, `spec.md:61` vs `src/core/harvester/ytdlp_adapter.py:206`): Unanchored substring matching risked false positives on embedded URLs/IDs, `Retry-After` headers are only available in `WebDirectoryCrawler` (`httpx`), and post-3-cycle `429` handling differed between `spec.md` and `design.md`.
+6. **Active-run queue mutation race and signal disconnect** (`design.md:93, 102` vs `src/ui/views/harvester_view.py:536-543, 762-770`): `_remove_btn` and `_clear_done_btn` stayed enabled during active runs (racing with `.staging_task_{id}` handles), and `retry_banner_changed` needed explicit disconnect in `shutdown_worker()`.
+
+### Nit
+1. **Missing `QDoubleSpinBox:disabled` QSS rule** (`src/ui/theme.py:584-587`).
+2. **Unredacted credentials/tokens in forwarded `yt-dlp` retry warnings** (`spec.md:15` vs `design.md:50`).
+3. **Missing `builder.py` and `audio_splitter.py` in `proposal.md` Impact** and clarifying `settings-inline-feedback` preservation.
+
+## Decisions & Applied Updates
+
+All 12 findings (3 Blockers, 6 Majors, 3 Nits) were approved by the user and applied directly to `proposal.md`, `specs/harvester-download-resilience/spec.md`, and `design.md`:
+- **Blocker 1**: Added `overwrite: bool = True` to `FingerprintBuilderService.build_batches()` (`overwrite=False` from `HarvesterService`) and `compiled_files` batch attribution; updated `proposal.md`, `spec.md`, and `design.md`.
+- **Blocker 2**: Added `AudioSplitDirectorySummary.source_map`, per-item isolated staging subdirectories (`.staging_task_{id}/{item_hash}/`), and `harvest_items.local_path` in `MIGRATION_V6` (with rollback); updated `proposal.md`, `spec.md`, and `design.md`.
+- **Blocker 3**: Defined cumulative task status calculation (`already_fingerprinted + newly_fingerprinted`) and mandatory skipping of `FINGERPRINTED` items on `Retry Failed` / `PARTIAL` retries regardless of `skip_already_fingerprinted`; updated `spec.md` and `design.md`.
+- **Major 1**: Added explicit `*CancelledError` handling, `STOPPED` persistence, stale `RUNNING` recovery, combined `stop|skip` cancel event across all pipeline stages, and non-blocking `ThreadPoolExecutor` teardown on cancel.
+- **Major 2 + Nit 2**: Moved cooperative request pacing into Asterismo's layer, enabled `debug`/`warning`/`error` retry forwarding with URL credential/token redaction in `YtDlpAdapter`'s logger, and re-raised `YtDlpCancelledError` in `extract_info()`.
+- **Major 3**: Specified all model, summary, and repository updates (`failed_items`, `error_message`, `local_path`, `tasks_partial`, `mark_items_downloaded`, `mark_items_failed` by `item_key`, clearing errors on `FINGERPRINTED`, and `reset_task_to_pending()`).
+- **Major 4**: Specified `ytdlp_factory` and `crawler_factory` contracts, root-URL crawl retry/error propagation, safe `Content-Length` + `206` cumulative progress, and cooperative pacing in `WebDirectoryCrawler`.
+- **Major 5**: Switched to anchored regex classification on stripped error reasons, scoped `Retry-After` parsing (delta-seconds + HTTP-date) to `httpx` responses, and aligned `spec.md` and `design.md` so exhausted 3-cycle `429` tracks become `FAILED` without deferral.
+- **Major 6 + Nit 1 + Nit 3**: Disabled queue mutation buttons/actions during active runs, added `retry_banner_changed` disconnect in `shutdown_worker()`, added `QDoubleSpinBox:disabled` to `theme.py`, and updated `proposal.md` Impact and `settings-inline-feedback` notes.
