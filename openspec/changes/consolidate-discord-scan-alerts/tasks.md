@@ -20,4 +20,4 @@
 
 ## 4. Full Suite Verification
 
-- [ ] 4.1 Run the full test suite (`uv run pytest`) and confirm zero regressions across unit and integration tests, plus confirm no remaining references to removed `send_match_alert` or `build_match_embed` across `src/` and `tests/`.
+- [x] 4.1 Run the full test suite (`uv run pytest`) and confirm zero regressions across unit and integration tests, plus confirm no remaining references to removed `send_match_alert` or `build_match_embed` across `src/` and `tests/`.
