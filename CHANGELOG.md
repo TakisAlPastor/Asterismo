@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.1](https://github.com/TakisAlPastor/Asterismo/compare/v0.2.0...v0.2.1) (2026-12-26)
+
+
+### Bug Fixes
+
+* **ui:** eliminate PySide6 QThread worker destructor AB-BA deadlock ([#23](https://github.com/TakisAlPastor/Asterismo/issues/23)) ([5a6c2e5](https://github.com/TakisAlPastor/Asterismo/commit/5a6c2e5898ad5671fb51d3ad261d216c8f25bae0))
+
 ## [0.2.0](https://github.com/TakisAlPastor/Asterismo/compare/v0.1.0...v0.2.0) (2026-12-24)
 
 
