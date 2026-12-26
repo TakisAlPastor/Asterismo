@@ -66,6 +66,7 @@ from src.ui.workers.catalog_worker import (
     CatalogTrackLoaderWorker,
 )
 from src.ui.workers.lifecycle import (
+    attach_worker_lifecycle,
     finalize_finished_qthread,
     is_thread_running,
     shutdown_qthread,
@@ -692,7 +693,7 @@ class DatabaseCatalogView(QWidget):
         self._tracks_count_label.setText(ui_strings.CATALOG_LOADING_TRACKS)
         self._tracks_list.clear()
 
-        if is_thread_running(self._track_thread):
+        if self._track_thread is not None:
             self._pending_track_request = (request_id, file_path)
         else:
             self._start_track_loader(request_id, file_path)
@@ -715,14 +716,14 @@ class DatabaseCatalogView(QWidget):
             request_id=request_id,
             file_path=file_path,
         )
-        self._track_worker.moveToThread(self._track_thread)
-
-        self._track_thread.started.connect(self._track_worker.run)
+        attach_worker_lifecycle(
+            self._track_thread,
+            self._track_worker,
+            start_slot=self._track_worker.run,
+            on_teardown=self._on_track_load_teardown,
+        )
         self._track_worker.tracks_loaded.connect(self._on_tracks_loaded)
         self._track_worker.error_occurred.connect(self._on_tracks_load_error)
-        self._track_worker.finished.connect(self._track_thread.quit)
-        self._track_worker.finished.connect(self._track_worker.deleteLater)
-        self._track_thread.finished.connect(self._on_track_load_teardown)
 
         self._track_thread.start()
 
@@ -743,6 +744,12 @@ class DatabaseCatalogView(QWidget):
 
     @Slot()
     def _on_track_load_teardown(self) -> None:
+        sender = self.sender()
+        if sender is not None and sender is not self._track_thread:
+            if isinstance(sender, QThread):
+                finalize_finished_qthread(sender)
+            return
+
         thread = self._track_thread
         worker = self._track_worker
         self._track_worker = None
@@ -785,7 +792,7 @@ class DatabaseCatalogView(QWidget):
         can_copy = (
             self._can_copy_to_builtin(file_path)
             and self._availability_cache.get(file_path, True)
-            and not is_thread_running(self._copy_thread)
+            and self._copy_thread is None
         )
         copy_act.setEnabled(can_copy)
         copy_act.triggered.connect(lambda: self.start_copy_to_builtin(file_path))
@@ -954,7 +961,7 @@ class DatabaseCatalogView(QWidget):
 
     def probe_availability_async(self) -> None:
         """Probe .pklz availability off the Qt main thread without holding mutation lock."""
-        if self._shutting_down or is_thread_running(self._sync_thread):
+        if self._shutting_down or self._sync_thread is not None:
             return
         self._start_sync_worker(CatalogSyncMode.PROBE_AVAILABILITY)
 
@@ -966,7 +973,7 @@ class DatabaseCatalogView(QWidget):
     ) -> None:
         if self._shutting_down:
             return
-        if is_thread_running(self._sync_thread):
+        if self._sync_thread is not None:
             self._pending_sync_ops.append((mode, paths, folder))
             return
         self._start_sync_worker(mode, paths=paths, folder=folder)
@@ -998,18 +1005,18 @@ class DatabaseCatalogView(QWidget):
             paths=paths,
             folder=folder,
         )
-        self._sync_worker.moveToThread(self._sync_thread)
-
-        self._sync_thread.started.connect(self._sync_worker.run)
+        attach_worker_lifecycle(
+            self._sync_thread,
+            self._sync_worker,
+            start_slot=self._sync_worker.run,
+            on_teardown=self._on_sync_teardown,
+        )
         self._sync_worker.progress_updated.connect(self._on_sync_progress)
         self._sync_worker.status_changed.connect(self._on_sync_status_changed)
         self._sync_worker.entry_indexed.connect(self._on_sync_entry_indexed)
         self._sync_worker.sync_completed.connect(self._on_sync_completed)
         self._sync_worker.availability_probed.connect(self._on_availability_probed)
         self._sync_worker.error_occurred.connect(self._on_sync_error)
-        self._sync_worker.finished.connect(self._sync_thread.quit)
-        self._sync_worker.finished.connect(self._sync_worker.deleteLater)
-        self._sync_thread.finished.connect(self._on_sync_teardown)
 
         self._sync_thread.start()
 
@@ -1102,6 +1109,12 @@ class DatabaseCatalogView(QWidget):
 
     @Slot()
     def _on_sync_teardown(self) -> None:
+        sender = self.sender()
+        if sender is not None and sender is not self._sync_thread:
+            if isinstance(sender, QThread):
+                finalize_finished_qthread(sender)
+            return
+
         thread = self._sync_thread
         worker = self._sync_worker
         self._sync_worker = None
@@ -1117,7 +1130,7 @@ class DatabaseCatalogView(QWidget):
             self._start_sync_worker(next_mode, paths=next_paths, folder=next_folder)
             return
 
-        if not is_thread_running(self._copy_thread):
+        if self._copy_thread is None:
             self._set_mutation_controls_enabled(True)
             self._hide_status_strip()
 
@@ -1130,7 +1143,7 @@ class DatabaseCatalogView(QWidget):
 
     def start_copy_to_builtin(self, source_path: Path) -> None:
         """Copy an external .pklz archive into the built-in library off the main thread."""
-        if self._shutting_down or is_thread_running(self._copy_thread):
+        if self._shutting_down or self._copy_thread is not None:
             return
         if not self._can_copy_to_builtin(source_path):
             return
@@ -1151,15 +1164,15 @@ class DatabaseCatalogView(QWidget):
             source_path=source_path,
             builtin_db_dir=builtin_dir,
         )
-        self._copy_worker.moveToThread(self._copy_thread)
-
-        self._copy_thread.started.connect(self._copy_worker.run)
+        attach_worker_lifecycle(
+            self._copy_thread,
+            self._copy_worker,
+            start_slot=self._copy_worker.run,
+            on_teardown=self._on_copy_teardown,
+        )
         self._copy_worker.status_changed.connect(self._on_sync_status_changed)
         self._copy_worker.copy_completed.connect(self._on_copy_completed)
         self._copy_worker.error_occurred.connect(self._on_copy_error)
-        self._copy_worker.finished.connect(self._copy_thread.quit)
-        self._copy_worker.finished.connect(self._copy_worker.deleteLater)
-        self._copy_thread.finished.connect(self._on_copy_teardown)
 
         self._copy_thread.start()
 
@@ -1180,6 +1193,12 @@ class DatabaseCatalogView(QWidget):
 
     @Slot()
     def _on_copy_teardown(self) -> None:
+        sender = self.sender()
+        if sender is not None and sender is not self._copy_thread:
+            if isinstance(sender, QThread):
+                finalize_finished_qthread(sender)
+            return
+
         thread = self._copy_thread
         worker = self._copy_worker
         self._copy_worker = None
@@ -1188,7 +1207,7 @@ class DatabaseCatalogView(QWidget):
         del worker
 
         self._progress_bar.setRange(0, 100)
-        if not is_thread_running(self._sync_thread):
+        if self._sync_thread is None:
             self._set_mutation_controls_enabled(True)
             self._hide_status_strip()
 
