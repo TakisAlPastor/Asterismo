@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import FrozenInstanceError
 import json
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -15,6 +16,7 @@ from src.core.config.constants import (
     REDACTED_SECRET_PLACEHOLDER,
 )
 from src.core.config.models import ScanMatchRecord
+from src.core.notifications import DiscordScanSummaryPayload
 from src.core.notifications.discord_webhook import (
     DiscordWebhookService,
     redact_webhook_url,
@@ -408,3 +410,51 @@ def test_send_test_notification_redacts_url_in_http_error_response() -> None:
         assert REDACTED_SECRET_PLACEHOLDER in err_msg
 
     asyncio.run(_run())
+
+
+def test_send_test_notification_uses_unified_asterismo_footer() -> None:
+    """Verify test webhook embed footer uses 'Asterismo' without 'Lost Media Suite'."""
+    async def _run() -> None:
+        mock_client = AsyncMock(spec=httpx.AsyncClient)
+        resp_ok = MagicMock(spec=httpx.Response)
+        resp_ok.status_code = 204
+        resp_ok.is_error = False
+        mock_client.post.return_value = resp_ok
+
+        service = DiscordWebhookService(
+            webhook_url="https://discord.com/api/webhooks/123/token",
+            client=mock_client,
+        )
+
+        ok, _ = await service.send_test_notification()
+        assert ok is True
+        sent_payload = mock_client.post.call_args.kwargs["json"]
+        footer_text = sent_payload["embeds"][0]["footer"]["text"]
+        assert footer_text == "Asterismo"
+        assert "Lost Media Suite" not in footer_text
+
+    asyncio.run(_run())
+
+
+def test_discord_scan_summary_payload_contract_is_frozen() -> None:
+    """Verify DiscordScanSummaryPayload exposes expected fields and is immutable."""
+    payload = DiscordScanSummaryPayload(
+        embed_payload={"embeds": [{"title": "Audio Scan Matches: clip.mp3"}]},
+        attachment_filename="clip_matches.md",
+        attachment_bytes=b"# Matches\n",
+        total_matches=12,
+        unique_groups=11,
+        embed_truncated=True,
+        attachment_truncated=False,
+    )
+
+    assert payload.embed_payload["embeds"][0]["title"] == "Audio Scan Matches: clip.mp3"
+    assert payload.attachment_filename == "clip_matches.md"
+    assert payload.attachment_bytes == b"# Matches\n"
+    assert payload.total_matches == 12
+    assert payload.unique_groups == 11
+    assert payload.embed_truncated is True
+    assert payload.attachment_truncated is False
+
+    with pytest.raises(FrozenInstanceError):
+        payload.embed_truncated = False  # type: ignore[misc]

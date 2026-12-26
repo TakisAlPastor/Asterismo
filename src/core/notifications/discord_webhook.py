@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
 import logging
@@ -16,6 +17,7 @@ from src.core.config.constants import (
     DISCORD_EMBED_COLOR_HIGH_CONFIDENCE,
     DISCORD_EMBED_COLOR_MEDIUM_CONFIDENCE,
     DISCORD_EMBED_COLOR_TEST,
+    DISCORD_EMBED_FOOTER_BRAND,
     DISCORD_MAX_RETRIES,
     DISCORD_MAX_RETRY_AFTER_SEC,
     DISCORD_MIN_DISPATCH_INTERVAL_SEC,
@@ -44,6 +46,19 @@ def redact_webhook_url(text: str, webhook_url: str = "") -> str:
 
 class DiscordWebhookError(Exception):
     """Raised when Discord webhook delivery fails."""
+
+
+@dataclass(frozen=True)
+class DiscordScanSummaryPayload:
+    """Consolidated Discord scan summary embed and optional Markdown attachment payload."""
+
+    embed_payload: dict[str, Any]
+    attachment_filename: str | None
+    attachment_bytes: bytes | None
+    total_matches: int
+    unique_groups: int
+    embed_truncated: bool
+    attachment_truncated: bool
 
 
 class DiscordWebhookService:
@@ -260,7 +275,7 @@ class DiscordWebhookService:
                         {"name": "Status", "value": "Operational", "inline": True},
                         {"name": "Dispatched At", "value": now_iso, "inline": True},
                     ],
-                    "footer": {"text": "Asterismo Lost Media Suite"},
+                    "footer": {"text": DISCORD_EMBED_FOOTER_BRAND},
                 }
             ]
         }
