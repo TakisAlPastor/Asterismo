@@ -1,10 +1,10 @@
-# Spec Delta
+# discord-scan-notifications Specification
 
 ## Purpose
 
 Delivers consolidated per-candidate Discord webhook scan summaries with automatic hybrid Markdown attachments, deterministic match ranking and grouping, cross-platform path sanitization, and secret-safe delivery reliability.
 
-## ADDED Requirements
+## Requirements
 
 ### Requirement: One Consolidated Notification Per Completed Scanned Audio
 The system SHALL dispatch at most one Discord webhook notification per completed scanned audio candidate when a webhook URL is configured and the candidate produces at least one match. Candidates with zero matches SHALL remain silent, and candidates cancelled mid-scan SHALL NOT emit partial notifications.
