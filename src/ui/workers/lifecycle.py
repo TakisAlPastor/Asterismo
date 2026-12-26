@@ -4,7 +4,7 @@ from __future__ import annotations
 import logging
 from typing import Callable
 
-from PySide6.QtCore import QObject, QThread
+from PySide6.QtCore import QObject, Qt, QThread
 import shiboken6
 
 from src.core.config.constants import WORKER_SHUTDOWN_TIMEOUT_MS
@@ -14,6 +14,34 @@ logger = logging.getLogger(__name__)
 # Retains (thread, worker) pairs that did not stop within the shutdown budget
 # until thread.finished fires, preventing PySide6 GC SIGABRT on running QThreads.
 _DETACHED_THREADS: set[tuple[QThread, QObject | None]] = set()
+
+
+def attach_worker_lifecycle(
+    thread: QThread,
+    worker: QObject,
+    *,
+    start_slot: Callable[[], None],
+    on_teardown: Callable[[], None],
+) -> None:
+    """Bind a parentless QObject worker to a QThread with main-thread-only teardown.
+
+    Workers are intentionally not connected to ``worker.deleteLater()`` so
+    ``QObject::~QObject()`` never runs on the background ``QThread`` (avoiding
+    PySide6 GIL vs Qt ``signalSlotLock`` AB-BA deadlocks). Callers release the
+    worker on the main thread after ``finalize_finished_qthread()`` completes.
+    """
+    if worker.parent() is not None:
+        raise ValueError(
+            "Worker must not have a Qt parent before moveToThread()."
+        )
+    finished_signal = getattr(worker, "finished")
+
+    worker.moveToThread(thread)
+    thread.started.connect(start_slot)
+    # DirectConnection lets fast workers exit QThread::exec() immediately
+    # without waiting for main-thread event pumping.
+    finished_signal.connect(thread.quit, Qt.ConnectionType.DirectConnection)
+    thread.finished.connect(on_teardown)
 
 
 def is_thread_running(thread: QThread | None) -> bool:
@@ -40,12 +68,15 @@ def shutdown_qthread(
         True if the thread was already stopped or exited cleanly within ``timeout_ms``.
         False if the thread remained running and was detached into ``_DETACHED_THREADS``.
     """
-    if not is_thread_running(thread):
+    if thread is None:
         return True
 
-    assert thread is not None
     try:
-        thread.quit()
+        if not shiboken6.isValid(thread):
+            return True
+        was_running = bool(thread.isRunning())
+        if was_running:
+            thread.quit()
         if thread.wait(max(0, int(timeout_ms))):
             return True
     except RuntimeError:
@@ -72,19 +103,27 @@ def shutdown_qthread(
     entry: tuple[QThread, QObject | None] = (thread, worker)
     _DETACHED_THREADS.add(entry)
 
-    def _cleanup_detached() -> None:
-        _DETACHED_THREADS.discard(entry)
-        if worker is not None:
-            try:
-                if shiboken6.isValid(worker):
-                    worker.deleteLater()
-            except RuntimeError:
-                pass
+    if not was_running:
+        return False
+
+    def _cleanup_detached(
+        cleanup_timeout_ms: int = WORKER_SHUTDOWN_TIMEOUT_MS,
+    ) -> bool:
         try:
             if shiboken6.isValid(thread):
-                thread.deleteLater()
-        except RuntimeError:
+                thread.finished.disconnect(_cleanup_detached)
+        except (RuntimeError, TypeError):
             pass
+
+        finalized = finalize_finished_qthread(
+            thread,
+            worker=worker,
+            timeout_ms=cleanup_timeout_ms,
+        )
+        if finalized:
+            _DETACHED_THREADS.discard(entry)
+            return True
+        return False
 
     try:
         thread.finished.connect(_cleanup_detached)
@@ -94,8 +133,7 @@ def shutdown_qthread(
 
     # Guard against the thread finishing between wait() and finished.connect()
     if not is_thread_running(thread):
-        _cleanup_detached()
-        return True
+        return _cleanup_detached(cleanup_timeout_ms=0)
 
     return False
 
@@ -124,8 +162,12 @@ def finalize_finished_qthread(
                 thread,
                 timeout_ms,
             )
-            if worker is not None:
-                _DETACHED_THREADS.add((thread, worker))
+            try:
+                if shiboken6.isValid(thread):
+                    thread.setParent(None)
+            except RuntimeError:
+                return True
+            _DETACHED_THREADS.add((thread, worker))
             return False
         thread.deleteLater()
         return True

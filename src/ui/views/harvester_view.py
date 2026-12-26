@@ -53,6 +53,7 @@ from src.ui.theme import (
 from src.core.config.constants import WORKER_SHUTDOWN_TIMEOUT_MS
 from src.ui.workers.harvester_worker import HarvesterWorker
 from src.ui.workers.lifecycle import (
+    attach_worker_lifecycle,
     finalize_finished_qthread,
     is_thread_running,
     shutdown_qthread,
@@ -575,6 +576,12 @@ class HarvesterView(QWidget):
     @Slot()
     def _on_worker_teardown(self) -> None:
         """Reset worker and thread references once execution terminates."""
+        sender = self.sender()
+        if sender is not None and sender is not self._worker_thread:
+            if isinstance(sender, QThread):
+                finalize_finished_qthread(sender)
+            return
+
         thread = self._worker_thread
         worker = self._worker
         self._worker = None
@@ -586,7 +593,7 @@ class HarvesterView(QWidget):
     @Slot()
     def start_queue_harvest(self) -> None:
         """Launch the background HarvesterWorker to process the URL queue."""
-        if self._is_worker_running():
+        if self._worker_thread is not None:
             return
 
         self._set_controls_running(True)
@@ -595,9 +602,12 @@ class HarvesterView(QWidget):
 
         self._worker_thread = QThread(self)
         self._worker = HarvesterWorker(self._service, mode="queue")
-        self._worker.moveToThread(self._worker_thread)
-
-        self._worker_thread.started.connect(self._worker.run)
+        attach_worker_lifecycle(
+            self._worker_thread,
+            self._worker,
+            start_slot=self._worker.run,
+            on_teardown=self._on_worker_teardown,
+        )
         self._worker.log_emitted.connect(self.log_requested)
         self._worker.status_changed.connect(self._status_label.setText)
         self._worker.progress_updated.connect(self.on_worker_progress)
@@ -606,16 +616,13 @@ class HarvesterView(QWidget):
         self._worker.catalog_entry_added.connect(self.catalog_entry_indexed)
         self._worker.queue_completed.connect(self.on_queue_finished)
         self._worker.error_occurred.connect(self._on_queue_error)
-        self._worker.finished.connect(self._worker_thread.quit)
-        self._worker.finished.connect(self._worker.deleteLater)
-        self._worker_thread.finished.connect(self._on_worker_teardown)
 
         self._worker_thread.start()
 
     @Slot()
     def start_disk_build(self) -> None:
         """Launch background HarvesterWorker to process local disk folder into .pklz."""
-        if self._is_worker_running():
+        if self._worker_thread is not None:
             return
 
         folder_str = self._disk_folder_edit.text().strip()
@@ -638,18 +645,18 @@ class HarvesterView(QWidget):
             disk_folder=folder,
             disk_prefix=prefix,
         )
-        self._worker.moveToThread(self._worker_thread)
-
-        self._worker_thread.started.connect(self._worker.run)
+        attach_worker_lifecycle(
+            self._worker_thread,
+            self._worker,
+            start_slot=self._worker.run,
+            on_teardown=self._on_worker_teardown,
+        )
         self._worker.log_emitted.connect(self.log_requested)
         self._worker.status_changed.connect(self._status_label.setText)
         self._worker.progress_updated.connect(self.on_worker_progress)
         self._worker.catalog_entry_added.connect(self.catalog_entry_indexed)
         self._worker.disk_completed.connect(self.on_disk_finished)
         self._worker.error_occurred.connect(self._on_disk_error)
-        self._worker.finished.connect(self._worker_thread.quit)
-        self._worker.finished.connect(self._worker.deleteLater)
-        self._worker_thread.finished.connect(self._on_worker_teardown)
 
         self._worker_thread.start()
 

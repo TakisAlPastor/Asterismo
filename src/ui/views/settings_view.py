@@ -54,8 +54,8 @@ from src.ui.theme import (
 )
 from src.ui.workers import WebhookTestWorker
 from src.ui.workers.lifecycle import (
+    attach_worker_lifecycle,
     finalize_finished_qthread,
-    is_thread_running,
     shutdown_qthread,
 )
 
@@ -609,7 +609,7 @@ class SettingsView(QWidget):
     @Slot()
     def test_discord_webhook(self) -> None:
         """Dispatch a non-blocking test notification to verify Discord webhook connectivity."""
-        if self._shutting_down or is_thread_running(self._webhook_thread):
+        if self._shutting_down or self._webhook_thread is not None:
             return
 
         url = self._discord_edit.text().strip()
@@ -632,16 +632,16 @@ class SettingsView(QWidget):
             url,
             service_factory=self._webhook_service_factory,
         )
-        worker.moveToThread(thread)
-
         self._webhook_thread = thread
         self._webhook_worker = worker
 
-        thread.started.connect(worker.run)
+        attach_worker_lifecycle(
+            thread,
+            worker,
+            start_slot=worker.run,
+            on_teardown=self._on_webhook_test_teardown,
+        )
         worker.test_completed.connect(self._on_webhook_test_completed)
-        worker.finished.connect(thread.quit)
-        worker.finished.connect(worker.deleteLater)
-        thread.finished.connect(self._on_webhook_test_teardown)
 
         thread.start()
 
@@ -677,11 +677,18 @@ class SettingsView(QWidget):
     @Slot()
     def _on_webhook_test_teardown(self) -> None:
         """Finalize finished webhook QThread and restore the Test Webhook button."""
+        sender = self.sender()
+        if sender is not None and sender is not self._webhook_thread:
+            if isinstance(sender, QThread):
+                finalize_finished_qthread(sender)
+            return
+
         thread = self._webhook_thread
         worker = self._webhook_worker
         self._webhook_thread = None
         self._webhook_worker = None
         finalize_finished_qthread(thread, worker=worker)
+        del worker
         self._test_webhook_btn.setText(ui_strings.SETTINGS_BTN_TEST_WEBHOOK)
         self._test_webhook_btn.setEnabled(True)
 

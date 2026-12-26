@@ -40,6 +40,7 @@ from src.ui.theme import (
 )
 from src.ui.workers.doctor_worker import DoctorWorker
 from src.ui.workers.lifecycle import (
+    attach_worker_lifecycle,
     finalize_finished_qthread,
     is_thread_running,
     shutdown_qthread,
@@ -426,6 +427,12 @@ class DependencyDoctorView(QWidget):
     @Slot()
     def _on_worker_teardown(self) -> None:
         """Reset worker and thread references once execution terminates."""
+        sender = self.sender()
+        if sender is not None and sender is not self._worker_thread:
+            if isinstance(sender, QThread):
+                finalize_finished_qthread(sender)
+            return
+
         thread = self._worker_thread
         worker = self._worker
         self._worker = None
@@ -444,7 +451,7 @@ class DependencyDoctorView(QWidget):
     @Slot()
     def start_diagnostics(self) -> None:
         """Spawn DoctorWorker in background QThread to run binary diagnostic check."""
-        if self._shutting_down or self._is_worker_running():
+        if self._shutting_down or self._worker_thread is not None:
             return
 
         self._set_actions_enabled(False)
@@ -452,14 +459,14 @@ class DependencyDoctorView(QWidget):
 
         self._worker_thread = QThread(self)
         self._worker = DoctorWorker(self._doctor_service)
-        self._worker.moveToThread(self._worker_thread)
-
-        self._worker_thread.started.connect(self._worker.run_diagnostics)
+        attach_worker_lifecycle(
+            self._worker_thread,
+            self._worker,
+            start_slot=self._worker.run_diagnostics,
+            on_teardown=self._on_worker_teardown,
+        )
         self._worker.log_emitted.connect(self.log_requested)
         self._worker.check_completed.connect(self.on_check_completed)
-        self._worker.finished.connect(self._worker_thread.quit)
-        self._worker.finished.connect(self._worker.deleteLater)
-        self._worker_thread.finished.connect(self._on_worker_teardown)
 
         self._worker_thread.start()
 
@@ -468,7 +475,7 @@ class DependencyDoctorView(QWidget):
         """Spawn background DoctorWorker to download and verify missing binaries."""
         if (
             self._shutting_down
-            or self._is_worker_running()
+            or self._worker_thread is not None
             or not self._download_supported
         ):
             return
@@ -488,15 +495,15 @@ class DependencyDoctorView(QWidget):
         self._worker_thread = QThread(self)
         worker = DoctorWorker(self._doctor_service, download_components=components)
         self._worker = worker
-        worker.moveToThread(self._worker_thread)
-
-        self._worker_thread.started.connect(worker.run_verified_download)
+        attach_worker_lifecycle(
+            self._worker_thread,
+            worker,
+            start_slot=worker.run_verified_download,
+            on_teardown=self._on_worker_teardown,
+        )
         worker.log_emitted.connect(self.log_requested)
         worker.progress_updated.connect(self.on_download_progress)
         worker.provision_completed.connect(self.on_provision_completed)
-        worker.finished.connect(self._worker_thread.quit)
-        worker.finished.connect(worker.deleteLater)
-        self._worker_thread.finished.connect(self._on_worker_teardown)
 
         self._worker_thread.start()
 
@@ -550,7 +557,7 @@ class DependencyDoctorView(QWidget):
         if success:
             self._status_label.setText(ui_strings.DOCTOR_STATUS_COMPLETE)
             self._status_label.setVisible(True)
-            if self._is_worker_running():
+            if self._worker_thread is not None:
                 self._pending_recheck = True
             else:
                 self.start_diagnostics()

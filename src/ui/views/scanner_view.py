@@ -115,6 +115,7 @@ from src.ui.workers.candidate_worker import (
 )
 from src.ui.workers.catalog_worker import CatalogSyncMode, CatalogSyncWorker
 from src.ui.workers.lifecycle import (
+    attach_worker_lifecycle,
     finalize_finished_qthread,
     is_thread_running,
     shutdown_qthread,
@@ -770,7 +771,7 @@ class ScannerView(QWidget):
     def _has_active_catalog_sync_mutation(self) -> bool:
         """Return True when a catalog sync mutation (excluding availability probe) is active."""
         return (
-            is_thread_running(self._catalog_thread)
+            self._catalog_thread is not None
             and self._active_catalog_sync_mode is not None
             and self._active_catalog_sync_mode != CatalogSyncMode.PROBE_AVAILABILITY
         )
@@ -790,7 +791,7 @@ class ScannerView(QWidget):
 
     def _apply_catalog_sync_snapshot(self) -> None:
         """Render cached catalog sync status onto the shared strip when no scan is running."""
-        if self._shutting_down or is_thread_running(self._worker_thread):
+        if self._shutting_down or self._worker_thread is not None:
             return
         snapshot = self._catalog_sync_status_snapshot
         if snapshot is None:
@@ -1122,37 +1123,37 @@ class ScannerView(QWidget):
         normalized = [Path(p) for p in paths]
         if not normalized or self._shutting_down:
             return
-        if is_thread_running(self._cand_thread):
+        if self._cand_thread is not None:
             self._pending_ingest_paths.extend(normalized)
             return
         self._start_candidate_ingest_worker(normalized)
 
     def start_candidate_verification(self) -> None:
         """Verify existing SQLite candidates on disk off the Qt main thread."""
-        if self._shutting_down or is_thread_running(self._cand_thread):
+        if self._shutting_down or self._cand_thread is not None:
             return
 
-        if not is_thread_running(self._worker_thread):
+        if self._worker_thread is None:
             self._status_label.setText(ui_strings.SCANNER_VERIFYING_CANDIDATES)
 
         self._cand_thread = QThread(self)
         self._cand_worker = CandidateVerifyWorker(reconciler=self._reconciler)
-        self._cand_worker.moveToThread(self._cand_thread)
-
-        self._cand_thread.started.connect(self._cand_worker.run)
+        attach_worker_lifecycle(
+            self._cand_thread,
+            self._cand_worker,
+            start_slot=self._cand_worker.run,
+            on_teardown=self._on_cand_worker_teardown,
+        )
         self._cand_worker.status_changed.connect(self._on_cand_worker_status)
         self._cand_worker.verification_completed.connect(self._on_verification_completed)
         self._cand_worker.error_occurred.connect(self._on_cand_worker_error)
-        self._cand_worker.finished.connect(self._cand_thread.quit)
-        self._cand_worker.finished.connect(self._cand_worker.deleteLater)
-        self._cand_thread.finished.connect(self._on_cand_worker_teardown)
 
         self._cand_thread.start()
 
     def _start_candidate_ingest_worker(self, paths: Sequence[Path]) -> None:
         if self._shutting_down:
             return
-        if not is_thread_running(self._worker_thread):
+        if self._worker_thread is None:
             self._status_label.setText(ui_strings.SCANNER_INGESTING_CANDIDATES)
 
         self._cand_thread = QThread(self)
@@ -1161,21 +1162,21 @@ class ScannerView(QWidget):
             paths=tuple(paths),
             probe_durations=False,
         )
-        self._cand_worker.moveToThread(self._cand_thread)
-
-        self._cand_thread.started.connect(self._cand_worker.run)
+        attach_worker_lifecycle(
+            self._cand_thread,
+            self._cand_worker,
+            start_slot=self._cand_worker.run,
+            on_teardown=self._on_cand_worker_teardown,
+        )
         self._cand_worker.status_changed.connect(self._on_cand_worker_status)
         self._cand_worker.ingestion_completed.connect(self._on_ingestion_completed)
         self._cand_worker.error_occurred.connect(self._on_cand_worker_error)
-        self._cand_worker.finished.connect(self._cand_thread.quit)
-        self._cand_worker.finished.connect(self._cand_worker.deleteLater)
-        self._cand_thread.finished.connect(self._on_cand_worker_teardown)
 
         self._cand_thread.start()
 
     @Slot(str)
     def _on_cand_worker_status(self, message: str) -> None:
-        if not self._shutting_down and not is_thread_running(self._worker_thread):
+        if not self._shutting_down and self._worker_thread is None:
             self._status_label.setText(message)
 
     @Slot(object)
@@ -1187,7 +1188,7 @@ class ScannerView(QWidget):
             added=result.new_candidates + result.updated_candidates,
             total=result.total_candidates,
         )
-        if not is_thread_running(self._worker_thread):
+        if self._worker_thread is None:
             self._status_label.setText(msg)
         self.log_requested.emit(f"[+] {msg}")
 
@@ -1196,7 +1197,7 @@ class ScannerView(QWidget):
         if self._shutting_down:
             return
         self.refresh_candidates_from_db()
-        if not is_thread_running(self._worker_thread):
+        if self._worker_thread is None:
             self._status_label.setText(
                 ui_strings.SCANNER_CANDIDATES_VERIFIED_FMT.format(
                     total=result.total_candidates,
@@ -1209,12 +1210,18 @@ class ScannerView(QWidget):
         if self._shutting_down:
             return
         msg = ui_strings.SCANNER_RECONCILE_ERROR_FMT.format(error=err)
-        if not is_thread_running(self._worker_thread):
+        if self._worker_thread is None:
             self._status_label.setText(msg)
         self.log_requested.emit(f"[!] {msg}")
 
     @Slot()
     def _on_cand_worker_teardown(self) -> None:
+        sender = self.sender()
+        if sender is not None and sender is not self._cand_thread:
+            if isinstance(sender, QThread):
+                finalize_finished_qthread(sender)
+            return
+
         thread = self._cand_thread
         worker = self._cand_worker
         self._cand_worker = None
@@ -1577,7 +1584,7 @@ class ScannerView(QWidget):
     ) -> None:
         if self._shutting_down or self._catalog_service is None:
             return
-        if is_thread_running(self._catalog_thread):
+        if self._catalog_thread is not None:
             if mode != CatalogSyncMode.PROBE_AVAILABILITY:
                 self._pending_catalog_ops.append((mode, paths, folder))
             return
@@ -1611,9 +1618,12 @@ class ScannerView(QWidget):
             paths=paths,
             folder=folder,
         )
-        self._catalog_worker.moveToThread(self._catalog_thread)
-
-        self._catalog_thread.started.connect(self._catalog_worker.run)
+        attach_worker_lifecycle(
+            self._catalog_thread,
+            self._catalog_worker,
+            start_slot=self._catalog_worker.run,
+            on_teardown=self._on_catalog_sync_teardown,
+        )
         self._catalog_worker.status_changed.connect(self._on_catalog_sync_status)
         self._catalog_worker.progress_updated.connect(self._on_catalog_sync_progress)
         self._catalog_worker.entry_indexed.connect(self._on_catalog_entry_indexed)
@@ -1622,9 +1632,6 @@ class ScannerView(QWidget):
             self._on_catalog_availability_probed
         )
         self._catalog_worker.error_occurred.connect(self._on_catalog_sync_error)
-        self._catalog_worker.finished.connect(self._catalog_thread.quit)
-        self._catalog_worker.finished.connect(self._catalog_worker.deleteLater)
-        self._catalog_thread.finished.connect(self._on_catalog_sync_teardown)
 
         self._catalog_thread.start()
 
@@ -1704,6 +1711,12 @@ class ScannerView(QWidget):
 
     @Slot()
     def _on_catalog_sync_teardown(self) -> None:
+        sender = self.sender()
+        if sender is not None and sender is not self._catalog_thread:
+            if isinstance(sender, QThread):
+                finalize_finished_qthread(sender)
+            return
+
         thread = self._catalog_thread
         worker = self._catalog_worker
         was_mutation = self._active_catalog_sync_mode not in (
@@ -1728,7 +1741,7 @@ class ScannerView(QWidget):
             )
             return
 
-        if was_mutation and not is_thread_running(self._worker_thread):
+        if was_mutation and self._worker_thread is None:
             self._hide_scan_status_strip()
 
     @Slot(QTreeWidgetItem, int)
@@ -1968,7 +1981,7 @@ class ScannerView(QWidget):
     @Slot()
     def start_scan(self) -> None:
         """Initiate background acoustic matching worker across configured engines."""
-        if is_thread_running(self._worker_thread):
+        if self._worker_thread is not None:
             return
 
         selected_candidates = self.get_selected_candidates()
@@ -2061,9 +2074,12 @@ class ScannerView(QWidget):
             options=options,
             webhook_service=webhook_service,
         )
-        self._worker.moveToThread(self._worker_thread)
-
-        self._worker_thread.started.connect(self._worker.run)
+        attach_worker_lifecycle(
+            self._worker_thread,
+            self._worker,
+            start_slot=self._worker.run,
+            on_teardown=self._on_worker_teardown,
+        )
         self._worker.status_changed.connect(self._on_worker_status_changed)
         self._worker.step_progress.connect(self._on_step_progress)
         self._worker.progress_updated.connect(self._on_worker_progress)
@@ -2071,9 +2087,6 @@ class ScannerView(QWidget):
         self._worker.log_emitted.connect(self.log_requested)
         self._worker.candidate_completed.connect(self._on_candidate_completed)
         self._worker.scan_completed.connect(self._on_scan_completed)
-        self._worker.finished.connect(self._worker_thread.quit)
-        self._worker.finished.connect(self._worker.deleteLater)
-        self._worker_thread.finished.connect(self._on_worker_teardown)
 
         self._worker_thread.start()
 
@@ -2259,6 +2272,12 @@ class ScannerView(QWidget):
 
     @Slot()
     def _on_worker_teardown(self) -> None:
+        sender = self.sender()
+        if sender is not None and sender is not self._worker_thread:
+            if isinstance(sender, QThread):
+                finalize_finished_qthread(sender)
+            return
+
         thread = self._worker_thread
         worker = self._worker
         self._worker = None
