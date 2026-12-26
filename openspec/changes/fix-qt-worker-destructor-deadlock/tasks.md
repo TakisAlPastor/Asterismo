@@ -14,12 +14,12 @@
 
 ## 3. Migrate Settings and Dependency Doctor Views
 
-- [ ] 3.1 Migrate `test_discord_webhook()` in `src/ui/views/settings_view.py` to `attach_worker_lifecycle()`, remove `worker.deleteLater()`, use `self._webhook_thread is not None` occupancy guard, add stale-sender guard and explicit `del worker` in `_on_webhook_test_teardown`, and verify with `.venv/bin/pytest tests/unit/test_settings_view.py`.
-- [ ] 3.2 (Red -> Green) Add a regression test in `tests/unit/test_view_worker_lifecycle.py` verifying `DependencyDoctorView.start_verified_download()` -> `on_provision_completed(True, ...)` defers `start_diagnostics()` until `_on_worker_teardown()` clears the slot and does not allow the old thread's `finished` signal to tear down the new diagnostics thread; migrate `start_diagnostics()` and `start_verified_download()` in `src/ui/views/dependency_doctor_view.py` to `attach_worker_lifecycle()`, remove `worker.deleteLater()`, use `self._worker_thread is not None` in `on_provision_completed()` and launch guards, add stale-sender guard in `_on_worker_teardown()`, and verify with `.venv/bin/pytest tests/unit/test_dependency_doctor.py tests/unit/test_doctor_worker.py tests/unit/test_view_worker_lifecycle.py`.
+- [x] 3.1 Migrate `test_discord_webhook()` in `src/ui/views/settings_view.py` to `attach_worker_lifecycle()`, remove `worker.deleteLater()`, use `self._webhook_thread is not None` occupancy guard, add stale-sender guard and explicit `del worker` in `_on_webhook_test_teardown`, and verify with `.venv/bin/pytest tests/unit/test_settings_view.py`.
+- [x] 3.2 (Red -> Green) Add a regression test in `tests/unit/test_view_worker_lifecycle.py` verifying `DependencyDoctorView.start_verified_download()` -> `on_provision_completed(True, ...)` defers `start_diagnostics()` until `_on_worker_teardown()` clears the slot and does not allow the old thread's `finished` signal to tear down the new diagnostics thread; migrate `start_diagnostics()` and `start_verified_download()` in `src/ui/views/dependency_doctor_view.py` to `attach_worker_lifecycle()`, remove `worker.deleteLater()`, use `self._worker_thread is not None` in `on_provision_completed()` and launch guards, add stale-sender guard in `_on_worker_teardown()`, and verify with `.venv/bin/pytest tests/unit/test_dependency_doctor.py tests/unit/test_doctor_worker.py tests/unit/test_view_worker_lifecycle.py`.
 
 ## 4. End-to-End Lifecycle & Full Suite Verification
 
-- [ ] 4.1 Confirm zero remaining `finished.connect(...deleteLater)` usages in `src/ui/`, run `test_main_window_close_shuts_down_multi_worker_catalog_and_scanner_views_boundedly` for 50 consecutive iterations under a per-iteration timeout without hanging, and execute the full test suite (`.venv/bin/pytest`) reporting actual results.
+- [x] 4.1 Confirm zero remaining `finished.connect(...deleteLater)` usages in `src/ui/`, run `test_main_window_close_shuts_down_multi_worker_catalog_and_scanner_views_boundedly` for 50 consecutive iterations under a per-iteration timeout without hanging, and execute the full test suite (`.venv/bin/pytest`) reporting actual results.
 
 ## Workflow follow-up
 

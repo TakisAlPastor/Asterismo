@@ -463,3 +463,79 @@ def test_harvester_view_shutdown_worker_disconnects_catalog_entry_indexed(
     finally:
         release.set()
         view.shutdown_worker()
+
+
+def test_dependency_doctor_provision_handoff_defers_recheck_until_teardown_and_ignores_stale_sender(
+    qapp: QApplication,
+    tmp_path: Path,
+) -> None:
+    """Verify provision_completed defers start_diagnostics until teardown and stale thread.finished cannot hijack slot."""
+    ok_status = DependencyStatus(name="mock", state=DependencyState.OK)
+    diag_started = threading.Event()
+    diag_release = threading.Event()
+
+    def _gated_check(*_args: object, **_kwargs: object) -> DependencyStatus:
+        diag_started.set()
+        diag_release.wait(timeout=3.0)
+        return ok_status
+
+    mock_doctor_service = MagicMock(spec=DependencyDoctorService)
+    mock_doctor_service.provision_verified_binaries.return_value = [tmp_path / "ffmpeg"]
+    mock_doctor_service.check_binary.side_effect = _gated_check
+    mock_doctor_service.check_audfprint.return_value = ok_status
+    mock_doctor_service.check_python_packages.return_value = ok_status
+
+    view = DependencyDoctorView(doctor_service=mock_doctor_service)
+    # Ensure download button/path is enabled even on platforms without automatic download
+    view._download_supported = True
+    try:
+        events: list[str] = []
+        original_start_diag = view.start_diagnostics
+
+        def _spy_start_diag() -> None:
+            # Must only be invoked AFTER teardown has cleared the previous thread slot
+            assert view._worker_thread is None
+            events.append("start_diagnostics")
+            original_start_diag()
+
+        with patch.object(view, "start_diagnostics", side_effect=_spy_start_diag):
+            view.start_verified_download()
+            download_thread = view._worker_thread
+            assert download_thread is not None
+
+            # DirectConnection to thread.quit exits download_thread before main-thread event pumping.
+            assert download_thread.wait(2000) is True
+            assert download_thread.isRunning() is False
+
+            # Pump queued provision_completed(True, ...) followed by download_thread.finished.
+            # provision_completed must defer start_diagnostics until _on_worker_teardown clears the slot.
+            qapp.sendPostedEvents()
+            qapp.processEvents()
+
+        assert events == ["start_diagnostics"]
+        diag_thread = view._worker_thread
+        assert diag_thread is not None
+        assert diag_thread is not download_thread
+        assert diag_started.wait(timeout=2.0)
+
+        # A stale QThread finishing must NOT clear or tear down the active diagnostics slot
+        from PySide6.QtCore import QThread
+
+        stale_thread = QThread()
+        stale_thread.finished.connect(view._on_worker_teardown)
+        stale_thread.start()
+        stale_thread.quit()
+        assert stale_thread.wait(2000) is True
+        qapp.sendPostedEvents()
+        qapp.processEvents()
+
+        assert view._worker_thread is diag_thread
+
+        diag_release.set()
+        wait_for_thread_completion(view)
+        assert view._worker_thread is None
+        assert view._worker is None
+        assert mock_doctor_service.check_audfprint.call_count == 1
+    finally:
+        diag_release.set()
+        view.shutdown_worker()
