@@ -13,8 +13,8 @@
 
 ## 3. Attribution & Non-Overwriting Build Support
 
-- [ ] 3.1 Write failing TDD tests in `tests/unit/test_audio_splitter.py` verifying `AudioSplitDirectorySummary.source_map` maps each original audio path (unsplit and split) to its resulting piece path(s) across recursive directory processing; then implement in `src/core/harvester/audio_splitter.py` and verify via `uv run pytest tests/unit/test_audio_splitter.py`.
-- [ ] 3.2 Write failing TDD tests in `tests/unit/test_fingerprint_builder.py` verifying `FingerprintBuilderService.build_batches(overwrite=False)` creates unique `<prefix>-1_2.pklz` files without clobbering existing `.pklz` databases and populates `FingerprintBatchResult.compiled_files` excluding `unreadable_files`; then implement in `src/core/fingerprinter/builder.py` and verify via `uv run pytest tests/unit/test_fingerprint_builder.py`.
+- [x] 3.1 Write failing TDD tests in `tests/unit/test_audio_splitter.py` verifying `AudioSplitDirectorySummary.source_map` maps each original audio path (unsplit and split) to its resulting piece path(s) across recursive directory processing; then implement in `src/core/harvester/audio_splitter.py` and verify via `uv run pytest tests/unit/test_audio_splitter.py`.
+- [x] 3.2 Write failing TDD tests in `tests/unit/test_fingerprint_builder.py` verifying `FingerprintBuilderService.build_batches(overwrite=False)` creates unique `<prefix>-1_2.pklz` files without clobbering existing `.pklz` databases and populates `FingerprintBatchResult.compiled_files` excluding `unreadable_files`; then implement in `src/core/fingerprinter/builder.py` and verify via `uv run pytest tests/unit/test_fingerprint_builder.py`.
 
 ## 4. `HarvesterService` Orchestration, Deferred Retry & Resumable Staging
 

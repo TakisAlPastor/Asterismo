@@ -1722,3 +1722,58 @@ def test_builder_inprocess_and_multipart_coordination_and_extract_skip(
     assert extract_active_counts == [0, 0]
     assert assemble_active_counts == [1]
     assert coordinator.active_holders == 0
+
+
+def test_build_batches_overwrite_false_preserves_existing_pklz_and_populates_compiled_files(
+    tmp_path: Path,
+) -> None:
+    """Verify build_batches(overwrite=False) avoids clobbering existing .pklz and excludes unreadable files from compiled_files."""
+    mock_locator = MagicMock(spec=BinaryLocator)
+    mock_locator.locate.return_value = None
+    service = FingerprintBuilderService(
+        runner=MagicMock(spec=SilentProcessRunner), locator=mock_locator
+    )
+
+    output_dir = tmp_path / "databases"
+    output_dir.mkdir()
+    existing_pklz = output_dir / "pack-1.pklz"
+    existing_pklz.write_bytes(b"PRIOR_PKLZ_DATA")
+
+    good_track = tmp_path / "a_good.wav"
+    bad_track = tmp_path / "b_corrupt.wav"
+    good_track.write_bytes(b"RIFF")
+    bad_track.write_bytes(b"CORRUPT")
+
+    mock_ht = MagicMock()
+    mock_ht.names = ["a_good.wav"]
+    mock_ht.counts = [42]
+    mock_ht.depth = 100
+    mock_ht.params = {"samplerate": 11025}
+    mock_ht.hashbits = 20
+    mock_ht.maxtimebits = 14
+    mock_ht.save.side_effect = lambda p: Path(p).write_bytes(b"NEW_PKLZ_DATA")
+
+    def _fake_inprocess(
+        audio_files,
+        output_pklz,
+        **_kwargs,
+    ):
+        output_pklz.write_bytes(b"NEW_PKLZ_DATA")
+        return output_pklz, [bad_track], mock_ht
+
+    with patch.object(
+        service, "build_batch_inprocess", side_effect=_fake_inprocess
+    ):
+        results = service.build_batches(
+            audio_files=[good_track, bad_track],
+            output_dir=output_dir,
+            archive_prefix="pack",
+            overwrite=False,
+        )
+
+    assert len(results) == 1
+    assert existing_pklz.read_bytes() == b"PRIOR_PKLZ_DATA"
+    assert results[0].pklz_path == output_dir / "pack-1_2.pklz"
+    assert results[0].pklz_path.read_bytes() == b"NEW_PKLZ_DATA"
+    assert results[0].unreadable_files == (bad_track,)
+    assert results[0].compiled_files == (good_track,)

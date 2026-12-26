@@ -5,7 +5,7 @@ import logging
 import math
 import os
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Sequence
 import threading
@@ -56,6 +56,7 @@ class AudioSplitDirectorySummary:
     pieces_created: int
     unreadable_files: int
     resulting_files: tuple[Path, ...]
+    source_map: dict[Path, tuple[Path, ...]] = field(default_factory=dict)
 
 
 def compute_split_segments(
@@ -399,6 +400,7 @@ class AudioSplitterService:
                 pieces_created=0,
                 unreadable_files=0,
                 resulting_files=tuple(audio_files),
+                source_map={file_path: (file_path,) for file_path in audio_files},
             )
 
         resulting: list[Path] = []
@@ -472,6 +474,7 @@ class AudioSplitterService:
                 else:
                     pool.shutdown(wait=True)
 
+        source_map: dict[Path, tuple[Path, ...]] = {}
         for idx, file_path in enumerate(audio_files):
             res = ordered_results[idx]
             if res is None:
@@ -484,8 +487,10 @@ class AudioSplitterService:
                 files_split_count += 1
                 pieces_created_count += len(res.piece_paths)
                 resulting.extend(res.piece_paths)
+                source_map[file_path] = res.piece_paths
             else:
                 resulting.append(file_path)
+                source_map[file_path] = (file_path,)
 
         return AudioSplitDirectorySummary(
             total_audio_files=total_audio,
@@ -493,4 +498,5 @@ class AudioSplitterService:
             pieces_created=pieces_created_count,
             unreadable_files=unreadable_count,
             resulting_files=tuple(resulting),
+            source_map=source_map,
         )

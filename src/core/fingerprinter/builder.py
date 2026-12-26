@@ -103,6 +103,7 @@ class FingerprintBatchResult:
     catalog_entry: PklzCatalogEntry | None
     unreadable_files: tuple[Path, ...]
     elapsed_seconds: float
+    compiled_files: tuple[Path, ...] = ()
 
 
 def partition_into_batches(
@@ -1018,6 +1019,7 @@ class FingerprintBuilderService:
         cancel_event: threading.Event | None = None,
         progress_callback: Callable[[int, int, str], None] | None = None,
         on_batch_built: Callable[[FingerprintBatchResult], None] | None = None,
+        overwrite: bool = True,
     ) -> list[FingerprintBatchResult]:
         """Compile a collection of audio tracks into batched .pklz databases and catalog them."""
         batches = partition_into_batches(audio_files, batch_size=batch_size)
@@ -1049,7 +1051,7 @@ class FingerprintBuilderService:
                     output_dir=output_dir,
                     prefix_label=archive_prefix,
                     batch_index=batch_idx,
-                    overwrite=True,
+                    overwrite=overwrite,
                 )
 
                 # Determine intra-batch part parallelism
@@ -1097,6 +1099,14 @@ class FingerprintBuilderService:
                 catalog_entry = self.register_in_catalog(
                     stats, prefix_label=archive_prefix, batch_index=batch_idx)
 
+                unreadable_set = set(unreadable)
+                unreadable_resolved = {p.resolve() for p in unreadable}
+                compiled_files = tuple(
+                    track
+                    for track in batch_tracks
+                    if track not in unreadable_set
+                    and track.resolve() not in unreadable_resolved
+                )
                 batch_result = FingerprintBatchResult(
                     batch_index=batch_idx,
                     pklz_path=final_path,
@@ -1104,6 +1114,7 @@ class FingerprintBuilderService:
                     catalog_entry=catalog_entry,
                     unreadable_files=tuple(unreadable),
                     elapsed_seconds=elapsed,
+                    compiled_files=compiled_files,
                 )
                 results.append(batch_result)
                 if on_batch_built is not None:
