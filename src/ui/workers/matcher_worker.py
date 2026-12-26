@@ -10,7 +10,10 @@ import threading
 from typing import Sequence
 from PySide6.QtCore import QObject, Signal, Slot
 
-from src.core.config.constants import RAW_AUDIO_VARIATION_LABEL
+from src.core.config.constants import (
+    ENGINE_NAME_AUDFPRINT,
+    RAW_AUDIO_VARIATION_LABEL,
+)
 from src.core.config.models import (
     MatchOptions,
     ScanCandidateRecord,
@@ -31,7 +34,7 @@ from src.core.matcher.multi_matcher import (
     MultiEngineCandidateResult,
     MultiEngineMatcherService,
 )
-from src.core.notifications import DiscordWebhookService
+from src.core.notifications import DiscordWebhookService, redact_webhook_url
 from src.core.process.env_utils import extract_crossplatform_filename
 from src.ui import strings as ui_strings
 
@@ -213,36 +216,44 @@ class MatcherWorker(QObject):
         finally:
             self.finished.emit()
 
-    async def _dispatch_webhook_alert(
+    async def _dispatch_scan_summary(
         self,
         candidate_name: str,
-        match: ScanMatchRecord,
-        variation_label: str,
+        matches: Sequence[ScanMatchRecord],
+        engines_queried: Sequence[str] = (),
+        elapsed_seconds: float | None = None,
     ) -> bool:
-        """Dispatch a single match alert to Discord and emit UI diagnostic logs."""
-        if not self._webhook_service or not self._webhook_service.is_configured:
+        """Dispatch a consolidated per-candidate scan summary to Discord and log status."""
+        if not matches or not self._webhook_service or not self._webhook_service.is_configured:
             return False
 
-        track_display = extract_crossplatform_filename(match.matched_track)
+        display_name = extract_crossplatform_filename(candidate_name)
         try:
-            sent = await self._webhook_service.send_match_alert(
+            sent = await self._webhook_service.send_scan_summary(
                 candidate_name=candidate_name,
-                match=match,
-                variation_label=variation_label,
+                matches=matches,
+                engines_queried=engines_queried,
+                elapsed_seconds=elapsed_seconds,
             )
             if sent:
                 self.log_emitted.emit(
-                    f"[+] Discord alert dispatched: '{candidate_name}' -> '{track_display}'."
+                    f"[+] Discord summary dispatched: '{display_name}' ({len(matches)} matches)."
                 )
             else:
                 self.log_emitted.emit(
-                    f"[!] Discord alert failed to deliver for '{candidate_name}' -> '{track_display}'."
+                    f"[!] Discord summary failed to deliver for '{display_name}'."
                 )
             return bool(sent)
         except Exception as exc:
-            logger.warning("Unexpected error dispatching Discord alert: %s", exc)
+            safe_error = redact_webhook_url(
+                str(exc),
+                getattr(self._webhook_service, "webhook_url", ""),
+            )
+            logger.warning(
+                "Unexpected error dispatching Discord summary: %s", safe_error
+            )
             self.log_emitted.emit(
-                f"[!] Discord alert error for '{candidate_name}': {exc}"
+                f"[!] Discord summary error for '{display_name}': {safe_error}"
             )
             return False
 
@@ -283,15 +294,6 @@ class MatcherWorker(QObject):
                     self.log_emitted.emit(
                         f"[MATCH - {engine_name.upper()}] '{candidate_name}' -> '{track_display}' ({info_text}) [{variation_label}]"
                     )
-                    if self._webhook_service and self._webhook_service.is_configured:
-                        task = asyncio.create_task(
-                            self._dispatch_webhook_alert(
-                                candidate_name=candidate_name,
-                                match=m,
-                                variation_label=variation_label,
-                            )
-                        )
-                        webhook_tasks.append(task)
 
             def _emit_engine_error(
                 candidate_name: str, engine_name: str, error_msg: str
@@ -351,6 +353,22 @@ class MatcherWorker(QObject):
                 if not saw_step_progress:
                     self.progress_updated.emit(1, 1, candidate.file_name)
                 self.candidate_completed.emit(res)
+                if (
+                    res.matches
+                    and self._webhook_service
+                    and self._webhook_service.is_configured
+                    and not self._cancel_event.is_set()
+                ):
+                    webhook_tasks.append(
+                        asyncio.create_task(
+                            self._dispatch_scan_summary(
+                                candidate_name=candidate.file_name,
+                                matches=res.matches,
+                                engines_queried=res.engines_queried,
+                                elapsed_seconds=res.elapsed_seconds,
+                            )
+                        )
+                    )
                 return
 
             # Multi-candidate batch path: route through outer-DB O(D) batch_match()
@@ -401,6 +419,22 @@ class MatcherWorker(QObject):
                         completed_count, total, res.candidate_path.name
                     )
                 self.candidate_completed.emit(res)
+                if (
+                    res.matches
+                    and self._webhook_service
+                    and self._webhook_service.is_configured
+                    and not self._cancel_event.is_set()
+                ):
+                    webhook_tasks.append(
+                        asyncio.create_task(
+                            self._dispatch_scan_summary(
+                                candidate_name=str(res.candidate_path),
+                                matches=res.matches,
+                                engines_queried=res.engines_queried,
+                                elapsed_seconds=res.elapsed_seconds,
+                            )
+                        )
+                    )
 
             batch_results = await self._service.batch_match(
                 candidates=self._candidates,
@@ -456,16 +490,20 @@ class MatcherWorker(QObject):
                     f"[MATCH] '{candidate.file_name}' -> '{track_display}' "
                     f"({m.aligned_hashes} hashes in {m.matched_database})"
                 )
-            if matches and self._webhook_service and self._webhook_service.is_configured:
-                async def _flush() -> None:
-                    for m in matches:
-                        await self._dispatch_webhook_alert(
-                            candidate_name=candidate.file_name,
-                            match=m,
-                            variation_label=RAW_AUDIO_VARIATION_LABEL,
-                        )
-
-                asyncio.run(_flush())
+            if (
+                matches
+                and self._webhook_service
+                and self._webhook_service.is_configured
+                and not self._cancel_event.is_set()
+            ):
+                asyncio.run(
+                    self._dispatch_scan_summary(
+                        candidate_name=candidate.file_name,
+                        matches=matches,
+                        engines_queried=(ENGINE_NAME_AUDFPRINT,),
+                        elapsed_seconds=getattr(result, "elapsed_seconds", None),
+                    )
+                )
 
         if total == 1:
             candidate = self._candidates[0]
