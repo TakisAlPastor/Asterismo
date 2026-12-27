@@ -176,6 +176,15 @@ def youtube_channel_root_url(url: str) -> str | None:
     return urlunsplit(parts._replace(path=root_match.group(1)))
 
 
+def is_youtube_url(url: str) -> bool:
+    """Return True if the URL targets an exact YouTube domain."""
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return False
+    return _strip_www(parts.netloc) in _YOUTUBE_DOMAINS
+
+
 def classify_url(url: str) -> HarvestSourceType:
     """Classify a normalized URL into its respective harvest source type."""
     normalized = normalize_url(url)

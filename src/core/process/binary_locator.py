@@ -97,3 +97,39 @@ class BinaryLocator:
                     return found_path.resolve()
 
         return None
+
+    def locate_all(self, binary_name: str) -> list[Path]:
+        """Return all unique resolved executable candidates in local-to-PATH priority order.
+
+        Search order matches ``locate()``:
+        1. Configured local `bin_dir`
+        2. Frozen PyInstaller bundle `Path(sys._MEIPASS) / "bin"` (when `sys.frozen`)
+        3. CWD fallback `Path("bin").resolve()`
+        4. System PATH via `shutil.which`
+        """
+        names_to_try = self._normalize_candidate_names(binary_name)
+        if not names_to_try:
+            return []
+
+        results: list[Path] = []
+        seen: set[Path] = set()
+
+        def _append_if_valid(candidate: Path) -> None:
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                resolved = candidate.resolve()
+                if resolved not in seen:
+                    seen.add(resolved)
+                    results.append(resolved)
+
+        for directory in self._search_directories():
+            if not directory.is_dir():
+                continue
+            for name in names_to_try:
+                _append_if_valid(directory / name)
+
+        for name in names_to_try:
+            found_str = shutil.which(name)
+            if found_str:
+                _append_if_valid(Path(found_str))
+
+        return results

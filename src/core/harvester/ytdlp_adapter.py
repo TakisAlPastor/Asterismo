@@ -129,6 +129,7 @@ class YtDlpAdapter:
         ffmpeg_location: Path | None = None,
         resilience: DownloadResilienceConfig | None = None,
         on_log: Callable[[str], None] | None = None,
+        js_runtimes: dict[str, dict[str, str]] | None = None,
     ) -> None:
         self._cookie_source = cookie_source
         self._impersonate_target = impersonate_target.strip()
@@ -136,6 +137,9 @@ class YtDlpAdapter:
         self._ffmpeg_location = ffmpeg_location
         self._resilience = resilience or DownloadResilienceConfig()
         self._on_log = on_log
+        self._js_runtimes: dict[str, dict[str, str]] = (
+            dict(js_runtimes) if js_runtimes else {}
+        )
 
     def _build_opts(
         self,
@@ -207,6 +211,9 @@ class YtDlpAdapter:
 
         if self._ffmpeg_location is not None:
             opts["ffmpeg_location"] = str(self._ffmpeg_location)
+
+        if self._js_runtimes:
+            opts["js_runtimes"] = dict(self._js_runtimes)
 
         opts.update(self._extra_opts)
         return opts

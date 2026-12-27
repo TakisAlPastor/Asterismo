@@ -223,3 +223,58 @@ class TestBinaryLocator:
         monkeypatch.setattr(sys, "frozen", False, raising=False)
         with patch("shutil.which", return_value=None):
             assert locator.locate("mei_only") is None
+
+    def test_locate_all_returns_deduplicated_local_to_path_candidates(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """locate_all() returns unique resolved executables in local -> _MEIPASS -> CWD -> PATH order."""
+        monkeypatch.setattr(sys, "platform", "linux")
+
+        workspace_bin = tmp_path / "workspace_bin"
+        workspace_bin.mkdir()
+        meipass_root = tmp_path / "meipass"
+        meipass_bin = meipass_root / "bin"
+        meipass_bin.mkdir(parents=True)
+        cwd_root = tmp_path / "cwd"
+        cwd_bin = cwd_root / "bin"
+        cwd_bin.mkdir(parents=True)
+        path_bin = tmp_path / "path_bin"
+        path_bin.mkdir()
+
+        def _make_exec(directory: Path, name: str) -> Path:
+            target = directory / name
+            target.write_text("#!/bin/sh\n", encoding="utf-8")
+            target.chmod(0o755)
+            return target
+
+        ws_deno = _make_exec(workspace_bin, "deno")
+        mei_deno = _make_exec(meipass_bin, "deno")
+        cwd_deno = _make_exec(cwd_bin, "deno")
+        sys_deno = _make_exec(path_bin, "deno")
+
+        monkeypatch.chdir(cwd_root)
+        monkeypatch.setattr(sys, "frozen", True, raising=False)
+        monkeypatch.setattr(sys, "_MEIPASS", str(meipass_root), raising=False)
+
+        locator = BinaryLocator(bin_dir=workspace_bin)
+
+        with patch("shutil.which", return_value=str(sys_deno)):
+            assert locator.locate_all("deno") == [
+                ws_deno.resolve(),
+                mei_deno.resolve(),
+                cwd_deno.resolve(),
+                sys_deno.resolve(),
+            ]
+
+        # When PATH resolves to the same file as workspace_bin, it is deduplicated
+        with patch("shutil.which", return_value=str(ws_deno)):
+            assert locator.locate_all("deno") == [
+                ws_deno.resolve(),
+                mei_deno.resolve(),
+                cwd_deno.resolve(),
+            ]
+
+        # Empty or invalid names return [] without invoking shutil.which
+        with patch("shutil.which") as mock_which:
+            assert locator.locate_all("   ") == []
+            mock_which.assert_not_called()

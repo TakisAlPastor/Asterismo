@@ -1924,3 +1924,165 @@ def test_discover_items_flattens_nested_playlists_skips_tab_stubs_and_guards_cyc
         "ytdlp:s1",
         "ytdlp:v3",
     ]
+
+
+# ==============================================================================
+# JS Runtime Caching & Actionable YouTube Warning Tests
+# ==============================================================================
+
+
+def test_run_queue_caches_detected_js_runtimes_for_default_factory_and_clears_after_run(
+    memory_db: DatabaseManager, tmp_path: Path
+) -> None:
+    """run_queue() caches detected js_runtimes for _default_ytdlp_factory and clears it on exit."""
+    from src.core.process.js_runtime import DetectedJsRuntime, JsRuntimeProbeResult
+
+    harvest_repo = HarvestRepository(memory_db)
+    catalog_repo = CatalogRepository(memory_db)
+    settings_repo = SettingsRepository(memory_db, base_dir=tmp_path)
+    paths = WorkspacePaths.default(tmp_path)
+    paths.ensure_directories()
+    settings = AppSettings(
+        paths=paths,
+        max_concurrent_downloads=1,
+        download_request_delay_seconds=0.0,
+    )
+    settings_repo.save(settings)
+
+    mock_splitter = MagicMock(spec=AudioSplitterService)
+    mock_builder = MagicMock(spec=FingerprintBuilderService)
+    service = HarvesterService(
+        harvest_repo=harvest_repo,
+        catalog_repo=catalog_repo,
+        settings_repo=settings_repo,
+        splitter=mock_splitter,
+        builder=mock_builder,
+    )
+    task = service.add_links(["https://www.youtube.com/watch?v=jsTest1"])[0]
+
+    detected_probe = JsRuntimeProbeResult(
+        detected=DetectedJsRuntime(
+            runtime_key="node",
+            display_name="Node.js",
+            path=Path("/usr/bin/node"),
+            version="22.14.0",
+        )
+    )
+    created_adapters: list[dict[str, object]] = []
+
+    class _RecordingAdapter:
+        def __init__(self, **kwargs: object) -> None:
+            created_adapters.append(dict(kwargs))
+
+        def extract_info(self, url: str, **_kwargs: object) -> dict[str, object]:
+            return {
+                "id": "jsTest1",
+                "title": "JS Track",
+                "webpage_url": url,
+            }
+
+        def download_track(self, url: str, output_dir: Path, **_kwargs: object) -> Path:
+            out = output_dir / "jsTest1.mp3"
+            out.write_bytes(b"AUDIO")
+            return out
+
+    mock_splitter.process_directory.side_effect = lambda folder, **kw: AudioSplitDirectorySummary(
+        total_audio_files=1,
+        files_split=0,
+        pieces_created=0,
+        unreadable_files=0,
+        resulting_files=tuple(sorted(folder.rglob("*.mp3"))),
+        source_map={p: (p,) for p in folder.rglob("*.mp3")},
+    )
+    mock_builder.build_batches.side_effect = lambda audio_files, output_dir, archive_prefix, **kw: [
+        replace(
+            _make_batch_result(output_dir / f"{archive_prefix}-1.pklz", prefix=archive_prefix, track_count=len(audio_files)),
+            compiled_files=tuple(audio_files),
+        )
+    ]
+
+    with (
+        patch("src.core.harvester.service.detect_js_runtime", return_value=detected_probe) as mock_detect,
+        patch("src.core.harvester.service.YtDlpAdapter", side_effect=_RecordingAdapter),
+    ):
+        summary = service.run_queue(task_ids=[task.id])
+
+    assert summary.tasks_completed == 1
+    assert mock_detect.call_count == 1
+    assert len(created_adapters) >= 1
+    assert all(
+        call["js_runtimes"] == {"node": {"path": "/usr/bin/node"}}
+        for call in created_adapters
+    )
+    # Active js_runtimes cache must be cleared once run_queue() finishes
+    assert service._active_js_runtimes is None
+
+
+def test_run_queue_warns_once_per_run_for_youtube_when_no_js_runtime_detected(
+    memory_db: DatabaseManager, tmp_path: Path
+) -> None:
+    """Missing JS runtime emits a single actionable Activity Log warning per run for YouTube tasks."""
+    from src.core.process.js_runtime import JsRuntimeProbeResult
+
+    mock_ytdlp = MagicMock(spec=YtDlpAdapter)
+    mock_splitter = MagicMock(spec=AudioSplitterService)
+    mock_builder = MagicMock(spec=FingerprintBuilderService)
+    service, _, _, _ = _make_harvester_service(
+        memory_db,
+        tmp_path,
+        ytdlp_adapter=mock_ytdlp,
+        splitter=mock_splitter,
+        builder=mock_builder,
+    )
+
+    # Enqueue two YouTube tasks in the same run
+    tasks = service.add_links([
+        "https://www.youtube.com/watch?v=ytWarn1",
+        "https://www.youtube.com/watch?v=ytWarn2",
+    ])
+    assert len(tasks) == 2
+
+    mock_ytdlp.extract_info.side_effect = lambda url, **kw: {
+        "id": url.split("=")[-1],
+        "title": "YT Track",
+        "webpage_url": url,
+    }
+    mock_ytdlp.download_track.side_effect = lambda url, output_dir, **kw: (
+        (output_dir / f"{url.split('=')[-1]}.mp3").write_bytes(b"YT") and None
+    ) or (output_dir / f"{url.split('=')[-1]}.mp3")
+    mock_splitter.process_directory.side_effect = lambda folder, **kw: AudioSplitDirectorySummary(
+        total_audio_files=1,
+        files_split=0,
+        pieces_created=0,
+        unreadable_files=0,
+        resulting_files=tuple(sorted(folder.rglob("*.mp3"))),
+        source_map={p: (p,) for p in folder.rglob("*.mp3")},
+    )
+    mock_builder.build_batches.side_effect = lambda audio_files, output_dir, archive_prefix, **kw: [
+        replace(
+            _make_batch_result(output_dir / f"{archive_prefix}-1.pklz", prefix=archive_prefix, track_count=len(audio_files)),
+            compiled_files=tuple(audio_files),
+        )
+    ]
+
+    logs: list[str] = []
+    empty_probe = JsRuntimeProbeResult(detected=None)
+
+    with patch("src.core.harvester.service.detect_js_runtime", return_value=empty_probe):
+        summary = service.run_queue(callbacks=HarvesterCallbacks(on_log=logs.append))
+
+    assert summary.tasks_completed == 2
+    js_warnings = [
+        line for line in logs if "javascript runtime" in line.lower() and "dependency doctor" in line.lower()
+    ]
+    assert len(js_warnings) == 1
+
+    # Non-YouTube task should NOT emit a YouTube JS runtime warning
+    non_yt_task = service.add_links(["https://archive.org/details/non_yt_item"])[0]
+    non_yt_logs: list[str] = []
+    with patch("src.core.harvester.service.detect_js_runtime", return_value=empty_probe):
+        service.run_queue(
+            callbacks=HarvesterCallbacks(on_log=non_yt_logs.append),
+            task_ids=[non_yt_task.id],
+        )
+    assert not any("javascript runtime" in line.lower() for line in non_yt_logs)

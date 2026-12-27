@@ -55,6 +55,7 @@ from src.core.harvester.url_utils import (
     canonicalize_youtube_channel_videos_url,
     classify_url,
     generate_item_key,
+    is_youtube_url,
     normalize_url,
     slugify_title,
     youtube_channel_root_url,
@@ -68,6 +69,11 @@ from src.core.harvester.ytdlp_adapter import (
     YtDlpAdapter,
     YtDlpCancelledError,
     YtDlpError,
+)
+from src.core.process.binary_locator import BinaryLocator
+from src.core.process.js_runtime import (
+    build_ytdlp_js_runtimes_opt,
+    detect_js_runtime,
 )
 
 logger = logging.getLogger(__name__)
@@ -248,6 +254,7 @@ class HarvesterService:
         self._stop_event = threading.Event()
         self._skip_event = threading.Event()
         self._active_task_cancel_event: threading.Event | None = None
+        self._active_js_runtimes: dict[str, dict[str, str]] | None = None
         self._is_running = False
         self._lock = threading.Lock()
         self._backoff_lock = threading.Lock()
@@ -265,13 +272,25 @@ class HarvesterService:
 
         return _forward
 
+    def _resolve_binary_locator(self, settings: Any | None = None) -> BinaryLocator:
+        """Return the splitter's BinaryLocator when available, or a settings-backed fallback."""
+        locator = getattr(self._splitter, "locator", None) or getattr(
+            self._splitter, "_locator", None
+        )
+        if isinstance(locator, BinaryLocator) or (
+            locator is not None and hasattr(locator, "locate_all")
+        ):
+            return locator
+        bin_dir = settings.paths.bin_dir if settings is not None else None
+        return BinaryLocator(bin_dir=bin_dir)
+
     def _default_ytdlp_factory(
         self,
         cookies: BrowserCookieSource,
         resilience: DownloadResilienceConfig,
         on_log: Callable[[str], None] | None = None,
     ) -> YtDlpAdapter:
-        """Create a YtDlpAdapter wired with resilience settings and BinaryLocator FFmpeg directory."""
+        """Create a YtDlpAdapter wired with resilience settings, FFmpeg dir, and active JS runtime."""
         locator = getattr(self._splitter, "locator", None) or getattr(
             self._splitter, "_locator", None
         )
@@ -281,6 +300,7 @@ class HarvesterService:
             resilience=resilience,
             on_log=on_log,
             ffmpeg_location=ffmpeg_path.parent if ffmpeg_path is not None else None,
+            js_runtimes=self._active_js_runtimes,
         )
 
     @staticmethod
@@ -548,6 +568,13 @@ class HarvesterService:
             )
 
         try:
+            warned_missing_js_runtime = False
+            if tasks_to_process:
+                js_probe = detect_js_runtime(self._resolve_binary_locator(settings))
+                self._active_js_runtimes = (
+                    build_ytdlp_js_runtimes_opt(js_probe.detected) or None
+                )
+
             for task_idx, task in enumerate(tasks_to_process, start=1):
                 assert task.id is not None
                 self.wait_if_paused()
@@ -581,6 +608,19 @@ class HarvesterService:
                 failed_items_map: dict[str, str] = {}
 
                 try:
+                    if (
+                        not warned_missing_js_runtime
+                        and not self._active_js_runtimes
+                        and is_youtube_url(task.normalized_url)
+                    ):
+                        warned_missing_js_runtime = True
+                        if cb.on_log:
+                            cb.on_log(
+                                "[!] No compatible JavaScript runtime (Deno >= 2.3, Node >= 22, "
+                                "Bun, or QuickJS) detected. YouTube extraction may be degraded. "
+                                "Open Dependency Doctor to install Deno."
+                            )
+
                     # 1. Discovery Phase
                     if cb.on_log:
                         cb.on_log(
@@ -944,6 +984,7 @@ class HarvesterService:
             )
 
         finally:
+            self._active_js_runtimes = None
             try:
                 run_crawler.close()
             except Exception as exc:
