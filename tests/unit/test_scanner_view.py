@@ -1463,3 +1463,269 @@ def test_scanner_view_advanced_drawer_sync_chevron_and_theme_parity(
         assert events == [True, False, True]
     finally:
         view.shutdown_worker(timeout_ms=2000)
+
+
+def _find_tree_item_by_prefix(tree, prefix: str):
+    """Recursively locate the first QTreeWidgetItem whose column 0 text starts with prefix."""
+    def _walk(item):
+        if item.text(0).startswith(prefix):
+            return item
+        for idx in range(item.childCount()):
+            found = _walk(item.child(idx))
+            if found is not None:
+                return found
+        return None
+
+    for idx in range(tree.topLevelItemCount()):
+        found = _walk(tree.topLevelItem(idx))
+        if found is not None:
+            return found
+    return None
+
+
+def test_scanner_view_hierarchical_tristate_offline_exclusion_and_collapsed_roots(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    """Scanner DB tree mirrors linked folders, starts collapsed, excludes offline leaves, and propagates tri-state."""
+    from src.core.config.models import LibrarySourceRecord, LibrarySourceType
+
+    cand_repo, cat_repo, matcher_service, reconciler, settings_repo = _create_mock_repos(tmp_path)
+    cand_repo.list_candidates.return_value = []
+
+    db_root = tmp_path / "DB"
+    builtin_root = tmp_path / "builtin"
+    p_builtin = builtin_root / "retro.pklz"
+    p_on_1 = db_root / "watzatsong" / "pack-1.pklz"
+    p_on_2 = db_root / "watzatsong" / "pack-2.pklz"
+    p_off = db_root / "watzatsong" / "pack-off.pklz"
+
+    cat_repo.list_sources.return_value = [
+        LibrarySourceRecord(source_path=builtin_root, source_type=LibrarySourceType.FOLDER, is_builtin=True),
+        LibrarySourceRecord(source_path=db_root, source_type=LibrarySourceType.FOLDER, is_builtin=False),
+    ]
+    cat_repo.list_entries.return_value = [
+        PklzCatalogEntry(file_path=p_builtin, file_name=p_builtin.name, prefix_label="retro", track_count=5),
+        PklzCatalogEntry(file_path=p_on_1, file_name=p_on_1.name, prefix_label="wzs", track_count=10),
+        PklzCatalogEntry(file_path=p_on_2, file_name=p_on_2.name, prefix_label="wzs", track_count=20),
+        PklzCatalogEntry(file_path=p_off, file_name=p_off.name, prefix_label="wzs", track_count=99),
+    ]
+
+    view = ScannerView(
+        candidate_repo=cand_repo,
+        catalog_repo=cat_repo,
+        matcher_service=matcher_service,
+        reconciler=reconciler,
+        settings_repo=settings_repo,
+        catalog_service=None,
+    )
+    try:
+        view._db_availability_cache[p_off] = False
+        view.reload_databases()
+
+        # Roots start collapsed by default; Built-in first, then DB
+        assert view._db_tree.topLevelItemCount() == 2
+        builtin_item = view._db_tree.topLevelItem(0)
+        db_item = view._db_tree.topLevelItem(1)
+        assert builtin_item.text(0).startswith(ui_strings.CATALOG_SOURCE_BUILTIN)
+        assert db_item.text(0).startswith("DB")
+        assert builtin_item.isExpanded() is False
+        assert db_item.isExpanded() is False
+
+        wzs_item = _find_tree_item_by_prefix(view._db_tree, "watzatsong")
+        leaf_1 = _find_tree_item_by_prefix(view._db_tree, "pack-1.pklz")
+        leaf_2 = _find_tree_item_by_prefix(view._db_tree, "pack-2.pklz")
+        leaf_off = _find_tree_item_by_prefix(view._db_tree, f"{ui_strings.SCANNER_DB_OFFLINE_PREFIX} pack-off.pklz")
+        assert all(x is not None for x in (wzs_item, leaf_1, leaf_2, leaf_off))
+
+        # Offline leaf is unchecked and non-checkable, excluded from armed selection & track summary
+        assert leaf_off.checkState(0) == Qt.CheckState.Unchecked
+        assert not (leaf_off.flags() & Qt.ItemFlag.ItemIsUserCheckable)
+        assert set(view.get_selected_database_paths()) == {p_builtin, p_on_1, p_on_2}
+        assert "3 databases (35 tracks)" in view._selected_dbs_summary_label.text()
+
+        # Uncheck one online leaf -> watzatsong and DB become PartiallyChecked
+        leaf_1.setCheckState(0, Qt.CheckState.Unchecked)
+        assert wzs_item.checkState(0) == Qt.CheckState.PartiallyChecked
+        assert db_item.checkState(0) == Qt.CheckState.PartiallyChecked
+        assert set(view.get_selected_database_paths()) == {p_builtin, p_on_2}
+
+        # Uncheck parent DB -> unchecks remaining online leaf, keeps offline unchecked
+        db_item.setCheckState(0, Qt.CheckState.Unchecked)
+        assert wzs_item.checkState(0) == Qt.CheckState.Unchecked
+        assert leaf_2.checkState(0) == Qt.CheckState.Unchecked
+        assert leaf_off.checkState(0) == Qt.CheckState.Unchecked
+        assert set(view.get_selected_database_paths()) == {p_builtin}
+
+        # Re-check parent DB -> checks both online leaves, offline stays unchecked
+        db_item.setCheckState(0, Qt.CheckState.Checked)
+        assert leaf_1.checkState(0) == Qt.CheckState.Checked
+        assert leaf_2.checkState(0) == Qt.CheckState.Checked
+        assert leaf_off.checkState(0) == Qt.CheckState.Unchecked
+        assert wzs_item.checkState(0) == Qt.CheckState.Checked
+        assert set(view.get_selected_database_paths()) == {p_builtin, p_on_1, p_on_2}
+    finally:
+        view.shutdown_worker(timeout_ms=2000)
+
+
+def test_scanner_view_db_filter_preserves_hidden_checks_scopes_all_none_and_restores_expand_state(
+    qapp: QApplication, tmp_path: Path, monkeypatch
+) -> None:
+    """Filtering retains folder descendants, auto-expands without mutating expand memory, scopes All/None, and avoids disk I/O."""
+    from src.core.config.models import LibrarySourceRecord, LibrarySourceType
+
+    cand_repo, cat_repo, matcher_service, reconciler, settings_repo = _create_mock_repos(tmp_path)
+    cand_repo.list_candidates.return_value = []
+
+    builtin_root = tmp_path / "builtin"
+    db_root = tmp_path / "DB"
+    p_retro = builtin_root / "retro.pklz"
+    p_wzs = db_root / "watzatsong" / "pack-1.pklz"
+    p_misc = db_root / "other" / "misc.pklz"
+
+    cat_repo.list_sources.return_value = [
+        LibrarySourceRecord(source_path=builtin_root, source_type=LibrarySourceType.FOLDER, is_builtin=True),
+        LibrarySourceRecord(source_path=db_root, source_type=LibrarySourceType.FOLDER, is_builtin=False),
+    ]
+    cat_repo.list_entries.return_value = [
+        PklzCatalogEntry(file_path=p_retro, file_name=p_retro.name, prefix_label="retro", track_count=5),
+        PklzCatalogEntry(file_path=p_wzs, file_name=p_wzs.name, prefix_label="wzs", track_count=10),
+        PklzCatalogEntry(file_path=p_misc, file_name=p_misc.name, prefix_label="other", track_count=8),
+    ]
+
+    view = ScannerView(
+        candidate_repo=cand_repo,
+        catalog_repo=cat_repo,
+        matcher_service=matcher_service,
+        reconciler=reconciler,
+        settings_repo=settings_repo,
+        catalog_service=None,
+    )
+    try:
+        builtin_item = view._db_tree.topLevelItem(0)
+        db_item = view._db_tree.topLevelItem(1)
+        # User expands Built-in Library only; DB remains collapsed
+        builtin_item.setExpanded(True)
+        assert builtin_item.isExpanded() is True
+        assert db_item.isExpanded() is False
+
+        def _forbid(*_args, **_kwargs):
+            raise AssertionError("Disk I/O forbidden during Scanner DB filtering")
+
+        with monkeypatch.context() as mp:
+            mp.setattr(Path, "is_file", _forbid)
+            mp.setattr(Path, "resolve", _forbid)
+            view._db_filter_input.setText("watzatsong")
+
+        # Folder match retains descendant archive, auto-expands matching branch, hides non-matching branches
+        assert builtin_item.isHidden() is True
+        assert db_item.isHidden() is False
+        assert db_item.isExpanded() is True
+        wzs_item = _find_tree_item_by_prefix(view._db_tree, "watzatsong")
+        pack_item = _find_tree_item_by_prefix(view._db_tree, "pack-1.pklz")
+        other_item = _find_tree_item_by_prefix(view._db_tree, "other")
+        assert wzs_item.isHidden() is False
+        assert wzs_item.isExpanded() is True
+        assert pack_item.isHidden() is False
+        assert other_item.isHidden() is True
+
+        # Scoped None unchecks only visible matching online DB (pack-1.pklz) and preserves hidden checks
+        view._btn_deselect_all_dbs.click()
+        assert set(view.get_selected_database_paths()) == {p_retro, p_misc}
+
+        # Clearing filter restores pre-filter expand/collapse state (Built-in expanded, DB collapsed)
+        view._db_filter_input.setText("")
+        assert builtin_item.isHidden() is False
+        assert builtin_item.isExpanded() is True
+        assert db_item.isExpanded() is False
+
+        # Live reload preserves expand/collapse state
+        view.reload_databases()
+        assert view._db_tree.topLevelItem(0).isExpanded() is True
+        assert view._db_tree.topLevelItem(1).isExpanded() is False
+    finally:
+        view.shutdown_worker(timeout_ms=2000)
+
+
+def test_scanner_view_db_context_menu_check_only_folder_and_reveal_safety(
+    qapp: QApplication, tmp_path: Path, monkeypatch
+) -> None:
+    """Context menu supports Check only this folder, safe Reveal (no mkdir), and disables/omits Reveal for offline/Standalone."""
+    from src.core.config.models import LibrarySourceRecord, LibrarySourceType
+
+    cand_repo, cat_repo, matcher_service, reconciler, settings_repo = _create_mock_repos(tmp_path)
+    cand_repo.list_candidates.return_value = []
+
+    builtin_root = tmp_path / "builtin"
+    db_root = tmp_path / "DB"
+    p_retro = builtin_root / "retro.pklz"
+    p_wzs_1 = db_root / "watzatsong" / "pack-1.pklz"
+    p_wzs_off = db_root / "watzatsong" / "pack-off.pklz"
+    p_standalone = tmp_path / "lonely.pklz"
+
+    cat_repo.list_sources.return_value = [
+        LibrarySourceRecord(source_path=builtin_root, source_type=LibrarySourceType.FOLDER, is_builtin=True),
+        LibrarySourceRecord(source_path=db_root, source_type=LibrarySourceType.FOLDER, is_builtin=False),
+    ]
+    cat_repo.list_entries.return_value = [
+        PklzCatalogEntry(file_path=p_retro, file_name=p_retro.name, prefix_label="retro", track_count=5),
+        PklzCatalogEntry(file_path=p_wzs_1, file_name=p_wzs_1.name, prefix_label="wzs", track_count=10),
+        PklzCatalogEntry(file_path=p_wzs_off, file_name=p_wzs_off.name, prefix_label="wzs", track_count=12),
+        PklzCatalogEntry(file_path=p_standalone, file_name=p_standalone.name, prefix_label="lonely", track_count=3),
+    ]
+
+    view = ScannerView(
+        candidate_repo=cand_repo,
+        catalog_repo=cat_repo,
+        matcher_service=matcher_service,
+        reconciler=reconciler,
+        settings_repo=settings_repo,
+        catalog_service=None,
+    )
+    try:
+        view._db_availability_cache[p_wzs_off] = False
+        view.reload_databases()
+
+        wzs_item = _find_tree_item_by_prefix(view._db_tree, "watzatsong")
+        standalone_item = _find_tree_item_by_prefix(view._db_tree, ui_strings.CATALOG_SOURCE_STANDALONE)
+        off_item = _find_tree_item_by_prefix(view._db_tree, f"{ui_strings.SCANNER_DB_OFFLINE_PREFIX} pack-off.pklz")
+        assert wzs_item is not None and standalone_item is not None and off_item is not None
+
+        # 1. Folder menu: Check only this folder + Reveal (enabled), no destructive actions
+        wzs_menu = view._build_db_context_menu(wzs_item)
+        assert wzs_menu is not None
+        actions = {act.text(): act for act in wzs_menu.actions()}
+        assert set(actions.keys()) == {
+            ui_strings.SCANNER_DB_CTX_CHECK_ONLY_FOLDER,
+            ui_strings.SCANNER_DB_CTX_REVEAL,
+        }
+        assert actions[ui_strings.SCANNER_DB_CTX_REVEAL].isEnabled() is True
+
+        # Trigger Check only this folder -> only online archives inside watzatsong stay checked
+        actions[ui_strings.SCANNER_DB_CTX_CHECK_ONLY_FOLDER].trigger()
+        assert set(view.get_selected_database_paths()) == {p_wzs_1}
+
+        # Trigger Reveal -> calls QDesktopServices.openUrl without Path.mkdir
+        opened_urls: list[str] = []
+        with monkeypatch.context() as mp:
+            mp.setattr(Path, "mkdir", lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("mkdir forbidden")))
+            mp.setattr(
+                "src.ui.views.scanner_view.QDesktopServices.openUrl",
+                lambda url: opened_urls.append(url.toLocalFile()) or True,
+            )
+            actions[ui_strings.SCANNER_DB_CTX_REVEAL].trigger()
+        assert opened_urls == [str(db_root / "watzatsong")]
+
+        # 2. Standalone Files root: Check only this folder ONLY (no Reveal)
+        standalone_menu = view._build_db_context_menu(standalone_item)
+        assert standalone_menu is not None
+        standalone_actions = [act.text() for act in standalone_menu.actions()]
+        assert standalone_actions == [ui_strings.SCANNER_DB_CTX_CHECK_ONLY_FOLDER]
+
+        # 3. Offline archive: Reveal disabled, no Check only this folder
+        off_menu = view._build_db_context_menu(off_item)
+        assert off_menu is not None
+        off_actions = {act.text(): act for act in off_menu.actions()}
+        assert list(off_actions.keys()) == [ui_strings.SCANNER_DB_CTX_REVEAL]
+        assert off_actions[ui_strings.SCANNER_DB_CTX_REVEAL].isEnabled() is False
+    finally:
+        view.shutdown_worker(timeout_ms=2000)

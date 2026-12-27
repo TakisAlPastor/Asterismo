@@ -15,14 +15,17 @@ from PySide6.QtCore import (
     Qt,
     QThread,
     QTimer,
+    QUrl,
     Signal,
     Slot,
 )
 from PySide6.QtGui import (
     QColor,
+    QDesktopServices,
     QDragEnterEvent,
     QDragLeaveEvent,
     QDropEvent,
+    QFont,
     QKeyEvent,
     QKeySequence,
     QShortcut,
@@ -66,6 +69,7 @@ from src.core.config.constants import (
     WORKER_SHUTDOWN_TIMEOUT_MS,
 )
 from src.core.config.models import (
+    LibrarySourceRecord,
     LibrarySyncResult,
     MatchOptions,
     PklzCatalogEntry,
@@ -81,6 +85,11 @@ from src.core.database.candidate_repository import CandidateRepository
 from src.core.database.catalog_repository import CatalogRepository
 from src.core.database.settings_repository import SettingsRepository
 from src.core.fingerprinter.catalog_service import CatalogService
+from src.core.fingerprinter.library_tree import (
+    LibraryNodeKind,
+    LibraryTreeNode,
+    build_library_tree,
+)
 from src.core.matcher.adapters.acoustid_adapter import AcoustIDAdapter
 from src.core.matcher.adapters.audiotag_adapter import AudioTagAdapter
 from src.core.matcher.adapters.base import RecognitionEngine
@@ -107,6 +116,7 @@ from src.ui.theme import (
     LAYOUT_SPACING_SMALL,
     LAYOUT_SPACING_STD,
     SLIM_PROGRESS_HEIGHT,
+    TREE_INDENTATION_PX,
     get_palette,
 )
 from src.ui.workers.candidate_worker import (
@@ -126,6 +136,9 @@ from src.ui.workers.matcher_worker import (
 )
 
 logger = logging.getLogger(__name__)
+
+_DB_NODE_META_ROLE: int = int(Qt.ItemDataRole.UserRole) + 3
+_DB_TREE_ICON_SIZE_PX: int = 14
 
 
 def _format_duration(seconds: float | None) -> str:
@@ -195,8 +208,12 @@ class ScannerView(QWidget):
         self._candidates: list[ScanCandidateRecord] = []
         self._match_counts: dict[int, int] = {}
         self._catalog_entries: list[PklzCatalogEntry] = []
+        self._catalog_sources: list[LibrarySourceRecord] = []
+        self._db_tree_roots: tuple[LibraryTreeNode, ...] = ()
         self._db_availability_cache: dict[Path, bool] = {}
         self._user_db_check_states: dict[Path, bool] = {}
+        self._expanded_node_keys: set[str] = set()
+        self._db_filter_text: str = ""
 
         # Worker slot 1: Scan matcher
         self._worker_thread: QThread | None = None
@@ -461,17 +478,31 @@ class ScannerView(QWidget):
         db_header_row.addWidget(self._btn_sync_dbs)
         db_layout.addLayout(db_header_row)
 
+        self._db_filter_input = QLineEdit(db_widget)
+        self._db_filter_input.setPlaceholderText(ui_strings.SCANNER_DB_FILTER_PLACEHOLDER)
+        self._db_filter_input.setClearButtonEnabled(True)
+        self._db_filter_input.textChanged.connect(self._on_db_filter_changed)
+        db_layout.addWidget(self._db_filter_input)
+
         self._db_stack = QStackedWidget(db_widget)
         self._db_dropzone = self._build_database_empty_dropzone(db_widget, has_catalog)
         self._db_stack.addWidget(self._db_dropzone)
 
         self._db_tree = QTreeWidget(db_widget)
-        self._db_tree.setHeaderLabels(["Database / Collection", "Tracks"])
+        self._db_tree.setHeaderLabels(
+            [ui_strings.SCANNER_DB_COL_NAME, ui_strings.SCANNER_DB_COL_TRACKS]
+        )
+        self._db_tree.setIndentation(TREE_INDENTATION_PX)
+        self._db_tree.setUniformRowHeights(True)
+        self._db_tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self._db_tree.customContextMenuRequested.connect(self._on_db_tree_context_menu)
         self._db_tree.header().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         self._db_tree.header().setSectionResizeMode(
             1, QHeaderView.ResizeMode.ResizeToContents
         )
         self._db_tree.itemChanged.connect(self._on_db_tree_item_changed)
+        self._db_tree.itemExpanded.connect(self._on_db_tree_item_expanded)
+        self._db_tree.itemCollapsed.connect(self._on_db_tree_item_collapsed)
         self._db_stack.addWidget(self._db_tree)
         db_layout.addWidget(self._db_stack, 1)
 
@@ -1389,21 +1420,65 @@ class ScannerView(QWidget):
     # Target .pklz Database Tree & Async Library Linking
     # --------------------------------------------------------------------------
 
+    def _load_catalog_sources(self) -> list[LibrarySourceRecord]:
+        """Safely fetch registered library sources from catalog_repo (tolerant of stubs/mocks)."""
+        list_sources = getattr(self._catalog_repo, "list_sources", None)
+        if not callable(list_sources):
+            return []
+        raw = list_sources()
+        if not isinstance(raw, (list, tuple)):
+            return []
+        return [src for src in raw if isinstance(src, LibrarySourceRecord)]
+
+    @staticmethod
+    def _iter_tree_items(item: QTreeWidgetItem) -> list[QTreeWidgetItem]:
+        """Return item and all descendant QTreeWidgetItems in pre-order."""
+        result = [item]
+        for idx in range(item.childCount()):
+            child = item.child(idx)
+            if child is not None:
+                result.extend(ScannerView._iter_tree_items(child))
+        return result
+
+    def _iter_all_db_tree_items(self) -> list[QTreeWidgetItem]:
+        items: list[QTreeWidgetItem] = []
+        for idx in range(self._db_tree.topLevelItemCount()):
+            top = self._db_tree.topLevelItem(idx)
+            if top is not None:
+                items.extend(self._iter_tree_items(top))
+        return items
+
     def _capture_db_check_states(self) -> None:
-        """Record current user checkbox states from _db_tree before reloading."""
-        for i in range(self._db_tree.topLevelItemCount()):
-            parent = self._db_tree.topLevelItem(i)
-            if parent is None:
-                continue
-            for j in range(parent.childCount()):
-                child = parent.child(j)
-                if child is None:
-                    continue
-                raw = child.data(0, Qt.ItemDataRole.UserRole)
-                if raw:
-                    self._user_db_check_states[Path(raw)] = (
-                        child.checkState(0) == Qt.CheckState.Checked
-                    )
+        """Record current visible online archive checkbox states without dropping hidden entries."""
+        for item in self._iter_all_db_tree_items():
+            node = item.data(0, _DB_NODE_META_ROLE)
+            if (
+                isinstance(node, LibraryTreeNode)
+                and node.kind is LibraryNodeKind.ARCHIVE
+                and node.entry is not None
+                and node.is_available
+            ):
+                self._user_db_check_states[node.entry.file_path] = (
+                    item.checkState(0) == Qt.CheckState.Checked
+                )
+
+    @Slot(QTreeWidgetItem)
+    def _on_db_tree_item_expanded(self, item: QTreeWidgetItem) -> None:
+        """Remember user expand state when no filter is active."""
+        if self._db_filter_text:
+            return
+        node = item.data(0, _DB_NODE_META_ROLE)
+        if isinstance(node, LibraryTreeNode) and node.kind is not LibraryNodeKind.ARCHIVE:
+            self._expanded_node_keys.add(node.node_key)
+
+    @Slot(QTreeWidgetItem)
+    def _on_db_tree_item_collapsed(self, item: QTreeWidgetItem) -> None:
+        """Remember user collapse state when no filter is active."""
+        if self._db_filter_text:
+            return
+        node = item.data(0, _DB_NODE_META_ROLE)
+        if isinstance(node, LibraryTreeNode) and node.kind is not LibraryNodeKind.ARCHIVE:
+            self._expanded_node_keys.discard(node.node_key)
 
     def schedule_live_refresh(self) -> None:
         """Coalesce rapid incremental catalog updates via a fixed-window single-shot timer."""
@@ -1441,7 +1516,7 @@ class ScannerView(QWidget):
         auto_check_paths: set[Path] | None = None,
         probe_availability: bool = False,
     ) -> None:
-        """Reload .pklz catalog entries while preserving user checkbox selections."""
+        """Reload .pklz catalog entries while preserving user checkbox selections and expand state."""
         self._live_refresh_timer.stop()
         self._live_refresh_dirty = False
         merged_auto_check: set[Path] | None = None
@@ -1451,6 +1526,7 @@ class ScannerView(QWidget):
 
         self._capture_db_check_states()
         self._catalog_entries = self._catalog_repo.list_entries()
+        self._catalog_sources = self._load_catalog_sources()
         self._db_stack.setCurrentIndex(1 if self._catalog_entries else 0)
         self._render_database_tree(auto_check_paths=merged_auto_check)
 
@@ -1462,86 +1538,397 @@ class ScannerView(QWidget):
         ):
             self._enqueue_or_start_catalog_sync(CatalogSyncMode.PROBE_AVAILABILITY)
 
+    @staticmethod
+    def _mono_metric_font() -> QFont:
+        font = QFont()
+        font.setStyleHint(QFont.StyleHint.Monospace)
+        font.setFixedPitch(True)
+        font.setPixelSize(12)
+        return font
+
+    def _icon_for_library_node(self, node: LibraryTreeNode):
+        pal = get_palette(self._theme)
+        if node.kind is LibraryNodeKind.ARCHIVE:
+            color = pal.status_missing_text if not node.is_available else pal.text_secondary
+            return icons.get_icon("database", color, _DB_TREE_ICON_SIZE_PX)
+        if node.kind is LibraryNodeKind.SOURCE_ROOT:
+            return icons.get_icon("folder_root", pal.text_secondary, _DB_TREE_ICON_SIZE_PX)
+        if node.kind is LibraryNodeKind.STANDALONE_ROOT:
+            return icons.get_icon("folder_standalone", pal.text_secondary, _DB_TREE_ICON_SIZE_PX)
+        return icons.get_icon("folder", pal.text_secondary, _DB_TREE_ICON_SIZE_PX)
+
+    def _build_db_tree_item(
+        self,
+        node: LibraryTreeNode,
+        *,
+        mono_font: QFont,
+        filter_active: bool,
+    ) -> QTreeWidgetItem:
+        pal = get_palette(self._theme)
+        if node.kind is LibraryNodeKind.ARCHIVE and node.entry is not None:
+            entry = node.entry
+            display_name = (
+                node.name
+                if node.is_available
+                else f"{ui_strings.SCANNER_DB_OFFLINE_PREFIX} {node.name}"
+            )
+            item = QTreeWidgetItem([display_name, f"{node.track_count:,}"])
+            item.setIcon(0, self._icon_for_library_node(node))
+            item.setData(0, Qt.ItemDataRole.UserRole, str(entry.file_path))
+            item.setData(0, _DB_NODE_META_ROLE, node)
+            item.setTextAlignment(
+                1, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+            )
+            item.setFont(1, mono_font)
+
+            if not node.is_available:
+                item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsUserCheckable)
+                item.setCheckState(0, Qt.CheckState.Unchecked)
+                item.setForeground(0, QColor(pal.status_missing_text))
+                item.setForeground(1, QColor(pal.status_missing_text))
+                item.setToolTip(
+                    0, f"{ui_strings.SCANNER_DB_OFFLINE_PREFIX} {entry.file_path}"
+                )
+            else:
+                item.setFlags(
+                    item.flags()
+                    | Qt.ItemFlag.ItemIsUserCheckable
+                    | Qt.ItemFlag.ItemIsEnabled
+                )
+                item.setToolTip(0, str(entry.file_path))
+                checked = self._user_db_check_states.get(entry.file_path, True)
+                item.setCheckState(
+                    0,
+                    Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked,
+                )
+            return item
+
+        folder_label = ui_strings.SCANNER_DB_FOLDER_COUNT_FMT.format(
+            name=node.name, count=node.db_count
+        )
+        item = QTreeWidgetItem([folder_label, f"{node.online_track_count:,}"])
+        item.setIcon(0, self._icon_for_library_node(node))
+        item.setData(0, _DB_NODE_META_ROLE, node)
+        item.setToolTip(0, str(node.path) if node.path is not None else node.name)
+        item.setTextAlignment(
+            1, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+        )
+        item.setFont(1, mono_font)
+
+        # Explicitly avoid ItemIsAutoTristate: offline leaves are non-checkable and excluded.
+        base_flags = item.flags() & ~Qt.ItemFlag.ItemIsAutoTristate
+        for child_node in node.children:
+            child_item = self._build_db_tree_item(
+                child_node, mono_font=mono_font, filter_active=filter_active
+            )
+            item.addChild(child_item)
+
+        online_total, online_checked = self._count_online_descendants(item)
+        if online_total == 0:
+            item.setFlags(base_flags & ~Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(0, Qt.CheckState.Unchecked)
+            if node.offline_count > 0:
+                item.setForeground(0, QColor(pal.status_missing_text))
+                item.setForeground(1, QColor(pal.status_missing_text))
+        else:
+            item.setFlags(
+                base_flags
+                | Qt.ItemFlag.ItemIsUserCheckable
+                | Qt.ItemFlag.ItemIsEnabled
+            )
+            item.setCheckState(
+                0, self._tristate_from_counts(online_total, online_checked)
+            )
+        return item
+
+    @staticmethod
+    def _tristate_from_counts(online_total: int, online_checked: int) -> Qt.CheckState:
+        if online_total == 0 or online_checked == 0:
+            return Qt.CheckState.Unchecked
+        if online_checked == online_total:
+            return Qt.CheckState.Checked
+        return Qt.CheckState.PartiallyChecked
+
+    def _count_online_descendants(self, item: QTreeWidgetItem) -> tuple[int, int]:
+        """Return (online_total, online_checked) across visible descendant archive leaves."""
+        online_total = 0
+        online_checked = 0
+        for idx in range(item.childCount()):
+            child = item.child(idx)
+            if child is None or child.isHidden():
+                continue
+            node = child.data(0, _DB_NODE_META_ROLE)
+            if isinstance(node, LibraryTreeNode) and node.kind is LibraryNodeKind.ARCHIVE:
+                if node.is_available:
+                    online_total += 1
+                    if child.checkState(0) == Qt.CheckState.Checked:
+                        online_checked += 1
+            else:
+                sub_total, sub_checked = self._count_online_descendants(child)
+                online_total += sub_total
+                online_checked += sub_checked
+        return online_total, online_checked
+
+    def _recompute_subtree_tristates(self, item: QTreeWidgetItem) -> tuple[int, int]:
+        """Recompute tri-states bottom-up for item and its folder descendants."""
+        node = item.data(0, _DB_NODE_META_ROLE)
+        if isinstance(node, LibraryTreeNode) and node.kind is LibraryNodeKind.ARCHIVE:
+            if not node.is_available or item.isHidden():
+                return 0, 0
+            return 1, (1 if item.checkState(0) == Qt.CheckState.Checked else 0)
+
+        online_total = 0
+        online_checked = 0
+        for idx in range(item.childCount()):
+            child = item.child(idx)
+            if child is None or child.isHidden():
+                continue
+            sub_total, sub_checked = self._recompute_subtree_tristates(child)
+            online_total += sub_total
+            online_checked += sub_checked
+
+        if online_total > 0:
+            item.setCheckState(
+                0, self._tristate_from_counts(online_total, online_checked)
+            )
+        else:
+            item.setCheckState(0, Qt.CheckState.Unchecked)
+        return online_total, online_checked
+
+    def _recompute_ancestors(self, parent: QTreeWidgetItem | None) -> None:
+        current = parent
+        while current is not None:
+            online_total, online_checked = self._count_online_descendants(current)
+            current.setCheckState(
+                0, self._tristate_from_counts(online_total, online_checked)
+            )
+            current = current.parent()
+
+    def _set_visible_online_descendants(
+        self, item: QTreeWidgetItem, checked: bool
+    ) -> None:
+        """Recursively set all visible online archive leaves under item to checked/unchecked."""
+        target_state = Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
+        for idx in range(item.childCount()):
+            child = item.child(idx)
+            if child is None or child.isHidden():
+                continue
+            node = child.data(0, _DB_NODE_META_ROLE)
+            if isinstance(node, LibraryTreeNode) and node.kind is LibraryNodeKind.ARCHIVE:
+                if node.is_available and node.entry is not None:
+                    child.setCheckState(0, target_state)
+                    self._user_db_check_states[node.entry.file_path] = checked
+            else:
+                self._set_visible_online_descendants(child, checked)
+
+    def _apply_expand_state_recursive(
+        self, item: QTreeWidgetItem, *, filter_active: bool
+    ) -> None:
+        node = item.data(0, _DB_NODE_META_ROLE)
+        if isinstance(node, LibraryTreeNode) and node.kind is not LibraryNodeKind.ARCHIVE:
+            if filter_active:
+                item.setExpanded(not item.isHidden())
+            else:
+                item.setExpanded(node.node_key in self._expanded_node_keys)
+            for idx in range(item.childCount()):
+                child = item.child(idx)
+                if child is not None:
+                    self._apply_expand_state_recursive(
+                        child, filter_active=filter_active
+                    )
+
     def _render_database_tree(
         self, auto_check_paths: set[Path] | None = None
     ) -> None:
-        """Populate _db_tree strictly from in-memory catalog entries and availability cache."""
-        pal = get_palette(self._theme)
+        """Populate _db_tree strictly from in-memory catalog entries, sources, and availability cache."""
         auto_check = auto_check_paths or set()
+        for entry in self._catalog_entries:
+            is_available = self._db_availability_cache.get(entry.file_path, True)
+            if not is_available:
+                continue
+            if entry.file_path in auto_check:
+                self._user_db_check_states[entry.file_path] = True
+            else:
+                self._user_db_check_states.setdefault(entry.file_path, True)
+
+        self._db_tree_roots = build_library_tree(
+            self._catalog_entries,
+            self._catalog_sources,
+            self._db_availability_cache,
+            builtin_label=ui_strings.CATALOG_SOURCE_BUILTIN,
+            standalone_label=ui_strings.CATALOG_SOURCE_STANDALONE,
+        )
+
         vbar = self._db_tree.verticalScrollBar()
         prev_scroll = vbar.value() if vbar is not None else 0
+        mono_font = self._mono_metric_font()
+        filter_active = bool(self._db_filter_text)
 
-        self._db_tree.blockSignals(True)
-        self._db_tree.clear()
-
-        groups: dict[str, list[PklzCatalogEntry]] = {}
-        for entry in self._catalog_entries:
-            groups.setdefault(entry.prefix_label, []).append(entry)
-
-        for prefix, entries in sorted(groups.items()):
-            valid_tracks = sum(
-                e.track_count
-                for e in entries
-                if self._db_availability_cache.get(e.file_path, True)
-            )
-            parent_item = QTreeWidgetItem([prefix, f"{valid_tracks:,} tracks"])
-            parent_item.setFlags(
-                parent_item.flags()
-                | Qt.ItemFlag.ItemIsUserCheckable
-                | Qt.ItemFlag.ItemIsAutoTristate
-            )
-
-            checked_children = 0
-            for e in entries:
-                is_available = self._db_availability_cache.get(e.file_path, True)
-                display_name = (
-                    e.file_name
-                    if is_available
-                    else f"{ui_strings.SCANNER_DB_OFFLINE_PREFIX} {e.file_name}"
+        with QSignalBlocker(self._db_tree):
+            self._db_tree.clear()
+            for root_node in self._db_tree_roots:
+                root_item = self._build_db_tree_item(
+                    root_node, mono_font=mono_font, filter_active=filter_active
                 )
-                child = QTreeWidgetItem([display_name, f"{e.track_count:,}"])
-                child.setFlags(child.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-                child.setData(0, Qt.ItemDataRole.UserRole, str(e.file_path))
+                self._db_tree.addTopLevelItem(root_item)
 
-                if not is_available:
-                    child.setCheckState(0, Qt.CheckState.Unchecked)
-                    child.setForeground(0, QColor(pal.status_missing_text))
-                    child.setToolTip(
-                        0, f"{ui_strings.SCANNER_DB_OFFLINE_PREFIX} {e.file_path}"
-                    )
-                else:
-                    child.setToolTip(0, str(e.file_path))
-                    if e.file_path in auto_check:
-                        should_check = True
-                    elif e.file_path in self._user_db_check_states:
-                        should_check = self._user_db_check_states[e.file_path]
-                    else:
-                        should_check = True
-                    child.setCheckState(
-                        0,
-                        Qt.CheckState.Checked
-                        if should_check
-                        else Qt.CheckState.Unchecked,
-                    )
-                    if should_check:
-                        checked_children += 1
-
-                parent_item.addChild(child)
-
-            if checked_children == 0:
-                parent_item.setCheckState(0, Qt.CheckState.Unchecked)
-            elif checked_children == len(entries):
-                parent_item.setCheckState(0, Qt.CheckState.Checked)
+            if filter_active:
+                self._apply_db_tree_filter_locked()
             else:
-                parent_item.setCheckState(0, Qt.CheckState.PartiallyChecked)
+                for idx in range(self._db_tree.topLevelItemCount()):
+                    top = self._db_tree.topLevelItem(idx)
+                    if top is not None:
+                        self._apply_expand_state_recursive(top, filter_active=False)
 
-            self._db_tree.addTopLevelItem(parent_item)
+            if vbar is not None:
+                vbar.setValue(min(prev_scroll, vbar.maximum()))
 
-        self._db_tree.expandAll()
-        if vbar is not None:
-            vbar.setValue(min(prev_scroll, vbar.maximum()))
-        self._db_tree.blockSignals(False)
         self._update_selected_db_summary()
+
+    @Slot(str)
+    def _on_db_filter_changed(self, text: str) -> None:
+        """Filter Target Databases tree in memory while preserving hidden checks and expand memory."""
+        self._db_filter_text = text.strip().casefold()
+        with QSignalBlocker(self._db_tree):
+            self._apply_db_tree_filter_locked()
+
+    def _apply_db_tree_filter_locked(self) -> None:
+        """Apply current _db_filter_text across _db_tree (caller holds QSignalBlocker)."""
+        query = self._db_filter_text
+        filter_active = bool(query)
+        for idx in range(self._db_tree.topLevelItemCount()):
+            root = self._db_tree.topLevelItem(idx)
+            if root is None:
+                continue
+            self._filter_db_item_recursive(root, query=query, ancestor_matched=False)
+            self._recompute_subtree_tristates(root)
+            self._apply_expand_state_recursive(root, filter_active=filter_active)
+
+    def _filter_db_item_recursive(
+        self,
+        item: QTreeWidgetItem,
+        *,
+        query: str,
+        ancestor_matched: bool,
+    ) -> bool:
+        """Show item if query is empty, ancestor matched, self matches, or any descendant matches."""
+        if not query:
+            item.setHidden(False)
+            for idx in range(item.childCount()):
+                child = item.child(idx)
+                if child is not None:
+                    self._filter_db_item_recursive(child, query="", ancestor_matched=False)
+            return True
+
+        node = item.data(0, _DB_NODE_META_ROLE)
+        node_name = node.name.casefold() if isinstance(node, LibraryTreeNode) else item.text(0).casefold()
+        self_matched = ancestor_matched or (query in node_name)
+
+        if isinstance(node, LibraryTreeNode) and node.kind is LibraryNodeKind.ARCHIVE:
+            item.setHidden(not self_matched)
+            return self_matched
+
+        any_child_visible = False
+        for idx in range(item.childCount()):
+            child = item.child(idx)
+            if child is None:
+                continue
+            if self._filter_db_item_recursive(
+                child, query=query, ancestor_matched=self_matched
+            ):
+                any_child_visible = True
+
+        visible = self_matched or any_child_visible
+        item.setHidden(not visible)
+        return visible
+
+    def _collect_node_online_paths(self, node: LibraryTreeNode) -> set[Path]:
+        if node.kind is LibraryNodeKind.ARCHIVE:
+            if node.is_available and node.entry is not None:
+                return {node.entry.file_path}
+            return set()
+        paths: set[Path] = set()
+        for child in node.children:
+            paths.update(self._collect_node_online_paths(child))
+        return paths
+
+    def check_only_folder_node(self, node: LibraryTreeNode) -> None:
+        """Check all online archives under node and uncheck all other archives across the tree."""
+        if node.kind is LibraryNodeKind.ARCHIVE:
+            return
+        target_paths = self._collect_node_online_paths(node)
+        for entry in self._catalog_entries:
+            if self._db_availability_cache.get(entry.file_path, True):
+                self._user_db_check_states[entry.file_path] = entry.file_path in target_paths
+
+        with QSignalBlocker(self._db_tree):
+            for item in self._iter_all_db_tree_items():
+                item_node = item.data(0, _DB_NODE_META_ROLE)
+                if (
+                    isinstance(item_node, LibraryTreeNode)
+                    and item_node.kind is LibraryNodeKind.ARCHIVE
+                    and item_node.entry is not None
+                    and item_node.is_available
+                ):
+                    checked = item_node.entry.file_path in target_paths
+                    item.setCheckState(
+                        0,
+                        Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked,
+                    )
+            for idx in range(self._db_tree.topLevelItemCount()):
+                root = self._db_tree.topLevelItem(idx)
+                if root is not None:
+                    self._recompute_subtree_tristates(root)
+
+        self._update_selected_db_summary()
+
+    def reveal_database_node(self, node: LibraryTreeNode) -> bool:
+        """Open the target directory of an online filesystem-backed node without mutating disk."""
+        if (
+            not node.is_available
+            or node.path is None
+            or node.kind is LibraryNodeKind.STANDALONE_ROOT
+        ):
+            return False
+        target_dir = (
+            node.path.parent if node.kind is LibraryNodeKind.ARCHIVE else node.path
+        )
+        return bool(QDesktopServices.openUrl(QUrl.fromLocalFile(str(target_dir))))
+
+    def _build_db_context_menu(self, item: QTreeWidgetItem) -> QMenu | None:
+        """Build a node-kind-aware context menu for a Target Databases tree item."""
+        node = item.data(0, _DB_NODE_META_ROLE)
+        if not isinstance(node, LibraryTreeNode):
+            return None
+
+        menu = QMenu(self._db_tree)
+        if node.kind in (
+            LibraryNodeKind.SOURCE_ROOT,
+            LibraryNodeKind.DIRECTORY,
+            LibraryNodeKind.STANDALONE_ROOT,
+        ):
+            check_only_act = menu.addAction(ui_strings.SCANNER_DB_CTX_CHECK_ONLY_FOLDER)
+            has_online = node.db_count > node.offline_count
+            check_only_act.setEnabled(has_online)
+            check_only_act.triggered.connect(
+                lambda: self.check_only_folder_node(node)
+            )
+
+        if node.kind is not LibraryNodeKind.STANDALONE_ROOT:
+            reveal_act = menu.addAction(ui_strings.SCANNER_DB_CTX_REVEAL)
+            reveal_act.setEnabled(node.is_available and node.path is not None)
+            reveal_act.triggered.connect(lambda: self.reveal_database_node(node))
+
+        return menu if not menu.isEmpty() else None
+
+    @Slot(QPoint)
+    def _on_db_tree_context_menu(self, pos: QPoint) -> None:
+        item = self._db_tree.itemAt(pos)
+        if item is None:
+            return
+        menu = self._build_db_context_menu(item)
+        if menu is not None:
+            menu.exec(self._db_tree.viewport().mapToGlobal(pos))
 
     @Slot()
     def on_add_pklz_files(self) -> None:
@@ -1746,47 +2133,49 @@ class ScannerView(QWidget):
 
     @Slot(QTreeWidgetItem, int)
     def _on_db_tree_item_changed(self, item: QTreeWidgetItem, column: int) -> None:
-        self._capture_db_check_states()
+        if column != 0:
+            return
+        node = item.data(0, _DB_NODE_META_ROLE)
+        if not isinstance(node, LibraryTreeNode):
+            return
+
+        with QSignalBlocker(self._db_tree):
+            if node.kind is LibraryNodeKind.ARCHIVE:
+                if not node.is_available or node.entry is None:
+                    item.setCheckState(0, Qt.CheckState.Unchecked)
+                    return
+                self._user_db_check_states[node.entry.file_path] = (
+                    item.checkState(0) == Qt.CheckState.Checked
+                )
+                self._recompute_ancestors(item.parent())
+            else:
+                target_checked = item.checkState(0) == Qt.CheckState.Checked
+                self._set_visible_online_descendants(item, target_checked)
+                self._recompute_subtree_tristates(item)
+                self._recompute_ancestors(item.parent())
+
         self._update_selected_db_summary()
 
     def _select_all_databases(self) -> None:
-        self._db_tree.blockSignals(True)
-        for i in range(self._db_tree.topLevelItemCount()):
-            parent = self._db_tree.topLevelItem(i)
-            if parent is None:
-                continue
-            checked_any = False
-            for j in range(parent.childCount()):
-                child = parent.child(j)
-                if child is None:
+        """Check all visible online databases (scoped to active filter if any)."""
+        with QSignalBlocker(self._db_tree):
+            for idx in range(self._db_tree.topLevelItemCount()):
+                root = self._db_tree.topLevelItem(idx)
+                if root is None or root.isHidden():
                     continue
-                raw = child.data(0, Qt.ItemDataRole.UserRole)
-                is_available = (
-                    self._db_availability_cache.get(Path(raw), True) if raw else True
-                )
-                if is_available:
-                    child.setCheckState(0, Qt.CheckState.Checked)
-                    checked_any = True
-            parent.setCheckState(
-                0, Qt.CheckState.Checked if checked_any else Qt.CheckState.Unchecked
-            )
-        self._db_tree.blockSignals(False)
-        self._capture_db_check_states()
+                self._set_visible_online_descendants(root, True)
+                self._recompute_subtree_tristates(root)
         self._update_selected_db_summary()
 
     def _deselect_all_databases(self) -> None:
-        self._db_tree.blockSignals(True)
-        for i in range(self._db_tree.topLevelItemCount()):
-            parent = self._db_tree.topLevelItem(i)
-            if parent is None:
-                continue
-            parent.setCheckState(0, Qt.CheckState.Unchecked)
-            for j in range(parent.childCount()):
-                child = parent.child(j)
-                if child is not None:
-                    child.setCheckState(0, Qt.CheckState.Unchecked)
-        self._db_tree.blockSignals(False)
-        self._capture_db_check_states()
+        """Uncheck all visible online databases (scoped to active filter, preserving hidden checks)."""
+        with QSignalBlocker(self._db_tree):
+            for idx in range(self._db_tree.topLevelItemCount()):
+                root = self._db_tree.topLevelItem(idx)
+                if root is None or root.isHidden():
+                    continue
+                self._set_visible_online_descendants(root, False)
+                self._recompute_subtree_tristates(root)
         self._update_selected_db_summary()
 
     def _update_selected_db_summary(self) -> None:
@@ -1800,19 +2189,13 @@ class ScannerView(QWidget):
         )
 
     def get_selected_database_paths(self) -> list[Path]:
-        """Collect all file paths checked in the target database tree."""
-        paths: list[Path] = []
-        for i in range(self._db_tree.topLevelItemCount()):
-            parent = self._db_tree.topLevelItem(i)
-            if parent is None:
-                continue
-            for j in range(parent.childCount()):
-                child = parent.child(j)
-                if child is not None and child.checkState(0) == Qt.CheckState.Checked:
-                    raw = child.data(0, Qt.ItemDataRole.UserRole)
-                    if raw:
-                        paths.append(Path(raw))
-        return paths
+        """Collect all checked online .pklz file paths (including those hidden by active filter)."""
+        return [
+            e.file_path
+            for e in self._catalog_entries
+            if self._db_availability_cache.get(e.file_path, True)
+            and self._user_db_check_states.get(e.file_path, True)
+        ]
 
     # --------------------------------------------------------------------------
     # Report Export (Modal Save As vs Non-Modal Programmatic API)
