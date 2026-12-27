@@ -15,6 +15,7 @@ from src.core.config.constants import (
     DEP_KEY_FFMPEG,
     DEP_KEY_FFPROBE,
     DEP_KEY_FPCALC,
+    DEP_KEY_JS_RUNTIME,
     DEP_KEY_PYTHON,
     DEP_KEY_WINGET,
 )
@@ -88,6 +89,13 @@ class DoctorWorker(QObject):
                 DEP_KEY_FPCALC, BIN_NAME_FPCALC, "-v"
             )
             self._log_status(results[DEP_KEY_FPCALC])
+
+            # JavaScript runtime (YouTube EJS)
+            if self._cancel_event.is_set():
+                return
+            self.log_emitted.emit("Checking JavaScript runtime (YouTube EJS)...")
+            results[DEP_KEY_JS_RUNTIME] = self._doctor.check_js_runtime()
+            self._log_status(results[DEP_KEY_JS_RUNTIME])
 
             # audfprint
             if self._cancel_event.is_set():

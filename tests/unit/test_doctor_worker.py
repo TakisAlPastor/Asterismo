@@ -11,11 +11,22 @@ import pytest
 from PySide6.QtCore import QThread
 from PySide6.QtWidgets import QApplication
 
+from src.core.config.constants import (
+    DEP_KEY_AUDFPRINT,
+    DEP_KEY_FFMPEG,
+    DEP_KEY_FFPROBE,
+    DEP_KEY_FPCALC,
+    DEP_KEY_JS_RUNTIME,
+    DEP_KEY_PYTHON,
+    DEP_KEY_WINGET,
+)
+from src.core.config.models import DependencyState, DependencyStatus
 from src.core.process.binary_provisioner import (
     ChecksumMismatchError,
     ProvisioningCancelledError,
 )
 from src.core.process.dependency_doctor import DependencyDoctorService
+from src.ui.views.dependency_doctor_view import DependencyDoctorView
 from src.ui.workers.doctor_worker import DoctorWorker
 from src.ui.workers.lifecycle import shutdown_qthread
 
@@ -141,3 +152,120 @@ class TestDoctorWorkerVerifiedDownload:
         assert expected_fragment in completed[0][1]
         assert any(expected_fragment in line for line in logs)
         assert finished_flag == [True]
+
+
+class TestDoctorWorkerDiagnostics:
+    """Tests for DoctorWorker.run_diagnostics()."""
+
+    def test_run_diagnostics_emits_js_runtime_status(self, qapp: QApplication) -> None:
+        doctor = create_autospec(DependencyDoctorService, instance=True)
+        doctor.check_binary.side_effect = lambda key, *_args: DependencyStatus(
+            name=key, state=DependencyState.OK, version="1.0", details="Operational"
+        )
+        doctor.check_js_runtime.return_value = DependencyStatus(
+            name=DEP_KEY_JS_RUNTIME,
+            state=DependencyState.OK,
+            path=Path("/usr/bin/node"),
+            version="Node.js 22.14.0",
+            details="Operational",
+        )
+        doctor.check_audfprint.return_value = DependencyStatus(
+            name=DEP_KEY_AUDFPRINT, state=DependencyState.OK, details="OK"
+        )
+        doctor.check_python_packages.return_value = DependencyStatus(
+            name=DEP_KEY_PYTHON, state=DependencyState.OK, details="OK"
+        )
+
+        worker = DoctorWorker(doctor)
+        emitted_results: list[dict[str, DependencyStatus]] = []
+        logs: list[str] = []
+        finished_flag: list[bool] = []
+
+        worker.check_completed.connect(emitted_results.append)
+        worker.log_emitted.connect(logs.append)
+        worker.finished.connect(lambda: finished_flag.append(True))
+
+        worker.run_diagnostics()
+
+        assert len(emitted_results) == 1
+        results = emitted_results[0]
+        for key in (
+            DEP_KEY_FFMPEG,
+            DEP_KEY_FFPROBE,
+            DEP_KEY_FPCALC,
+            DEP_KEY_JS_RUNTIME,
+            DEP_KEY_AUDFPRINT,
+            DEP_KEY_PYTHON,
+            DEP_KEY_WINGET,
+        ):
+            assert key in results
+        assert results[DEP_KEY_JS_RUNTIME].state == DependencyState.OK
+        assert results[DEP_KEY_JS_RUNTIME].version == "Node.js 22.14.0"
+        doctor.check_js_runtime.assert_called_once()
+        assert any("JS_RUNTIME" in line for line in logs)
+        assert finished_flag == [True]
+
+
+class TestDependencyDoctorViewJsRuntime:
+    """Behavioral tests for the 4th JS Runtime card and conditional Deno download."""
+
+    def test_view_omits_deno_download_when_js_runtime_is_ok(
+        self, qapp: QApplication
+    ) -> None:
+        doctor = create_autospec(DependencyDoctorService, instance=True)
+        doctor.is_verified_download_supported.return_value = True
+        view = DependencyDoctorView(doctor)
+        try:
+            assert view.get_card(DEP_KEY_JS_RUNTIME) is not None
+            view.on_check_completed(
+                {
+                    DEP_KEY_FFMPEG: DependencyStatus(name=DEP_KEY_FFMPEG, state=DependencyState.OK),
+                    DEP_KEY_FFPROBE: DependencyStatus(name=DEP_KEY_FFPROBE, state=DependencyState.OK),
+                    DEP_KEY_FPCALC: DependencyStatus(name=DEP_KEY_FPCALC, state=DependencyState.OK),
+                    DEP_KEY_JS_RUNTIME: DependencyStatus(
+                        name=DEP_KEY_JS_RUNTIME,
+                        state=DependencyState.OK,
+                        path=Path("/usr/bin/node"),
+                        version="Node.js 22.14.0",
+                        details="Operational (YouTube EJS ready)",
+                    ),
+                }
+            )
+            assert view._missing_components_for_download() == []
+            assert view._download_missing_btn.isEnabled() is False
+            summary = view.get_card(DEP_KEY_JS_RUNTIME).diagnostic_summary_text()
+            assert "OK" in summary
+            assert "Node.js 22.14.0" in summary
+        finally:
+            view.close()
+
+    @pytest.mark.parametrize(
+        "js_state",
+        [DependencyState.MISSING, DependencyState.BROKEN],
+        ids=["missing", "broken"],
+    )
+    def test_view_includes_deno_download_when_js_runtime_not_ok(
+        self, qapp: QApplication, js_state: DependencyState
+    ) -> None:
+        doctor = create_autospec(DependencyDoctorService, instance=True)
+        doctor.is_verified_download_supported.return_value = True
+        view = DependencyDoctorView(doctor)
+        try:
+            view.on_check_completed(
+                {
+                    DEP_KEY_FFMPEG: DependencyStatus(name=DEP_KEY_FFMPEG, state=DependencyState.OK),
+                    DEP_KEY_FFPROBE: DependencyStatus(name=DEP_KEY_FFPROBE, state=DependencyState.OK),
+                    DEP_KEY_FPCALC: DependencyStatus(name=DEP_KEY_FPCALC, state=DependencyState.OK),
+                    DEP_KEY_JS_RUNTIME: DependencyStatus(
+                        name=DEP_KEY_JS_RUNTIME,
+                        state=js_state,
+                        details="No compatible runtime",
+                    ),
+                }
+            )
+            assert view._missing_components_for_download() == ["deno"]
+            assert view._download_missing_btn.isEnabled() is True
+            summary = view.get_card(DEP_KEY_JS_RUNTIME).diagnostic_summary_text()
+            assert js_state.value.upper() in summary
+        finally:
+            view.close()

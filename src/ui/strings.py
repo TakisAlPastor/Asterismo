@@ -54,6 +54,7 @@ DOCTOR_BTN_COPIED = "Copied!"
 DOCTOR_CARD_FFMPEG_TITLE = "FFmpeg Audio Engine"
 DOCTOR_CARD_FFPROBE_TITLE = "FFprobe Media Analyzer"
 DOCTOR_CARD_FPCALC_TITLE = "Chromaprint fpcalc (AcoustID)"
+DOCTOR_CARD_JS_RUNTIME_TITLE = "JavaScript Runtime (YouTube)"
 
 DOCTOR_CARD_BADGE_UNKNOWN = "UNKNOWN"
 DOCTOR_CARD_PATH_NOT_CHECKED = "Path: Not checked"
@@ -64,7 +65,8 @@ DOCTOR_CARD_VERSION_FMT = "Version: {version}"
 
 DOCTOR_UNSUPPORTED_PLATFORM_TOOLTIP = (
     "Direct verified downloads are currently available for Windows x64 and Linux x64. "
-    "Install ffmpeg and chromaprint via your system package manager and re-run the check."
+    "Install ffmpeg, chromaprint, and a JavaScript runtime (deno or node) via your "
+    "system package manager and re-run the check."
 )
 DOCTOR_ALL_BINARIES_PRESENT_TOOLTIP = "All external binaries are already operational."
 
@@ -85,10 +87,10 @@ DOCTOR_STATUS_COMPLETE = "Download complete. Re-checking dependencies..."
 
 # Non-privileged system package-manager hints (shown on unsupported platforms)
 DOCTOR_NATIVE_INSTALL_LABEL = "Install via your system package manager:"
-DOCTOR_CMD_LINUX_APT = "sudo apt install ffmpeg libchromaprint-tools"
-DOCTOR_CMD_LINUX_DNF = "sudo dnf install ffmpeg chromaprint-tools"
-DOCTOR_CMD_LINUX_PACMAN = "sudo pacman -S ffmpeg chromaprint"
-DOCTOR_CMD_MACOS_BREW = "brew install ffmpeg chromaprint"
+DOCTOR_CMD_LINUX_APT = "sudo apt install ffmpeg libchromaprint-tools nodejs"
+DOCTOR_CMD_LINUX_DNF = "sudo dnf install ffmpeg chromaprint-tools nodejs"
+DOCTOR_CMD_LINUX_PACMAN = "sudo pacman -S ffmpeg chromaprint deno"
+DOCTOR_CMD_MACOS_BREW = "brew install ffmpeg chromaprint deno"
 
 # ---------------------------------------------------------------------------
 # MainWindow Startup Missing-Binary Banner
@@ -409,5 +411,6 @@ SETTINGS_LOG_DOCTOR_UNAVAILABLE = "Dependency Doctor service is unavailable."
 
 SETTINGS_DIAG_DESCRIPTION = (
     "Inspect and download external binary dependencies "
-    "(FFmpeg, FFprobe, Chromaprint fpcalc) with SHA-256 verification."
+    "(FFmpeg, FFprobe, Chromaprint fpcalc, JavaScript Runtime / Deno) "
+    "with SHA-256 verification."
 )
