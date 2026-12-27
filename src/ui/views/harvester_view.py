@@ -4,7 +4,8 @@ from __future__ import annotations
 import logging
 from dataclasses import replace
 from pathlib import Path
-from PySide6.QtCore import QSignalBlocker, QSize, Qt, QThread, Signal, Slot
+from PySide6.QtCore import QPoint, QSignalBlocker, QSize, Qt, QThread, Signal, Slot
+from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -14,6 +15,7 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QLabel,
     QLineEdit,
+    QMenu,
     QProgressBar,
     QPushButton,
     QScrollArea,
@@ -61,6 +63,28 @@ from src.ui.workers.lifecycle import (
 
 logger = logging.getLogger(__name__)
 
+_MONO_FONT_FAMILIES: tuple[str, ...] = (
+    "JetBrains Mono",
+    "Cascadia Mono",
+    "Consolas",
+    "DejaVu Sans Mono",
+    "monospace",
+)
+_STATUS_PILL_SPECS: dict[HarvestTaskStatus, tuple[str, str]] = {
+    HarvestTaskStatus.COMPLETED: ("pill-ok", ui_strings.HARVESTER_STATUS_COMPLETED),
+    HarvestTaskStatus.PARTIAL: ("pill-warn", ui_strings.HARVESTER_STATUS_PARTIAL),
+    HarvestTaskStatus.FAILED: ("pill-error", ui_strings.HARVESTER_STATUS_FAILED),
+    HarvestTaskStatus.RUNNING: ("pill-neutral", ui_strings.HARVESTER_STATUS_RUNNING),
+    HarvestTaskStatus.PENDING: ("pill-neutral", ui_strings.HARVESTER_STATUS_PENDING),
+    HarvestTaskStatus.PAUSED: ("pill-neutral", ui_strings.HARVESTER_STATUS_PAUSED),
+    HarvestTaskStatus.STOPPED: ("pill-neutral", ui_strings.HARVESTER_STATUS_STOPPED),
+    HarvestTaskStatus.SKIPPED: ("pill-neutral", ui_strings.HARVESTER_STATUS_SKIPPED),
+}
+_RETRYABLE_TASK_STATUSES: frozenset[HarvestTaskStatus] = frozenset({
+    HarvestTaskStatus.FAILED,
+    HarvestTaskStatus.PARTIAL,
+})
+
 
 class HarvesterView(QWidget):
     """View managing URL queue harvesting (US-2.1, US-2.3) and disk audio .pklz building (US-2.2)."""
@@ -80,6 +104,12 @@ class HarvesterView(QWidget):
         self._settings_repo = settings_repo
         self._worker_thread: QThread | None = None
         self._worker: HarvesterWorker | None = None
+        self._tasks_by_id: dict[int, HarvestTask] = {}
+        self._has_retryable_tasks: bool = False
+        self._mono_font = QFont()
+        self._mono_font.setFamilies(list(_MONO_FONT_FAMILIES))
+        self._mono_font.setStyleHint(QFont.StyleHint.Monospace)
+        self._mono_font.setPixelSize(12)
 
         settings = self._settings_repo.load() if self._settings_repo else None
         self._theme: ThemeMode = (
@@ -104,11 +134,11 @@ class HarvesterView(QWidget):
         top_layout.setContentsMargins(LAYOUT_MARGIN_STD, 10, LAYOUT_MARGIN_STD, 10)
         top_layout.setSpacing(LAYOUT_SPACING_STD)
 
-        title_label = QLabel("Media Harvester", topbar)
+        title_label = QLabel(ui_strings.HARVESTER_TITLE, topbar)
         title_label.setProperty("class", "title")
         top_layout.addWidget(title_label)
 
-        self._status_label = QLabel("Ready", topbar)
+        self._status_label = QLabel(ui_strings.SHELL_STATUS_READY, topbar)
         self._status_label.setVisible(False)
 
         self._backoff_banner = QLabel("", topbar)
@@ -127,23 +157,23 @@ class HarvesterView(QWidget):
         self._options_toggle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         top_layout.addWidget(self._options_toggle_btn)
 
-        self._pause_btn = QPushButton("Pause", topbar)
+        self._pause_btn = QPushButton(ui_strings.HARVESTER_BTN_PAUSE, topbar)
         self._pause_btn.setEnabled(False)
         self._pause_btn.clicked.connect(self.on_toggle_pause)
         top_layout.addWidget(self._pause_btn)
 
-        self._skip_btn = QPushButton("Skip Link", topbar)
+        self._skip_btn = QPushButton(ui_strings.HARVESTER_BTN_SKIP_LINK, topbar)
         self._skip_btn.setEnabled(False)
         self._skip_btn.clicked.connect(self.on_skip_link)
         top_layout.addWidget(self._skip_btn)
 
-        self._stop_btn = QPushButton("Stop", topbar)
+        self._stop_btn = QPushButton(ui_strings.HARVESTER_BTN_STOP, topbar)
         self._stop_btn.setProperty("class", "danger")
         self._stop_btn.setEnabled(False)
         self._stop_btn.clicked.connect(self.on_stop)
         top_layout.addWidget(self._stop_btn)
 
-        self._start_queue_btn = QPushButton("Start Queue", topbar)
+        self._start_queue_btn = QPushButton(ui_strings.HARVESTER_BTN_START_QUEUE, topbar)
         self._start_queue_btn.setProperty("class", "primary")
         self._start_queue_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._start_queue_btn.clicked.connect(self.start_queue_harvest)
@@ -212,9 +242,9 @@ class HarvesterView(QWidget):
 
         # Slim progress bar directly beneath topbar/drawer
         self._progress_bar = QProgressBar(self)
+        self._progress_bar.setProperty("class", "slim-progress")
         self._progress_bar.setRange(0, 100)
         self._progress_bar.setValue(0)
-        self._progress_bar.setFixedHeight(4)
         self._progress_bar.setTextVisible(False)
         main_layout.addWidget(self._progress_bar)
 
@@ -254,17 +284,27 @@ class HarvesterView(QWidget):
         # Queue Section Header + Table Actions
         queue_header = QHBoxLayout()
         queue_header.setSpacing(LAYOUT_SPACING_SMALL)
-        queue_lbl = QLabel("Harvest Queue", workspace)
+        queue_lbl = QLabel(ui_strings.HARVESTER_SECTION_QUEUE, workspace)
         queue_lbl.setProperty("class", "section-label")
         queue_header.addWidget(queue_lbl)
         queue_header.addStretch(1)
 
-        self._remove_btn = QPushButton("Remove Selected", workspace)
+        self._retry_failed_btn = QPushButton(
+            ui_strings.HARVESTER_BTN_RETRY_FAILED, workspace
+        )
+        self._retry_failed_btn.setProperty("class", "ghost")
+        self._retry_failed_btn.setEnabled(False)
+        self._retry_failed_btn.clicked.connect(self.start_retry_failed)
+        queue_header.addWidget(self._retry_failed_btn)
+
+        self._remove_btn = QPushButton(ui_strings.HARVESTER_BTN_REMOVE, workspace)
         self._remove_btn.setProperty("class", "ghost")
         self._remove_btn.clicked.connect(self.on_remove_selected)
         queue_header.addWidget(self._remove_btn)
 
-        self._clear_done_btn = QPushButton("Clear Completed", workspace)
+        self._clear_done_btn = QPushButton(
+            ui_strings.HARVESTER_BTN_CLEAR_COMPLETED, workspace
+        )
         self._clear_done_btn.setProperty("class", "ghost")
         self._clear_done_btn.clicked.connect(self.on_clear_completed)
         queue_header.addWidget(self._clear_done_btn)
@@ -283,7 +323,7 @@ class HarvesterView(QWidget):
             "Details",
         ])
         self._queue_table.verticalHeader().setVisible(False)
-        self._queue_table.verticalHeader().setDefaultSectionSize(32)
+        self._queue_table.verticalHeader().setDefaultSectionSize(36)
         self._queue_table.setShowGrid(False)
         self._queue_table.setAlternatingRowColors(True)
         self._queue_table.horizontalHeader().setSectionResizeMode(
@@ -299,8 +339,9 @@ class HarvesterView(QWidget):
             3, QHeaderView.ResizeMode.ResizeToContents
         )
         self._queue_table.horizontalHeader().setSectionResizeMode(
-            4, QHeaderView.ResizeMode.ResizeToContents
+            4, QHeaderView.ResizeMode.Fixed
         )
+        self._queue_table.setColumnWidth(4, 112)
         self._queue_table.horizontalHeader().setSectionResizeMode(
             5, QHeaderView.ResizeMode.ResizeToContents
         )
@@ -309,6 +350,11 @@ class HarvesterView(QWidget):
         )
         self._queue_table.setSelectionBehavior(
             QTableWidget.SelectionBehavior.SelectRows
+        )
+        self._queue_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self._queue_table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self._queue_table.customContextMenuRequested.connect(
+            self._on_queue_context_menu
         )
         ws_layout.addWidget(self._queue_table, stretch=1)
 
@@ -398,6 +444,8 @@ class HarvesterView(QWidget):
     @Slot()
     def on_remove_selected(self) -> None:
         """Remove highlighted rows from the queue table and SQLite repository."""
+        if self._is_worker_running():
+            return
         selected_rows = sorted(
             set(idx.row() for idx in self._queue_table.selectedIndexes()), reverse=True)
         if not selected_rows:
@@ -416,9 +464,80 @@ class HarvesterView(QWidget):
     @Slot()
     def on_clear_completed(self) -> None:
         """Purge completed and skipped tasks from the queue."""
+        if self._is_worker_running():
+            return
         removed = self._service.clear_completed_tasks()
         self.refresh_queue_table()
         self.log_requested.emit(f"Cleared {removed} completed task(s).")
+
+    def on_reset_task_to_pending(self, task_id: int) -> None:
+        """Reset a task to PENDING and clear its failed track counts."""
+        if self._is_worker_running():
+            return
+        self._service.reset_task_to_pending(task_id)
+        self.refresh_queue_table()
+        self.log_requested.emit(
+            ui_strings.HARVESTER_LOG_TASK_RESET_FMT.format(task_id=task_id)
+        )
+
+    def _remove_task_by_id(self, task_id: int) -> None:
+        """Remove a single task from the queue and refresh the table."""
+        if self._is_worker_running():
+            return
+        self._service.remove_task(task_id)
+        self.refresh_queue_table()
+        self.log_requested.emit(
+            ui_strings.HARVESTER_LOG_TASK_REMOVED_FMT.format(task_id=task_id)
+        )
+
+    def _build_row_context_menu(self, row: int) -> QMenu | None:
+        """Build the context menu for a queue table row with active-run locks."""
+        id_item = self._queue_table.item(row, 0)
+        if id_item is None:
+            return None
+        try:
+            task_id = int(id_item.text())
+        except ValueError:
+            return None
+        task = self._tasks_by_id.get(task_id)
+        if task is None:
+            return None
+
+        running = self._is_worker_running()
+        menu = QMenu(self)
+
+        retry_action = menu.addAction(ui_strings.HARVESTER_CTX_RETRY_FAILED)
+        retry_action.setEnabled(
+            (not running) and (task.status in _RETRYABLE_TASK_STATUSES)
+        )
+        retry_action.triggered.connect(
+            lambda _checked=False, tid=task_id: self.start_retry_task(tid)
+        )
+
+        reset_action = menu.addAction(ui_strings.HARVESTER_CTX_RESET_PENDING)
+        reset_action.setEnabled(not running)
+        reset_action.triggered.connect(
+            lambda _checked=False, tid=task_id: self.on_reset_task_to_pending(tid)
+        )
+
+        menu.addSeparator()
+
+        remove_action = menu.addAction(ui_strings.HARVESTER_CTX_REMOVE)
+        remove_action.setEnabled(not running)
+        remove_action.triggered.connect(
+            lambda _checked=False, tid=task_id: self._remove_task_by_id(tid)
+        )
+        return menu
+
+    @Slot(QPoint)
+    def _on_queue_context_menu(self, pos: QPoint) -> None:
+        """Display the row context menu at the requested viewport position."""
+        row = self._queue_table.rowAt(pos.y())
+        if row < 0:
+            return
+        menu = self._build_row_context_menu(row)
+        if menu is not None:
+            menu.exec(self._queue_table.viewport().mapToGlobal(pos))
 
     @Slot(str)
     def on_cookie_source_changed(self, cookie_text: str) -> None:
@@ -537,6 +656,7 @@ class HarvesterView(QWidget):
                         (
                             (worker.task_updated, self.on_worker_task_updated),
                             (worker.backoff_triggered, self.on_worker_backoff),
+                            (worker.retry_banner_changed, self.on_worker_retry_banner),
                             (worker.queue_completed, self.on_queue_finished),
                             (worker.error_occurred, self._on_queue_error),
                         )
@@ -590,18 +710,29 @@ class HarvesterView(QWidget):
         del worker
         self._set_controls_running(False)
 
-    @Slot()
-    def start_queue_harvest(self) -> None:
-        """Launch the background HarvesterWorker to process the URL queue."""
+    def _launch_queue_worker(
+        self,
+        *,
+        retry_failed_only: bool = False,
+        task_ids: tuple[int, ...] | None = None,
+        log_message: str,
+    ) -> None:
+        """Start a background HarvesterWorker for normal or targeted queue runs."""
         if self._worker_thread is not None:
             return
 
         self._set_controls_running(True)
+        self._backoff_banner.setText("")
         self._backoff_banner.setVisible(False)
-        self.log_requested.emit("Initiating Harvester queue execution...")
+        self.log_requested.emit(log_message)
 
         self._worker_thread = QThread(self)
-        self._worker = HarvesterWorker(self._service, mode="queue")
+        self._worker = HarvesterWorker(
+            self._service,
+            mode="queue",
+            retry_failed_only=retry_failed_only,
+            task_ids=task_ids,
+        )
         attach_worker_lifecycle(
             self._worker_thread,
             self._worker,
@@ -613,11 +744,40 @@ class HarvesterView(QWidget):
         self._worker.progress_updated.connect(self.on_worker_progress)
         self._worker.task_updated.connect(self.on_worker_task_updated)
         self._worker.backoff_triggered.connect(self.on_worker_backoff)
+        self._worker.retry_banner_changed.connect(self.on_worker_retry_banner)
         self._worker.catalog_entry_added.connect(self.catalog_entry_indexed)
         self._worker.queue_completed.connect(self.on_queue_finished)
         self._worker.error_occurred.connect(self._on_queue_error)
 
         self._worker_thread.start()
+
+    @Slot()
+    def start_queue_harvest(self) -> None:
+        """Launch the background HarvesterWorker to process the URL queue."""
+        self._launch_queue_worker(
+            log_message="Initiating Harvester queue execution...",
+        )
+
+    @Slot()
+    def start_retry_failed(self) -> None:
+        """Launch a targeted background run scoped strictly to FAILED and PARTIAL tasks."""
+        if not self._has_retryable_tasks:
+            return
+        self._launch_queue_worker(
+            retry_failed_only=True,
+            log_message=ui_strings.HARVESTER_LOG_RETRY_FAILED_START,
+        )
+
+    def start_retry_task(self, task_id: int) -> None:
+        """Launch a targeted retry run for a single FAILED or PARTIAL task."""
+        task = self._tasks_by_id.get(task_id)
+        if task is None or task.status not in _RETRYABLE_TASK_STATUSES:
+            return
+        self._launch_queue_worker(
+            retry_failed_only=True,
+            task_ids=(task_id,),
+            log_message=ui_strings.HARVESTER_LOG_RETRY_TASK_FMT.format(task_id=task_id),
+        )
 
     @Slot()
     def start_disk_build(self) -> None:
@@ -665,11 +825,11 @@ class HarvesterView(QWidget):
         """Toggle pipeline pause/resume state."""
         if self._service.is_paused:
             self._service.resume()
-            self._pause_btn.setText("Pause")
+            self._pause_btn.setText(ui_strings.HARVESTER_BTN_PAUSE)
             self.log_requested.emit("Harvester resumed.")
         else:
             self._service.pause()
-            self._pause_btn.setText("Resume")
+            self._pause_btn.setText(ui_strings.HARVESTER_BTN_RESUME)
             self.log_requested.emit("Harvester paused.")
 
     @Slot()
@@ -704,8 +864,21 @@ class HarvesterView(QWidget):
     def on_worker_backoff(self, seconds: float, reason: str) -> None:
         """Display backoff alert banner."""
         self._backoff_banner.setText(
-            f"Rate limited: backing off for {seconds:.1f}s ({reason})")
+            ui_strings.HARVESTER_BACKOFF_BANNER_FMT.format(
+                seconds=seconds, reason=reason
+            )
+        )
         self._backoff_banner.setVisible(True)
+
+    @Slot(str, bool)
+    def on_worker_retry_banner(self, message: str, visible: bool) -> None:
+        """Show or hide the inline deferred-retry/backoff banner."""
+        if visible and message:
+            self._backoff_banner.setText(message)
+            self._backoff_banner.setVisible(True)
+        else:
+            self._backoff_banner.setText("")
+            self._backoff_banner.setVisible(False)
 
     @Slot(object)
     def on_queue_finished(self, summary: HarvestRunSummary) -> None:
@@ -730,34 +903,79 @@ class HarvesterView(QWidget):
     # Table & Control Helpers
     # --------------------------------------------------------------------------
 
+    def _create_status_pill_widget(self, status: HarvestTaskStatus) -> QWidget:
+        """Create a centered semantic status pill widget for a queue table cell."""
+        pill_class, label_text = _STATUS_PILL_SPECS.get(
+            status, ("pill-neutral", status.value.upper())
+        )
+        container = QWidget(self._queue_table)
+        container.setAutoFillBackground(False)
+        container.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        layout = QHBoxLayout(container)
+        layout.setContentsMargins(6, 4, 6, 4)
+        layout.setSpacing(0)
+        pill = QLabel(label_text, container)
+        pill.setProperty("class", pill_class)
+        pill.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(pill, alignment=Qt.AlignmentFlag.AlignCenter)
+        return container
+
     def refresh_queue_table(self) -> None:
         """Reload all tasks from SQLite into the QTableWidget."""
         tasks = self._service.list_queue()
+        self._tasks_by_id = {
+            task.id: task for task in tasks if task.id is not None
+        }
+        self._has_retryable_tasks = any(
+            task.status in _RETRYABLE_TASK_STATUSES for task in tasks
+        )
         self._queue_table.setRowCount(len(tasks))
 
         for row, task in enumerate(tasks):
-            self._queue_table.setItem(row, 0, QTableWidgetItem(str(task.id)))
+            id_item = QTableWidgetItem(str(task.id))
+            id_item.setFont(self._mono_font)
+            id_item.setTextAlignment(
+                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+            )
+            self._queue_table.setItem(row, 0, id_item)
             self._queue_table.setItem(
-                row, 1, QTableWidgetItem(task.normalized_url))
+                row, 1, QTableWidgetItem(task.normalized_url)
+            )
             self._queue_table.setItem(
-                row, 2, QTableWidgetItem(task.source_type.value))
+                row, 2, QTableWidgetItem(task.source_type.value)
+            )
             self._queue_table.setItem(
-                row, 3, QTableWidgetItem(task.prefix_label))
+                row, 3, QTableWidgetItem(task.prefix_label)
+            )
 
-            status_item = QTableWidgetItem(task.status.value.upper())
-            if task.status == HarvestTaskStatus.COMPLETED:
-                status_item.setForeground(Qt.GlobalColor.green)
-            elif task.status == HarvestTaskStatus.FAILED:
-                status_item.setForeground(Qt.GlobalColor.red)
-            elif task.status == HarvestTaskStatus.RUNNING:
-                status_item.setForeground(Qt.GlobalColor.cyan)
-            self._queue_table.setItem(row, 4, status_item)
+            self._queue_table.setCellWidget(
+                row, 4, self._create_status_pill_widget(task.status)
+            )
 
-            progress_str = f"{task.completed_items}/{task.total_items}"
-            self._queue_table.setItem(row, 5, QTableWidgetItem(progress_str))
+            if task.failed_items > 0:
+                progress_str = ui_strings.HARVESTER_PROGRESS_FAILED_FMT.format(
+                    completed=task.completed_items,
+                    total=task.total_items,
+                    failed=task.failed_items,
+                )
+            else:
+                progress_str = ui_strings.HARVESTER_PROGRESS_FMT.format(
+                    completed=task.completed_items,
+                    total=task.total_items,
+                )
+            progress_item = QTableWidgetItem(progress_str)
+            progress_item.setFont(self._mono_font)
+            progress_item.setTextAlignment(
+                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+            )
+            self._queue_table.setItem(row, 5, progress_item)
 
             details = task.error_message or task.title
             self._queue_table.setItem(row, 6, QTableWidgetItem(details))
+
+        self._retry_failed_btn.setEnabled(
+            (not self._is_worker_running()) and self._has_retryable_tasks
+        )
 
     def _set_controls_running(self, running: bool) -> None:
         """Update button enabled states during background execution."""
@@ -766,7 +984,12 @@ class HarvesterView(QWidget):
         self._pause_btn.setEnabled(running)
         self._skip_btn.setEnabled(running)
         self._stop_btn.setEnabled(running)
-        self._pause_btn.setText("Pause")
+        self._pause_btn.setText(ui_strings.HARVESTER_BTN_PAUSE)
+        self._remove_btn.setEnabled(not running)
+        self._clear_done_btn.setEnabled(not running)
+        self._retry_failed_btn.setEnabled(
+            (not running) and self._has_retryable_tasks
+        )
 
     @Slot(bool)
     def _on_options_drawer_toggled(self, expanded: bool) -> None:

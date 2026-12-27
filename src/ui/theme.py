@@ -536,6 +536,12 @@ def build_stylesheet(theme: ThemeMode) -> str:
         border-color: {pal.border_focus};
     }}
 
+    QPushButton[class="ghost"]:disabled {{
+        background-color: {pal.bg_surface_alt};
+        color: {pal.text_muted};
+        border-color: {pal.border_subtle};
+    }}
+
     /* Segmented Toggle */
     QFrame[class="segmented"] {{
         background-color: {pal.bg_main};
@@ -581,9 +587,10 @@ def build_stylesheet(theme: ThemeMode) -> str:
         border-color: {pal.border_focus};
     }}
 
-    QLineEdit:disabled, QComboBox:disabled, QSpinBox:disabled {{
+    QLineEdit:disabled, QComboBox:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled {{
         background-color: {pal.bg_surface_alt};
         color: {pal.text_muted};
+        border-color: {pal.border_subtle};
     }}
 
     QComboBox::drop-down {{
@@ -625,6 +632,11 @@ def build_stylesheet(theme: ThemeMode) -> str:
 
     QCheckBox:disabled {{
         color: {pal.text_muted};
+    }}
+
+    QCheckBox::indicator:disabled, QCheckBox::indicator:checked:disabled {{
+        background-color: {pal.bg_surface_alt};
+        border-color: {pal.border_subtle};
     }}
 
     /* Tables, Trees & Lists */

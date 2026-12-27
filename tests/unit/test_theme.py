@@ -56,3 +56,17 @@ def test_build_stylesheet_preserves_global_progress_bar_rules(theme: ThemeMode) 
     assert f"border: 1px solid {pal.border};" in qss
     assert "min-height: 16px;" in qss
     assert "max-height: 18px;" in qss
+
+
+@pytest.mark.parametrize("theme", [ThemeMode.LIGHT, ThemeMode.DARK])
+def test_build_stylesheet_includes_disabled_double_spinbox_accent_drop_parity(
+    theme: ThemeMode,
+) -> None:
+    """Both Light and Dark themes apply neutral Accent Drop disabled styling to QDoubleSpinBox."""
+    pal = get_palette(theme)
+    qss = build_stylesheet(theme)
+
+    assert "QDoubleSpinBox:disabled" in qss
+    assert "QCheckBox::indicator:disabled" in qss
+    assert f"background-color: {pal.bg_surface_alt};" in qss
+    assert f"color: {pal.text_muted};" in qss

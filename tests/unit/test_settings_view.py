@@ -665,3 +665,84 @@ def test_settings_view_request_cancel_and_shutdown_worker_stop_timer_and_active_
     assert view._webhook_thread is None
     assert view._webhook_worker is None
     assert view._webhook_feedback_pill.isHidden()
+
+
+def test_settings_view_download_resilience_panel_defaults_dirty_tracking_save_and_reset(
+    qapp: QApplication,
+    memory_db: DatabaseManager,
+    tmp_path: Path,
+) -> None:
+    """Download Resilience panel exposes validated defaults, tracks dirty state, persists, and resets without touching secrets."""
+    initial_secrets = SecretCredentials(
+        acoustid_api_key="keep-acoustid",
+        audiotag_api_key="keep-audiotag",
+        discord_webhook_url="https://discord.com/api/webhooks/1/keep",
+    )
+    view, settings_repo, _ = _make_settings_view(
+        memory_db, tmp_path, secrets=initial_secrets
+    )
+
+    labels = [lbl.text() for lbl in view.findChildren(QLabel)]
+    assert ui_strings.SETTINGS_SECTION_DOWNLOAD_RESILIENCE in labels
+    assert ui_strings.SETTINGS_LABEL_MAX_DOWNLOADS in labels
+    assert ui_strings.SETTINGS_LABEL_SOCKET_TIMEOUT in labels
+    assert ui_strings.SETTINGS_LABEL_MAX_RETRIES in labels
+    assert ui_strings.SETTINGS_LABEL_REQUEST_DELAY in labels
+    assert view._force_ipv4_cb.text() == ui_strings.SETTINGS_LABEL_FORCE_IPV4
+
+    # Default values
+    assert view._downloads_spin.value() == 2
+    assert view._socket_timeout_spin.value() == 30
+    assert view._max_retries_spin.value() == 5
+    assert view._request_delay_spin.value() == 0.5
+    assert view._force_ipv4_cb.isChecked() is True
+    assert view.is_dirty is False
+
+    # Each new control triggers dirty tracking and reverting clears it
+    view._socket_timeout_spin.setValue(60)
+    assert view.is_dirty is True
+    view._socket_timeout_spin.setValue(30)
+    assert view.is_dirty is False
+
+    view._max_retries_spin.setValue(8)
+    assert view.is_dirty is True
+    view._max_retries_spin.setValue(5)
+    assert view.is_dirty is False
+
+    view._request_delay_spin.setValue(1.25)
+    assert view.is_dirty is True
+    view._request_delay_spin.setValue(0.5)
+    assert view.is_dirty is False
+
+    view._force_ipv4_cb.setChecked(False)
+    assert view.is_dirty is True
+    view._force_ipv4_cb.setChecked(True)
+    assert view.is_dirty is False
+
+    # Save custom resilience values and verify persistence
+    view._downloads_spin.setValue(4)
+    view._socket_timeout_spin.setValue(45)
+    view._max_retries_spin.setValue(10)
+    view._request_delay_spin.setValue(1.5)
+    view._force_ipv4_cb.setChecked(False)
+    view.save_data()
+
+    assert view.is_dirty is False
+    saved = settings_repo.load()
+    assert saved.max_concurrent_downloads == 4
+    assert saved.download_socket_timeout_seconds == 45
+    assert saved.download_max_retries == 10
+    assert saved.download_request_delay_seconds == 1.5
+    assert saved.download_force_ipv4 is False
+
+    # Reset to Defaults restores resilience defaults and preserves secrets
+    view.reset_defaults()
+    assert view.is_dirty is True
+    assert view._downloads_spin.value() == 2
+    assert view._socket_timeout_spin.value() == 30
+    assert view._max_retries_spin.value() == 5
+    assert view._request_delay_spin.value() == 0.5
+    assert view._force_ipv4_cb.isChecked() is True
+    assert view._acoustid_edit.text() == initial_secrets.acoustid_api_key
+    assert view._audiotag_edit.text() == initial_secrets.audiotag_api_key
+    assert view._discord_edit.text() == initial_secrets.discord_webhook_url
