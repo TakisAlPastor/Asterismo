@@ -1630,3 +1630,799 @@ def test_targeted_retry_failed_only_ignores_pending_and_cancel_teardown_is_non_b
     # PENDING task was untouched by retry_failed_only=True
     assert harvest_repo.get_task_by_id(pending_task.id).status == HarvestTaskStatus.PENDING
     assert harvest_repo.get_task_by_id(failed_task.id).status == HarvestTaskStatus.STOPPED
+
+
+# ==============================================================================
+# YouTube Channel Normalization, Legacy Dedup, Fallback & Recursive Flattening
+# ==============================================================================
+
+
+def test_add_links_deduplicates_against_legacy_bare_youtube_channel_row(
+    memory_db: DatabaseManager, tmp_path: Path
+) -> None:
+    """Re-adding @handle or .../videos deduplicates against legacy bare-channel SQLite rows."""
+    service, harvest_repo, _, _ = _make_harvester_service(memory_db, tmp_path)
+
+    # Simulate pre-existing SQLite row saved before /videos canonicalization
+    legacy_task = harvest_repo.enqueue_task(
+        raw_url="@LegacyChan",
+        normalized_url="https://www.youtube.com/@legacychan",
+        source_type=HarvestSourceType.YTDLP_URL,
+        prefix_label="@legacychan",
+        title="@legacychan",
+    )
+    assert legacy_task.id is not None
+
+    # Equivalent bare handle and /videos URLs must deduplicate against the legacy row
+    dup_added = service.add_links([
+        "@LegacyChan",
+        "https://www.youtube.com/@legacychan/videos",
+        "https://www.youtube.com/@legacychan/",
+    ])
+    assert dup_added == []
+    assert len(service.list_queue()) == 1
+
+    # Explicit non-videos tab (e.g., /shorts/) is a distinct target and must still enqueue
+    shorts_added = service.add_links(["https://www.youtube.com/@LegacyChan/shorts/"])
+    assert len(shorts_added) == 1
+    assert shorts_added[0].normalized_url == "https://www.youtube.com/@legacychan/shorts"
+    assert shorts_added[0].source_type == HarvestSourceType.YTDLP_URL
+
+
+def test_discover_items_resolves_legacy_bare_channel_to_videos_tab(
+    memory_db: DatabaseManager, tmp_path: Path
+) -> None:
+    """Legacy persisted bare-channel tasks query .../videos during discovery."""
+    mock_ytdlp = MagicMock(spec=YtDlpAdapter)
+    mock_splitter = MagicMock(spec=AudioSplitterService)
+    mock_builder = MagicMock(spec=FingerprintBuilderService)
+    service, harvest_repo, _, _ = _make_harvester_service(
+        memory_db,
+        tmp_path,
+        ytdlp_adapter=mock_ytdlp,
+        splitter=mock_splitter,
+        builder=mock_builder,
+    )
+
+    legacy_task = harvest_repo.enqueue_task(
+        raw_url="@LegacyChan",
+        normalized_url="https://www.youtube.com/@legacychan",
+        source_type=HarvestSourceType.YTDLP_URL,
+        prefix_label="@legacychan",
+        title="@legacychan",
+    )
+
+    extracted_urls: list[str] = []
+
+    def _extract(url: str, **_kwargs: object) -> dict[str, object]:
+        extracted_urls.append(url)
+        return {
+            "_type": "playlist",
+            "title": "Legacy Chan",
+            "entries": [
+                {"id": "vid1", "title": "Track 1", "webpage_url": "https://www.youtube.com/watch?v=vid1"},
+            ],
+        }
+
+    mock_ytdlp.extract_info.side_effect = _extract
+    mock_ytdlp.download_track.side_effect = lambda url, output_dir, **kw: (
+        (output_dir / "vid1.mp3").write_bytes(b"AUDIO") and None
+    ) or (output_dir / "vid1.mp3")
+    mock_splitter.process_directory.side_effect = lambda folder, **kw: AudioSplitDirectorySummary(
+        total_audio_files=1,
+        files_split=0,
+        pieces_created=0,
+        unreadable_files=0,
+        resulting_files=tuple(sorted(folder.rglob("*.mp3"))),
+        source_map={p: (p,) for p in folder.rglob("*.mp3")},
+    )
+    mock_builder.build_batches.side_effect = lambda audio_files, output_dir, archive_prefix, **kw: [
+        replace(
+            _make_batch_result(output_dir / f"{archive_prefix}-1.pklz", prefix=archive_prefix, track_count=len(audio_files)),
+            compiled_files=tuple(audio_files),
+        )
+    ]
+
+    summary = service.run_queue(task_ids=[legacy_task.id])
+    assert summary.tasks_completed == 1
+    assert extracted_urls == ["https://www.youtube.com/@legacychan/videos"]
+
+
+def test_discover_items_falls_back_to_root_url_on_missing_videos_tab_with_remaining_retry_budget(
+    memory_db: DatabaseManager, tmp_path: Path
+) -> None:
+    """Missing /videos tab falls back once to root channel URL and re-enters transient retry loop."""
+    mock_ytdlp = MagicMock(spec=YtDlpAdapter)
+    mock_splitter = MagicMock(spec=AudioSplitterService)
+    mock_builder = MagicMock(spec=FingerprintBuilderService)
+    service, harvest_repo, settings_repo, settings = _make_harvester_service(
+        memory_db,
+        tmp_path,
+        ytdlp_adapter=mock_ytdlp,
+        splitter=mock_splitter,
+        builder=mock_builder,
+    )
+    settings_repo.save(replace(settings, download_max_retries=2))
+
+    task = service.add_links(["@ShortsOnly"])[0]
+    assert task.normalized_url == "https://www.youtube.com/@shortsonly/videos"
+
+    extracted_urls: list[str] = []
+
+    def _extract(url: str, **_kwargs: object) -> dict[str, object]:
+        extracted_urls.append(url)
+        if len(extracted_urls) == 1:
+            raise YtDlpError("ERROR: [youtube:tab] This channel does not have a Videos tab")
+        if len(extracted_urls) == 2:
+            raise YtDlpError("HTTP Error 503: Service Unavailable")
+        return {
+            "_type": "playlist",
+            "title": "Shorts Only",
+            "entries": [
+                {
+                    "_type": "playlist",
+                    "id": "UC_SHORTS",
+                    "webpage_url": "https://www.youtube.com/@shortsonly/shorts",
+                    "entries": [
+                        {"id": "sh1", "title": "Short 1", "webpage_url": "https://www.youtube.com/shorts/sh1"},
+                    ],
+                }
+            ],
+        }
+
+    mock_ytdlp.extract_info.side_effect = _extract
+    mock_ytdlp.download_track.side_effect = lambda url, output_dir, **kw: (
+        (output_dir / "sh1.mp3").write_bytes(b"SHORT") and None
+    ) or (output_dir / "sh1.mp3")
+    mock_splitter.process_directory.side_effect = lambda folder, **kw: AudioSplitDirectorySummary(
+        total_audio_files=1,
+        files_split=0,
+        pieces_created=0,
+        unreadable_files=0,
+        resulting_files=tuple(sorted(folder.rglob("*.mp3"))),
+        source_map={p: (p,) for p in folder.rglob("*.mp3")},
+    )
+    mock_builder.build_batches.side_effect = lambda audio_files, output_dir, archive_prefix, **kw: [
+        replace(
+            _make_batch_result(output_dir / f"{archive_prefix}-1.pklz", prefix=archive_prefix, track_count=len(audio_files)),
+            compiled_files=tuple(audio_files),
+        )
+    ]
+
+    with patch.object(service, "_cooperative_sleep", return_value=False):
+        summary = service.run_queue(task_ids=[task.id])
+
+    assert summary.tasks_completed == 1
+    assert extracted_urls == [
+        "https://www.youtube.com/@shortsonly/videos",
+        "https://www.youtube.com/@shortsonly",
+        "https://www.youtube.com/@shortsonly",
+    ]
+    assert harvest_repo.get_task_by_id(task.id).status == HarvestTaskStatus.COMPLETED
+
+
+def test_discover_items_flattens_nested_playlists_skips_tab_stubs_and_guards_cycles_and_depth(
+    memory_db: DatabaseManager, tmp_path: Path
+) -> None:
+    """Nested playlists flatten recursively with item_key dedup, stub skipping, and cycle/depth guards."""
+    mock_ytdlp = MagicMock(spec=YtDlpAdapter)
+    mock_splitter = MagicMock(spec=AudioSplitterService)
+    mock_builder = MagicMock(spec=FingerprintBuilderService)
+    service, harvest_repo, _, _ = _make_harvester_service(
+        memory_db,
+        tmp_path,
+        ytdlp_adapter=mock_ytdlp,
+        splitter=mock_splitter,
+        builder=mock_builder,
+    )
+
+    task = service.add_links(["https://www.youtube.com/playlist?list=PL_NESTED"])[0]
+
+    # Build a cyclic playlist node to verify cycle protection
+    cyclic_node: dict[str, object] = {
+        "_type": "playlist",
+        "id": "PL_CYCLE",
+        "webpage_url": "https://www.youtube.com/playlist?list=PL_CYCLE",
+        "entries": [],
+    }
+    cyclic_node["entries"] = [
+        {"id": "v3", "title": "Cycle Track", "webpage_url": "https://www.youtube.com/watch?v=v3"},
+        cyclic_node,
+    ]
+
+    # Build a deep chain exceeding max_depth=5
+    deep_leaf = {"id": "too_deep", "title": "Too Deep", "webpage_url": "https://www.youtube.com/watch?v=too_deep"}
+    deep_node: dict[str, object] = deep_leaf
+    for level in range(7):
+        deep_node = {
+            "_type": "playlist",
+            "id": f"PL_DEPTH_{level}",
+            "webpage_url": f"https://www.youtube.com/playlist?list=PL_DEPTH_{level}",
+            "entries": [deep_node],
+        }
+
+    mock_ytdlp.extract_info.return_value = {
+        "_type": "playlist",
+        "id": "UC_MULTI",
+        "title": "Multi Tab Channel",
+        "webpage_url": "https://www.youtube.com/@multitab",
+        "entries": [
+            {
+                "_type": "playlist",
+                "id": "UC_MULTI",
+                "webpage_url": "https://www.youtube.com/@multitab/videos",
+                "entries": [
+                    {"id": "v1", "title": "Video 1", "webpage_url": "https://www.youtube.com/watch?v=v1"},
+                    {"id": "v2", "title": "Video 2", "webpage_url": "https://www.youtube.com/watch?v=v2"},
+                ],
+            },
+            {
+                "_type": "multi_video",
+                "id": "UC_MULTI",
+                "webpage_url": "https://www.youtube.com/@multitab/shorts",
+                "entries": [
+                    # Duplicate of v2 must be deduplicated
+                    {"id": "v2", "title": "Video 2 Dup", "webpage_url": "https://www.youtube.com/watch?v=v2"},
+                    {"id": "s1", "title": "Short 1", "webpage_url": "https://www.youtube.com/shorts/s1"},
+                ],
+            },
+            # Unresolved YoutubeTab stubs must never be dispatched as leaf tracks
+            {
+                "_type": "url",
+                "ie_key": "YoutubeTab",
+                "id": "UC_MULTI",
+                "url": "https://www.youtube.com/@multitab/streams",
+            },
+            {
+                "_type": "url_transparent",
+                "ie_key": "YoutubeTab",
+                "id": "UC_MULTI_RELEASES",
+                "url": "https://www.youtube.com/@multitab/releases",
+            },
+            cyclic_node,
+            deep_node,
+        ],
+    }
+
+    downloaded_urls: list[str] = []
+
+    def _download(url: str, output_dir: Path, **_kwargs: object) -> Path:
+        downloaded_urls.append(url)
+        fname = f"{url.rsplit('/', 1)[-1].split('=')[-1]}.mp3"
+        out = output_dir / fname
+        out.write_bytes(b"TRACK")
+        return out
+
+    mock_ytdlp.download_track.side_effect = _download
+    mock_splitter.process_directory.side_effect = lambda folder, **kw: AudioSplitDirectorySummary(
+        total_audio_files=len(list(folder.rglob("*.mp3"))),
+        files_split=0,
+        pieces_created=0,
+        unreadable_files=0,
+        resulting_files=tuple(sorted(folder.rglob("*.mp3"))),
+        source_map={p: (p,) for p in folder.rglob("*.mp3")},
+    )
+    mock_builder.build_batches.side_effect = lambda audio_files, output_dir, archive_prefix, **kw: [
+        replace(
+            _make_batch_result(output_dir / f"{archive_prefix}-1.pklz", prefix=archive_prefix, track_count=len(audio_files)),
+            compiled_files=tuple(audio_files),
+        )
+    ]
+
+    summary = service.run_queue(task_ids=[task.id])
+    assert summary.tasks_completed == 1
+    assert downloaded_urls == [
+        "https://www.youtube.com/watch?v=v1",
+        "https://www.youtube.com/watch?v=v2",
+        "https://www.youtube.com/shorts/s1",
+        "https://www.youtube.com/watch?v=v3",
+    ]
+    persisted_items = harvest_repo.list_items_for_task(task.id)
+    assert [item.item_key for item in persisted_items] == [
+        "ytdlp:v1",
+        "ytdlp:v2",
+        "ytdlp:s1",
+        "ytdlp:v3",
+    ]
+
+
+# ==============================================================================
+# JS Runtime Caching & Actionable YouTube Warning Tests
+# ==============================================================================
+
+
+def test_run_queue_caches_detected_js_runtimes_for_default_factory_and_clears_after_run(
+    memory_db: DatabaseManager, tmp_path: Path
+) -> None:
+    """run_queue() caches detected js_runtimes for _default_ytdlp_factory and clears it on exit."""
+    from src.core.process.js_runtime import DetectedJsRuntime, JsRuntimeProbeResult
+
+    harvest_repo = HarvestRepository(memory_db)
+    catalog_repo = CatalogRepository(memory_db)
+    settings_repo = SettingsRepository(memory_db, base_dir=tmp_path)
+    paths = WorkspacePaths.default(tmp_path)
+    paths.ensure_directories()
+    settings = AppSettings(
+        paths=paths,
+        max_concurrent_downloads=1,
+        download_request_delay_seconds=0.0,
+    )
+    settings_repo.save(settings)
+
+    mock_splitter = MagicMock(spec=AudioSplitterService)
+    mock_builder = MagicMock(spec=FingerprintBuilderService)
+    service = HarvesterService(
+        harvest_repo=harvest_repo,
+        catalog_repo=catalog_repo,
+        settings_repo=settings_repo,
+        splitter=mock_splitter,
+        builder=mock_builder,
+    )
+    task = service.add_links(["https://www.youtube.com/watch?v=jsTest1"])[0]
+
+    node_path = tmp_path / "node"
+    detected_probe = JsRuntimeProbeResult(
+        detected=DetectedJsRuntime(
+            runtime_key="node",
+            display_name="Node.js",
+            path=node_path,
+            version="22.14.0",
+        )
+    )
+    created_adapters: list[dict[str, object]] = []
+
+    class _RecordingAdapter:
+        def __init__(self, **kwargs: object) -> None:
+            created_adapters.append(dict(kwargs))
+
+        def extract_info(self, url: str, **_kwargs: object) -> dict[str, object]:
+            return {
+                "id": "jsTest1",
+                "title": "JS Track",
+                "webpage_url": url,
+            }
+
+        def download_track(self, url: str, output_dir: Path, **_kwargs: object) -> Path:
+            out = output_dir / "jsTest1.mp3"
+            out.write_bytes(b"AUDIO")
+            return out
+
+    mock_splitter.process_directory.side_effect = lambda folder, **kw: AudioSplitDirectorySummary(
+        total_audio_files=1,
+        files_split=0,
+        pieces_created=0,
+        unreadable_files=0,
+        resulting_files=tuple(sorted(folder.rglob("*.mp3"))),
+        source_map={p: (p,) for p in folder.rglob("*.mp3")},
+    )
+    mock_builder.build_batches.side_effect = lambda audio_files, output_dir, archive_prefix, **kw: [
+        replace(
+            _make_batch_result(output_dir / f"{archive_prefix}-1.pklz", prefix=archive_prefix, track_count=len(audio_files)),
+            compiled_files=tuple(audio_files),
+        )
+    ]
+
+    with (
+        patch("src.core.harvester.service.detect_js_runtime", return_value=detected_probe) as mock_detect,
+        patch("src.core.harvester.service.YtDlpAdapter", side_effect=_RecordingAdapter),
+    ):
+        summary = service.run_queue(task_ids=[task.id])
+
+    assert summary.tasks_completed == 1
+    assert mock_detect.call_count == 1
+    assert len(created_adapters) >= 1
+    assert all(
+        call["js_runtimes"] == {"node": {"path": str(node_path)}}
+        for call in created_adapters
+    )
+    # Active js_runtimes cache must be cleared once run_queue() finishes
+    assert service._active_js_runtimes is None
+
+
+def test_run_queue_warns_once_per_run_for_youtube_when_no_js_runtime_detected(
+    memory_db: DatabaseManager, tmp_path: Path
+) -> None:
+    """Missing JS runtime emits a single actionable Activity Log warning per run for YouTube tasks."""
+    from src.core.process.js_runtime import JsRuntimeProbeResult
+
+    mock_ytdlp = MagicMock(spec=YtDlpAdapter)
+    mock_splitter = MagicMock(spec=AudioSplitterService)
+    mock_builder = MagicMock(spec=FingerprintBuilderService)
+    service, _, _, _ = _make_harvester_service(
+        memory_db,
+        tmp_path,
+        ytdlp_adapter=mock_ytdlp,
+        splitter=mock_splitter,
+        builder=mock_builder,
+    )
+
+    # Enqueue two YouTube tasks in the same run
+    tasks = service.add_links([
+        "https://www.youtube.com/watch?v=ytWarn1",
+        "https://www.youtube.com/watch?v=ytWarn2",
+    ])
+    assert len(tasks) == 2
+
+    mock_ytdlp.extract_info.side_effect = lambda url, **kw: {
+        "id": url.split("=")[-1],
+        "title": "YT Track",
+        "webpage_url": url,
+    }
+    mock_ytdlp.download_track.side_effect = lambda url, output_dir, **kw: (
+        (output_dir / f"{url.split('=')[-1]}.mp3").write_bytes(b"YT") and None
+    ) or (output_dir / f"{url.split('=')[-1]}.mp3")
+    mock_splitter.process_directory.side_effect = lambda folder, **kw: AudioSplitDirectorySummary(
+        total_audio_files=1,
+        files_split=0,
+        pieces_created=0,
+        unreadable_files=0,
+        resulting_files=tuple(sorted(folder.rglob("*.mp3"))),
+        source_map={p: (p,) for p in folder.rglob("*.mp3")},
+    )
+    mock_builder.build_batches.side_effect = lambda audio_files, output_dir, archive_prefix, **kw: [
+        replace(
+            _make_batch_result(output_dir / f"{archive_prefix}-1.pklz", prefix=archive_prefix, track_count=len(audio_files)),
+            compiled_files=tuple(audio_files),
+        )
+    ]
+
+    logs: list[str] = []
+    empty_probe = JsRuntimeProbeResult(detected=None)
+
+    with patch("src.core.harvester.service.detect_js_runtime", return_value=empty_probe):
+        summary = service.run_queue(callbacks=HarvesterCallbacks(on_log=logs.append))
+
+    assert summary.tasks_completed == 2
+    js_warnings = [
+        line for line in logs if "javascript runtime" in line.lower() and "dependency doctor" in line.lower()
+    ]
+    assert len(js_warnings) == 1
+
+    # Non-YouTube task should NOT emit a YouTube JS runtime warning
+    non_yt_task = service.add_links(["https://archive.org/details/non_yt_item"])[0]
+    non_yt_logs: list[str] = []
+    with patch("src.core.harvester.service.detect_js_runtime", return_value=empty_probe):
+        service.run_queue(
+            callbacks=HarvesterCallbacks(on_log=non_yt_logs.append),
+            task_ids=[non_yt_task.id],
+        )
+    assert not any("javascript runtime" in line.lower() for line in non_yt_logs)
+
+
+# ==============================================================================
+# Live Phase, Metadata Refresh & Cumulative Progress Callback Tests
+# ==============================================================================
+
+
+def test_run_queue_emits_phase_changed_and_immediate_metadata_task_updated(
+    memory_db: DatabaseManager, tmp_path: Path
+) -> None:
+    """run_queue() emits ordered phase transitions with i/N and refreshes task immediately after metadata."""
+    mock_ytdlp = MagicMock(spec=YtDlpAdapter)
+    mock_splitter = MagicMock(spec=AudioSplitterService)
+    mock_builder = MagicMock(spec=FingerprintBuilderService)
+    service, harvest_repo, _, _ = _make_harvester_service(
+        memory_db,
+        tmp_path,
+        ytdlp_adapter=mock_ytdlp,
+        splitter=mock_splitter,
+        builder=mock_builder,
+    )
+
+    tasks = service.add_links([
+        "https://www.youtube.com/watch?v=phase1",
+        "https://www.youtube.com/watch?v=phase2",
+    ])
+    t1, t2 = tasks[0], tasks[1]
+
+    mock_ytdlp.extract_info.side_effect = lambda url, **kw: {
+        "id": url.split("=")[-1],
+        "title": f"Title {url.split('=')[-1]}",
+        "entries": [
+            {"id": f"{url.split('=')[-1]}_a", "title": "A", "webpage_url": f"{url}&a=1"},
+            {"id": f"{url.split('=')[-1]}_b", "title": "B", "webpage_url": f"{url}&b=2"},
+        ],
+    }
+
+    observed_events: list[tuple[str, object]] = []
+
+    def _download_track(url: str, output_dir: Path, **kw: object) -> Path:
+        observed_events.append(("download_start", url))
+        out = output_dir / f"{url.split('=')[-1]}.mp3"
+        out.write_bytes(b"MP3")
+        return out
+
+    mock_ytdlp.download_track.side_effect = _download_track
+    mock_splitter.process_directory.side_effect = lambda folder, **kw: AudioSplitDirectorySummary(
+        total_audio_files=2,
+        files_split=0,
+        pieces_created=0,
+        unreadable_files=0,
+        resulting_files=tuple(sorted(folder.rglob("*.mp3"))),
+        source_map={p: (p,) for p in folder.rglob("*.mp3")},
+    )
+    mock_builder.build_batches.side_effect = lambda audio_files, output_dir, archive_prefix, **kw: [
+        replace(
+            _make_batch_result(
+                output_dir / f"{archive_prefix}-1.pklz",
+                prefix=archive_prefix,
+                track_count=len(audio_files),
+            ),
+            compiled_files=tuple(audio_files),
+        )
+    ]
+
+    phases: list[tuple[int, str, str, int, int]] = []
+    metadata_update_snapshots: list[tuple[int, int, str]] = []
+
+    def _on_phase(task_id: int, phase: str, detail: str, idx: int, total: int) -> None:
+        phases.append((task_id, phase, detail, idx, total))
+        observed_events.append(("phase", (task_id, phase, idx, total)))
+
+    def _on_task_updated(task_id: int) -> None:
+        refreshed = harvest_repo.get_task_by_id(task_id)
+        if refreshed is not None:
+            metadata_update_snapshots.append((task_id, refreshed.total_items, refreshed.prefix_label))
+            observed_events.append(("task_updated", (task_id, refreshed.total_items)))
+
+    callbacks = HarvesterCallbacks(
+        on_phase_changed=_on_phase,
+        on_task_updated=_on_task_updated,
+    )
+    summary = service.run_queue(callbacks=callbacks)
+    assert summary.tasks_completed == 2
+
+    # Check ordered phases across both tasks and final idle transition
+    phase_tuples = [(tid, ph, idx, tot) for tid, ph, _detail, idx, tot in phases]
+    assert phase_tuples == [
+        (t1.id, "discovering", 1, 2),
+        (t1.id, "downloading", 1, 2),
+        (t1.id, "splitting", 1, 2),
+        (t1.id, "building", 1, 2),
+        (t2.id, "discovering", 2, 2),
+        (t2.id, "downloading", 2, 2),
+        (t2.id, "splitting", 2, 2),
+        (t2.id, "building", 2, 2),
+        (0, "idle", 0, 2),
+    ]
+
+    # on_task_updated with total_items=2 must fire before the first download_start for task 1
+    first_meta_idx = observed_events.index(("task_updated", (t1.id, 2)))
+    first_dl_idx = next(i for i, ev in enumerate(observed_events) if ev[0] == "download_start")
+    assert first_meta_idx < first_dl_idx
+
+
+def test_run_local_disk_folder_emits_phase_changed(
+    memory_db: DatabaseManager, tmp_path: Path
+) -> None:
+    """run_local_disk_folder() emits splitting, building, and idle phases with task_id=0 and 1/1."""
+    mock_splitter = MagicMock(spec=AudioSplitterService)
+    mock_builder = MagicMock(spec=FingerprintBuilderService)
+    service, _, _, _ = _make_harvester_service(
+        memory_db,
+        tmp_path,
+        splitter=mock_splitter,
+        builder=mock_builder,
+    )
+
+    audio_dir = tmp_path / "local_music"
+    audio_dir.mkdir()
+    sample = audio_dir / "track.mp3"
+    sample.write_bytes(b"MP3")
+
+    mock_splitter.process_directory.return_value = AudioSplitDirectorySummary(
+        total_audio_files=1,
+        files_split=0,
+        pieces_created=0,
+        unreadable_files=0,
+        resulting_files=(sample,),
+        source_map={sample: (sample,)},
+    )
+    mock_builder.build_batches.side_effect = lambda audio_files, output_dir, archive_prefix, **kw: [
+        replace(
+            _make_batch_result(
+                output_dir / f"{archive_prefix}-1.pklz",
+                prefix=archive_prefix,
+                track_count=1,
+            ),
+            compiled_files=tuple(audio_files),
+        )
+    ]
+
+    phases: list[tuple[int, str, str, int, int]] = []
+    results = service.run_local_disk_folder(
+        source_folder=audio_dir,
+        prefix_label="my_disk",
+        callbacks=HarvesterCallbacks(
+            on_phase_changed=lambda tid, ph, detail, idx, tot: phases.append(
+                (tid, ph, detail, idx, tot)
+            )
+        ),
+    )
+
+    assert len(results) == 1
+    assert phases == [
+        (0, "splitting", "my_disk", 1, 1),
+        (0, "building", "my_disk", 1, 1),
+        (0, "idle", "", 0, 1),
+    ]
+
+
+def test_partial_retry_emits_cumulative_task_progress_without_double_counting_failures(
+    memory_db: DatabaseManager, tmp_path: Path
+) -> None:
+    """PARTIAL retry preserves already_fingerprinted_count and never counts failed tracks as completed."""
+    mock_ytdlp = MagicMock(spec=YtDlpAdapter)
+    mock_splitter = MagicMock(spec=AudioSplitterService)
+    mock_builder = MagicMock(spec=FingerprintBuilderService)
+    service, harvest_repo, _, _ = _make_harvester_service(
+        memory_db,
+        tmp_path,
+        ytdlp_adapter=mock_ytdlp,
+        splitter=mock_splitter,
+        builder=mock_builder,
+    )
+
+    task = service.add_links(["https://www.youtube.com/playlist?list=PLpartial"])[0]
+    assert task.id is not None
+
+    # Pre-seed 1 already-fingerprinted track and mark task PARTIAL
+    harvest_repo.upsert_item(
+        task_id=task.id,
+        item_key="ytdlp:done1",
+        title="Done Track",
+        source_url="https://www.youtube.com/watch?v=done1",
+    )
+    harvest_repo.mark_items_fingerprinted(["ytdlp:done1"], pklz_filename="prev-1.pklz")
+    harvest_repo.update_task_status(task.id, HarvestTaskStatus.PARTIAL)
+
+    mock_ytdlp.extract_info.return_value = {
+        "id": "PLpartial",
+        "title": "Partial Playlist",
+        "entries": [
+            {"id": "done1", "title": "Done Track", "webpage_url": "https://www.youtube.com/watch?v=done1"},
+            {"id": "ok2", "title": "Good Track", "webpage_url": "https://www.youtube.com/watch?v=ok2"},
+            {"id": "bad3", "title": "Removed Track", "webpage_url": "https://www.youtube.com/watch?v=bad3"},
+        ],
+    }
+
+    def _download_track(url: str, output_dir: Path, **kw: object) -> Path:
+        if "bad3" in url:
+            raise YtDlpError("ERROR: Video unavailable")
+        out = output_dir / "ok2.mp3"
+        out.write_bytes(b"MP3")
+        return out
+
+    mock_ytdlp.download_track.side_effect = _download_track
+    mock_splitter.process_directory.side_effect = lambda folder, **kw: AudioSplitDirectorySummary(
+        total_audio_files=1,
+        files_split=0,
+        pieces_created=0,
+        unreadable_files=0,
+        resulting_files=tuple(sorted(folder.rglob("*.mp3"))),
+        source_map={p: (p,) for p in folder.rglob("*.mp3")},
+    )
+    mock_builder.build_batches.side_effect = lambda audio_files, output_dir, archive_prefix, **kw: [
+        replace(
+            _make_batch_result(
+                output_dir / f"{archive_prefix}-1.pklz",
+                prefix=archive_prefix,
+                track_count=len(audio_files),
+            ),
+            compiled_files=tuple(audio_files),
+        )
+    ]
+
+    progress_events: list[tuple[int, int, int, int]] = []
+    callbacks = HarvesterCallbacks(
+        on_task_progress=lambda tid, comp, tot, fail: progress_events.append(
+            (tid, comp, tot, fail)
+        )
+    )
+
+    summary = service.run_queue(callbacks=callbacks, task_ids=[task.id], retry_failed_only=True)
+    assert summary.tasks_partial == 1
+    assert progress_events == [
+        (task.id, 2, 3, 0),
+        (task.id, 2, 3, 1),
+    ]
+    refreshed = harvest_repo.get_task_by_id(task.id)
+    assert refreshed is not None
+    assert refreshed.completed_items == 2
+    assert refreshed.failed_items == 1
+
+
+def test_concurrent_downloads_serialize_update_task_progress_under_state_lock(
+    memory_db: DatabaseManager, tmp_path: Path
+) -> None:
+    """Concurrent worker threads serialize update_task_progress calls without overlap or regressions."""
+    import threading
+    import time
+
+    mock_ytdlp = MagicMock(spec=YtDlpAdapter)
+    mock_splitter = MagicMock(spec=AudioSplitterService)
+    mock_builder = MagicMock(spec=FingerprintBuilderService)
+    service, harvest_repo, settings_repo, settings = _make_harvester_service(
+        memory_db,
+        tmp_path,
+        ytdlp_adapter=mock_ytdlp,
+        splitter=mock_splitter,
+        builder=mock_builder,
+    )
+    settings_repo.save(replace(settings, max_concurrent_downloads=4))
+
+    task = service.add_links(["https://www.youtube.com/playlist?list=PLconcurrent"])[0]
+    assert task.id is not None
+
+    mock_ytdlp.extract_info.return_value = {
+        "id": "PLconcurrent",
+        "title": "Concurrent Playlist",
+        "entries": [
+            {"id": f"c{i}", "title": f"Track {i}", "webpage_url": f"https://www.youtube.com/watch?v=c{i}"}
+            for i in range(1, 5)
+        ],
+    }
+
+    def _download_track(url: str, output_dir: Path, **kw: object) -> Path:
+        vid = url.split("=")[-1]
+        out = output_dir / f"{vid}.mp3"
+        out.write_bytes(b"MP3")
+        return out
+
+    mock_ytdlp.download_track.side_effect = _download_track
+    mock_splitter.process_directory.side_effect = lambda folder, **kw: AudioSplitDirectorySummary(
+        total_audio_files=4,
+        files_split=0,
+        pieces_created=0,
+        unreadable_files=0,
+        resulting_files=tuple(sorted(folder.rglob("*.mp3"))),
+        source_map={p: (p,) for p in folder.rglob("*.mp3")},
+    )
+    mock_builder.build_batches.side_effect = lambda audio_files, output_dir, archive_prefix, **kw: [
+        replace(
+            _make_batch_result(
+                output_dir / f"{archive_prefix}-1.pklz",
+                prefix=archive_prefix,
+                track_count=len(audio_files),
+            ),
+            compiled_files=tuple(audio_files),
+        )
+    ]
+
+    orig_update = harvest_repo.update_task_progress
+    concurrency_guard = threading.Lock()
+    active_calls = 0
+    max_overlap = 0
+    recorded_totals: list[int] = []
+
+    def _spy_update(
+        task_id: int,
+        completed_items: int = 0,
+        skipped_items: int = 0,
+        failed_items: int = 0,
+    ) -> None:
+        nonlocal active_calls, max_overlap
+        with concurrency_guard:
+            active_calls += 1
+            if active_calls > max_overlap:
+                max_overlap = active_calls
+        try:
+            time.sleep(0.01)
+            orig_update(
+                task_id,
+                completed_items=completed_items,
+                skipped_items=skipped_items,
+                failed_items=failed_items,
+            )
+            recorded_totals.append(completed_items + failed_items)
+        finally:
+            with concurrency_guard:
+                active_calls -= 1
+
+    with patch.object(harvest_repo, "update_task_progress", side_effect=_spy_update):
+        summary = service.run_queue(task_ids=[task.id])
+
+    assert summary.tasks_completed == 1
+    assert max_overlap == 1
+    assert recorded_totals == [1, 2, 3, 4, 4]
+

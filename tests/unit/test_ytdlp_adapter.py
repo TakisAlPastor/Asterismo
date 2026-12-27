@@ -361,3 +361,35 @@ def test_ytdlp_adapter_retry_logger_forwards_and_redacts_secrets() -> None:
     assert REDACTED_SECRET_PLACEHOLDER in logged[1]
     assert REDACTED_SECRET_PLACEHOLDER in logged[2]
     assert "v=1" in logged[0]
+
+
+def test_ytdlp_adapter_wires_explicit_js_runtimes_and_never_sets_remote_components() -> None:
+    """Explicit js_runtimes dict is forwarded cleanly and remote_components is never set."""
+    captured_opts: dict = {}
+    js_runtimes = {"node": {"path": "/usr/bin/node"}}
+
+    with patch(
+        "yt_dlp.YoutubeDL",
+        side_effect=_capturing_ydl_factory(captured_opts, {"id": "yt1", "title": "Song"}),
+    ):
+        YtDlpAdapter(js_runtimes=js_runtimes).extract_info(
+            "https://www.youtube.com/watch?v=yt1"
+        )
+
+    assert captured_opts["js_runtimes"] == {"node": {"path": "/usr/bin/node"}}
+    assert "remote_components" not in captured_opts
+
+
+def test_ytdlp_adapter_omits_js_runtimes_when_empty_or_none() -> None:
+    """Empty or None js_runtimes omits the key from yt-dlp options."""
+    for value in (None, {}):
+        captured_opts: dict = {}
+        with patch(
+            "yt_dlp.YoutubeDL",
+            side_effect=_capturing_ydl_factory(captured_opts, {"id": "yt1"}),
+        ):
+            YtDlpAdapter(js_runtimes=value).extract_info(
+                "https://www.youtube.com/watch?v=yt1"
+            )
+        assert "js_runtimes" not in captured_opts
+        assert "remote_components" not in captured_opts

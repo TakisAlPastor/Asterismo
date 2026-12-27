@@ -15,6 +15,7 @@ from src.core.config.constants import (
     BIN_NAME_FFMPEG,
     DEP_KEY_AUDFPRINT,
     DEP_KEY_FFMPEG,
+    DEP_KEY_JS_RUNTIME,
     DEP_KEY_PYTHON,
     NUMPY_CORE_LEGACY_PREFIX,
 )
@@ -411,3 +412,121 @@ class TestDependencyDoctorService:
         assert stats.total_hashes == 6
         assert len(matches) == 1
         assert matches[0].matched_track == "Compat Track"
+
+    def test_check_js_runtime_returns_ok_for_compatible_path_fallback_past_broken_local_deno(
+        self, tmp_path: Path
+    ) -> None:
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        local_deno = bin_dir / "deno"
+        local_deno.write_text("broken", encoding="utf-8")
+        path_node = tmp_path / "usr_bin" / "node"
+        path_node.parent.mkdir()
+        path_node.write_text("node", encoding="utf-8")
+
+        locator = BinaryLocator(bin_dir=bin_dir)
+        runner = SilentProcessRunner()
+        doctor = DependencyDoctorService(binary_locator=locator, process_runner=runner)
+
+        def fake_locate_all(name: str) -> list[Path]:
+            if name == "deno":
+                return [local_deno]
+            if name == "node":
+                return [path_node]
+            return []
+
+        def fake_run(cmd: list[str], timeout: float | None = None) -> ProcessResult:
+            if cmd[0] == str(local_deno):
+                return ProcessResult(returncode=1, stdout="", stderr="segfault", command=tuple(cmd))
+            return ProcessResult(returncode=0, stdout="v22.14.0\n", stderr="", command=tuple(cmd))
+
+        with patch.object(locator, "locate_all", side_effect=fake_locate_all):
+            with patch.object(runner, "run", side_effect=fake_run):
+                status = doctor.check_js_runtime()
+
+        assert status.name == DEP_KEY_JS_RUNTIME
+        assert status.state == DependencyState.OK
+        assert status.path == path_node
+        assert "Node.js" in status.version
+        assert "22.14.0" in status.version
+
+    def test_check_js_runtime_returns_missing_with_outdated_details(
+        self, tmp_path: Path
+    ) -> None:
+        old_node = tmp_path / "node"
+        old_node.write_text("node", encoding="utf-8")
+        locator = BinaryLocator(bin_dir=tmp_path / "bin")
+        runner = SilentProcessRunner()
+        doctor = DependencyDoctorService(binary_locator=locator, process_runner=runner)
+
+        def fake_locate_all(name: str) -> list[Path]:
+            return [old_node] if name == "node" else []
+
+        def fake_run(cmd: list[str], timeout: float | None = None) -> ProcessResult:
+            return ProcessResult(returncode=0, stdout="v20.11.0\n", stderr="", command=tuple(cmd))
+
+        with patch.object(locator, "locate_all", side_effect=fake_locate_all):
+            with patch.object(runner, "run", side_effect=fake_run):
+                status = doctor.check_js_runtime()
+
+        assert status.name == DEP_KEY_JS_RUNTIME
+        assert status.state == DependencyState.MISSING
+        assert status.path is None
+        assert "20.11.0" in status.details
+
+    def test_check_js_runtime_returns_missing_when_no_runtime_found(
+        self, tmp_path: Path
+    ) -> None:
+        locator = BinaryLocator(bin_dir=tmp_path / "bin")
+        runner = SilentProcessRunner()
+        doctor = DependencyDoctorService(binary_locator=locator, process_runner=runner)
+
+        with patch.object(locator, "locate_all", return_value=[]):
+            status = doctor.check_js_runtime()
+
+        assert status.name == DEP_KEY_JS_RUNTIME
+        assert status.state == DependencyState.MISSING
+        assert status.path is None
+
+    def test_check_js_runtime_returns_broken_when_local_deno_fails_without_fallback(
+        self, tmp_path: Path
+    ) -> None:
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        local_deno = bin_dir / "deno"
+        local_deno.write_text("broken", encoding="utf-8")
+
+        locator = BinaryLocator(bin_dir=bin_dir)
+        runner = SilentProcessRunner()
+        doctor = DependencyDoctorService(binary_locator=locator, process_runner=runner)
+
+        def fake_locate_all(name: str) -> list[Path]:
+            return [local_deno] if name == "deno" else []
+
+        def fake_run(cmd: list[str], timeout: float | None = None) -> ProcessResult:
+            return ProcessResult(returncode=127, stdout="", stderr="GLIBC_2.39 not found", command=tuple(cmd))
+
+        with patch.object(locator, "locate_all", side_effect=fake_locate_all):
+            with patch.object(runner, "run", side_effect=fake_run):
+                status = doctor.check_js_runtime()
+
+        assert status.name == DEP_KEY_JS_RUNTIME
+        assert status.state == DependencyState.BROKEN
+        assert "127" in status.details
+
+    def test_check_all_includes_js_runtime(self, tmp_path: Path) -> None:
+        locator = BinaryLocator(bin_dir=tmp_path / "bin")
+        runner = SilentProcessRunner()
+        doctor = DependencyDoctorService(
+            binary_locator=locator,
+            process_runner=runner,
+            audfprint_dir=tmp_path / "missing_af",
+        )
+
+        with patch.object(locator, "locate", return_value=None):
+            with patch.object(locator, "locate_all", return_value=[]):
+                results = doctor.check_all()
+
+        assert DEP_KEY_JS_RUNTIME in results
+        assert results[DEP_KEY_JS_RUNTIME].name == DEP_KEY_JS_RUNTIME
+        assert results[DEP_KEY_JS_RUNTIME].state == DependencyState.MISSING

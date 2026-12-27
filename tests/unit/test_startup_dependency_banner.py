@@ -110,7 +110,10 @@ class TestStartupMissingBinaryBanner:
                 return fake_ffprobe
             return None
 
-        with patch.object(locator, "locate", side_effect=_locate):
+        with (
+            patch.object(locator, "locate", side_effect=_locate),
+            patch.object(locator, "locate_all", return_value=[]),
+        ):
             window = _build_window(tmp_path, locator)
             try:
                 assert window._missing_binary_banner.isHidden() is True

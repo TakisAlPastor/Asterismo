@@ -22,9 +22,11 @@ from PySide6.QtWidgets import (
 )
 
 from src.core.config.constants import (
+    BIN_NAME_DENO,
     DEP_KEY_FFMPEG,
     DEP_KEY_FFPROBE,
     DEP_KEY_FPCALC,
+    DEP_KEY_JS_RUNTIME,
     WORKER_SHUTDOWN_TIMEOUT_MS,
 )
 from src.core.config.models import DependencyState, DependencyStatus
@@ -293,6 +295,7 @@ class DependencyDoctorView(QWidget):
             (DEP_KEY_FFMPEG, ui_strings.DOCTOR_CARD_FFMPEG_TITLE, 0, 0),
             (DEP_KEY_FFPROBE, ui_strings.DOCTOR_CARD_FFPROBE_TITLE, 0, 1),
             (DEP_KEY_FPCALC, ui_strings.DOCTOR_CARD_FPCALC_TITLE, 1, 0),
+            (DEP_KEY_JS_RUNTIME, ui_strings.DOCTOR_CARD_JS_RUNTIME_TITLE, 1, 1),
         ]
 
         for key, title, row, col in components:
@@ -331,11 +334,17 @@ class DependencyDoctorView(QWidget):
             DEP_KEY_FPCALC,
             DependencyStatus(name=DEP_KEY_FPCALC, state=DependencyState.MISSING),
         ).is_ok
+        js_runtime_ok = self._last_results.get(
+            DEP_KEY_JS_RUNTIME,
+            DependencyStatus(name=DEP_KEY_JS_RUNTIME, state=DependencyState.MISSING),
+        ).is_ok
 
         if not (ffmpeg_ok and ffprobe_ok):
             missing.append("ffmpeg")
         if not fpcalc_ok:
             missing.append("fpcalc")
+        if not js_runtime_ok:
+            missing.append(BIN_NAME_DENO)
         return missing
 
     def _refresh_action_buttons(self) -> None:

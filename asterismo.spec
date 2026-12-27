@@ -14,10 +14,36 @@ import sys
 block_cipher = None
 spec_root = Path(globals().get("SPECPATH", Path(__file__).parent if "__file__" in globals() else ".")).resolve()
 
-# 1. Lean release: external OS binaries (ffmpeg, ffprobe, fpcalc) are provisioned on-demand
+# 1. Lean release: external OS binaries (ffmpeg, ffprobe, fpcalc, deno) are provisioned on-demand
 binaries = []
 
-# 2. Collect assets, vendored audfprint Python source files (excluding __pycache__), and manifest
+# 2. Collect assets, vendored audfprint Python source files (excluding __pycache__), yt_dlp_ejs JS assets, and manifest
+def _collect_yt_dlp_ejs_datas() -> list[tuple[str, str]]:
+    """Collect offline yt_dlp_ejs JavaScript solver assets without bytecode caches."""
+    try:
+        from PyInstaller.utils.hooks import collect_data_files
+
+        return [
+            (src, dest)
+            for src, dest in collect_data_files("yt_dlp_ejs")
+            if "__pycache__" not in src and not src.endswith(".pyc")
+        ]
+    except ImportError:
+        import importlib.util
+
+        spec = importlib.util.find_spec("yt_dlp_ejs")
+        if spec is None or not spec.submodule_search_locations:
+            return []
+        pkg_root = Path(next(iter(spec.submodule_search_locations))).resolve()
+        collected: list[tuple[str, str]] = []
+        for js_file in sorted(pkg_root.rglob("*.js")):
+            if js_file.is_file() and "__pycache__" not in js_file.parts:
+                rel_parent = js_file.parent.relative_to(pkg_root).as_posix()
+                dest_dir = f"yt_dlp_ejs/{rel_parent}" if rel_parent != "." else "yt_dlp_ejs"
+                collected.append((str(js_file), dest_dir))
+        return collected
+
+
 datas = []
 assets_dir = spec_root / "assets"
 if assets_dir.is_dir():
@@ -32,6 +58,8 @@ if audfprint_dir.is_dir():
 binaries_manifest = spec_root / "packaging" / "binaries.json"
 if binaries_manifest.is_file():
     datas.append((str(binaries_manifest), "packaging"))
+
+datas.extend(_collect_yt_dlp_ejs_datas())
 
 # 3. Explicit hidden imports for dynamic imports and nested adapters
 hidden_imports = [
@@ -55,6 +83,8 @@ hidden_imports = [
     "httpx",
     "yt_dlp",
     "yt_dlp.networking.impersonate",
+    "yt_dlp_ejs",
+    "yt_dlp_ejs.yt.solver",
     "curl_cffi",
     # Standard library essentials
     "sqlite3",
@@ -77,6 +107,7 @@ hidden_imports = [
     "src.core.process.binary_provisioner",
     "src.core.process.dependency_doctor",
     "src.core.process.env_utils",
+    "src.core.process.js_runtime",
     "src.core.harvester.audio_splitter",
     "src.core.harvester.service",
     "src.core.harvester.url_utils",

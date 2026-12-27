@@ -7,7 +7,7 @@ Provides hybrid on-demand external binary setup (system-first discovery, verifie
 ## Requirements
 
 ### Requirement: Hybrid In-App Verified Binary Provisioning
-The dependency doctor SHALL resolve the pinned `packaging/binaries.json` manifest across source and frozen runtimes, allow users on supported platforms to download missing external binaries (`ffmpeg`, `ffprobe`, `fpcalc`) asynchronously into the writable `bin_dir` with progress reporting and cooperative cancellation, retain Windows `winget` actions, and display copyable non-privileged package-manager commands on Linux and macOS using centralized UI strings.
+The dependency doctor SHALL resolve `packaging/binaries.json` across source and frozen runtimes, allow supported platforms to download missing binaries (`ffmpeg`, `ffprobe`, `fpcalc`, and `deno` when no compatible JS runtime is operational) into writable `bin_dir` with progress and cancellation, retain Windows `winget` actions, and display copyable package-manager commands on Linux/macOS using centralized strings.
 
 #### Scenario: Supported platform downloads missing binaries into writable bin_dir with progress
 - **GIVEN** a Windows or Linux x64 host (source, portable, or AppImage where `bin_dir` resolves under `$XDG_DATA_HOME/Asterismo/bin`) where one or more external binaries are missing
@@ -33,6 +33,16 @@ The dependency doctor SHALL resolve the pinned `packaging/binaries.json` manifes
 - **GIVEN** a host platform/architecture not declared in `packaging/binaries.json` (such as macOS)
 - **WHEN** `DependencyDoctorView` initializes and completes diagnostics
 - **THEN** the direct verified download button SHALL be disabled with an explanatory tooltip, while system-PATH detection and copyable native installation instructions remain available.
+
+#### Scenario: Dependency Doctor displays a fourth JavaScript Runtime card with multi-candidate detection
+- **GIVEN** `DependencyDoctorView` running diagnostics via `DoctorWorker` on Windows, Linux, or macOS
+- **WHEN** any supported JavaScript runtime (`deno >= 2.3`, `node >= 22`, `bun >= 1.2.11`, or `qjs >= 2023-12-09`) is operational in local `bin_dir` or system `PATH` (even if an outdated or broken local `bin_dir/deno` exists alongside a valid `PATH` runtime)
+- **THEN** `DoctorWorker` SHALL emit the JavaScript runtime diagnostic result, the `JavaScript Runtime (YouTube)` card in the 2x2 grid SHALL report `OK` with the detected runtime name, path, and version, and `Download Missing Binaries` SHALL NOT request downloading `deno`.
+
+#### Scenario: Missing or outdated JavaScript runtime enables on-demand Deno download without triggering startup banner
+- **GIVEN** a host where `ffmpeg` and `ffprobe` are operational, no supported JavaScript runtime meets minimum version requirements (or none is installed), and `DependencyDoctorView` runs diagnostics
+- **WHEN** diagnostics complete and `MainWindow` initializes
+- **THEN** the `JavaScript Runtime (YouTube)` card SHALL report `MISSING` (with version diagnostic details if only outdated runtimes were found), `Download Missing Binaries` SHALL include `deno` on supported platforms (`win-x64` / `linux-x64`), and `MainWindow`'s startup missing-binary banner SHALL remain hidden because the startup banner stays scoped to `ffmpeg` and `ffprobe`.
 
 ### Requirement: Non-Blocking Startup Missing-Binary Notice
 On main window initialization, the application SHALL inspect local `bin_dir` and system `PATH` for `ffmpeg` and `ffprobe` without spawning blocking subprocesses on the UI thread, and SHALL display a dismissible notice banner linking to the dependency doctor whenever either required binary is missing.

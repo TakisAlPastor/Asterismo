@@ -21,6 +21,8 @@ class HarvesterWorker(QObject):
     status_changed = Signal(str)
     progress_updated = Signal(int, int, str)
     task_updated = Signal(int)
+    task_progress_updated = Signal(int, int, int, int)
+    phase_changed = Signal(int, str, str, int, int)
     backoff_triggered = Signal(float, str)
     retry_banner_changed = Signal(str, bool)
     catalog_entry_added = Signal(object)  # PklzCatalogEntry
@@ -57,6 +59,8 @@ class HarvesterWorker(QObject):
             on_status=self.status_changed.emit,
             on_progress=self.progress_updated.emit,
             on_task_updated=self.task_updated.emit,
+            on_task_progress=self.task_progress_updated.emit,
+            on_phase_changed=self.phase_changed.emit,
             on_backoff=self.backoff_triggered.emit,
             on_catalog_entry_added=self.catalog_entry_added.emit,
             on_retry_banner=self.retry_banner_changed.emit,

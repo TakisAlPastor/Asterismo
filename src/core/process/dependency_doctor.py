@@ -24,6 +24,7 @@ from src.core.config.constants import (
     AUDFPRINT_INTEGRITY_MARKERS,
     AUDFPRINT_PROBE_TIMEOUT_SEC,
     AUDFPRINT_REQUIRED_FILES,
+    BIN_NAME_DENO,
     BIN_NAME_FFMPEG,
     BIN_NAME_FFPROBE,
     BIN_NAME_FPCALC,
@@ -32,6 +33,7 @@ from src.core.config.constants import (
     DEP_KEY_FFMPEG,
     DEP_KEY_FFPROBE,
     DEP_KEY_FPCALC,
+    DEP_KEY_JS_RUNTIME,
     DEP_KEY_PYTHON,
     DEP_KEY_WINGET,
     FILTER_NAME_RUBBERBAND,
@@ -52,6 +54,7 @@ from src.core.process.binary_provisioner import (
     is_platform_supported,
     provision_binaries,
 )
+from src.core.process.js_runtime import detect_js_runtime
 from src.core.process.runner import ProcessResult, SilentProcessRunner
 
 
@@ -241,6 +244,57 @@ class DependencyDoctorService:
             details="All required packages present",
         )
 
+    def check_js_runtime(self) -> DependencyStatus:
+        """Probe local and PATH JavaScript runtimes required for YouTube EJS."""
+        probe = detect_js_runtime(self._locator, self._runner)
+        if probe.detected is not None:
+            detected = probe.detected
+            return DependencyStatus(
+                name=DEP_KEY_JS_RUNTIME,
+                state=DependencyState.OK,
+                path=detected.path,
+                version=f"{detected.display_name} {detected.version}",
+                details="Operational (YouTube EJS ready)",
+            )
+
+        if probe.local_deno_broken:
+            local_deno_path: Path | None = None
+            if self._locator.bin_dir is not None:
+                exe_name = f"{BIN_NAME_DENO}.exe" if sys.platform == "win32" else BIN_NAME_DENO
+                candidate = self._locator.bin_dir / exe_name
+                if candidate.is_file():
+                    local_deno_path = candidate
+            details = (
+                "; ".join(probe.rejected_details)
+                if probe.rejected_details
+                else "Local Deno binary failed execution."
+            )
+            return DependencyStatus(
+                name=DEP_KEY_JS_RUNTIME,
+                state=DependencyState.BROKEN,
+                path=local_deno_path,
+                details=details,
+            )
+
+        requirement_hint = (
+            "requires Deno >= 2.3, Node >= 22, Bun >= 1.2.11, or QuickJS >= 2023-12-09"
+        )
+        if probe.rejected_details:
+            details = (
+                f"No compatible JS runtime found ({requirement_hint}). "
+                f"Found: {'; '.join(probe.rejected_details)}"
+            )
+        else:
+            details = (
+                f"No compatible JavaScript runtime found in local bin or system PATH "
+                f"({requirement_hint})."
+            )
+        return DependencyStatus(
+            name=DEP_KEY_JS_RUNTIME,
+            state=DependencyState.MISSING,
+            details=details,
+        )
+
     def check_all(self) -> dict[str, DependencyStatus]:
         """Perform full diagnostic sweep across all dependencies."""
         results: dict[str, DependencyStatus] = {}
@@ -251,6 +305,7 @@ class DependencyDoctorService:
             DEP_KEY_FFPROBE, BIN_NAME_FFPROBE, "-version")
         results[DEP_KEY_FPCALC] = self.check_binary(
             DEP_KEY_FPCALC, BIN_NAME_FPCALC, "-v")
+        results[DEP_KEY_JS_RUNTIME] = self.check_js_runtime()
         results[DEP_KEY_AUDFPRINT] = self.check_audfprint()
         results[DEP_KEY_PYTHON] = self.check_python_packages()
         results[DEP_KEY_WINGET] = self.check_binary(

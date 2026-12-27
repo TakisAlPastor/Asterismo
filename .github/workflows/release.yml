@@ -84,10 +84,15 @@ jobs:
           if (-not (Test-Path "dist\Asterismo\_internal\packaging\binaries.json" -PathType Leaf)) {
             throw "Missing expected bundled manifest: dist\Asterismo\_internal\packaging\binaries.json"
           }
+          $ejsAssets = Get-ChildItem -Path "dist\Asterismo\_internal\yt_dlp_ejs" -Recurse -Filter "*.js" -File -ErrorAction SilentlyContinue
+          if (-not $ejsAssets) {
+            throw "Missing expected bundled yt_dlp_ejs solver JS assets under dist\Asterismo\_internal\yt_dlp_ejs"
+          }
           $forbiddenFiles = @(
             "dist\Asterismo\_internal\bin\ffmpeg.exe",
             "dist\Asterismo\_internal\bin\ffprobe.exe",
             "dist\Asterismo\_internal\bin\fpcalc.exe",
+            "dist\Asterismo\_internal\bin\deno.exe",
             "dist\Asterismo\_internal\THIRD_PARTY_LICENSES.txt"
           )
           foreach ($file in $forbiddenFiles) {
@@ -159,7 +164,8 @@ jobs:
           set -euo pipefail
           ./dist/Asterismo/Asterismo --audfprint-worker --version
           test -f "dist/Asterismo/_internal/packaging/binaries.json"
-          for bin_file in ffmpeg ffprobe fpcalc; do
+          test -n "$(find dist/Asterismo/_internal/yt_dlp_ejs -type f -name '*.js' 2>/dev/null)"
+          for bin_file in ffmpeg ffprobe fpcalc deno; do
             ! test -e "dist/Asterismo/_internal/bin/${bin_file}"
           done
           ! test -e "dist/Asterismo/_internal/THIRD_PARTY_LICENSES.txt"

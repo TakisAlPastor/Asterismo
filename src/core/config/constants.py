@@ -194,6 +194,7 @@ ENV_ASTERISMO_FFMPEG_BIN: str = "ASTERISMO_FFMPEG_BIN"
 DEP_KEY_FFMPEG: str = "ffmpeg"
 DEP_KEY_FFPROBE: str = "ffprobe"
 DEP_KEY_FPCALC: str = "fpcalc"
+DEP_KEY_JS_RUNTIME: str = "js_runtime"
 DEP_KEY_AUDFPRINT: str = "audfprint"
 DEP_KEY_PYTHON: str = "python"
 DEP_KEY_WINGET: str = "winget"
@@ -201,6 +202,7 @@ DEP_KEY_WINGET: str = "winget"
 BIN_NAME_FFMPEG: str = "ffmpeg"
 BIN_NAME_FFPROBE: str = "ffprobe"
 BIN_NAME_FPCALC: str = "fpcalc"
+BIN_NAME_DENO: str = "deno"
 BIN_NAME_WINGET: str = "winget"
 
 # Required Python Packages for Doctor Verification
@@ -211,6 +213,7 @@ REQUIRED_PYTHON_PACKAGES: tuple[str, ...] = (
     "joblib",
     "httpx",
     "yt_dlp",
+    "yt_dlp_ejs",
     "curl_cffi",
 )
 
