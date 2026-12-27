@@ -255,3 +255,79 @@ def test_harvester_worker_forwards_retry_failed_only_task_ids_and_retry_banner(
         ("", False),
     ]
     assert completed == [summary]
+
+
+def test_harvester_worker_forwards_phase_changed_and_task_progress_signals(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    """HarvesterWorker forwards on_phase_changed and on_task_progress in queue and disk modes."""
+    mock_service = MagicMock(spec=HarvesterService)
+    summary = HarvestRunSummary(
+        tasks_completed=1,
+        tasks_skipped=0,
+        tasks_failed=0,
+        pklz_files_created=(),
+        was_stopped=False,
+    )
+
+    def _run_queue(callbacks: HarvesterCallbacks) -> HarvestRunSummary:
+        assert callbacks.on_phase_changed is not None
+        assert callbacks.on_task_progress is not None
+        callbacks.on_phase_changed(5, "discovering", "@chan", 1, 2)
+        callbacks.on_phase_changed(5, "downloading", "chan", 1, 2)
+        callbacks.on_task_progress(5, 3, 10, 1)
+        callbacks.on_phase_changed(0, "idle", "", 0, 2)
+        return summary
+
+    mock_service.run_queue.side_effect = _run_queue
+
+    worker = HarvesterWorker(service=mock_service, mode="queue")
+    phases: list[tuple[int, str, str, int, int]] = []
+    task_progress: list[tuple[int, int, int, int]] = []
+    worker.phase_changed.connect(
+        lambda tid, ph, det, idx, tot: phases.append((tid, ph, det, idx, tot))
+    )
+    worker.task_progress_updated.connect(
+        lambda tid, comp, tot, fail: task_progress.append((tid, comp, tot, fail))
+    )
+    worker.run()
+
+    assert phases == [
+        (5, "discovering", "@chan", 1, 2),
+        (5, "downloading", "chan", 1, 2),
+        (0, "idle", "", 0, 2),
+    ]
+    assert task_progress == [(5, 3, 10, 1)]
+
+    # Disk mode also forwards phase_changed
+    folder = tmp_path / "disk_audio"
+    folder.mkdir()
+
+    def _run_disk(**kwargs: object) -> list[object]:
+        cb = kwargs["callbacks"]
+        assert isinstance(cb, HarvesterCallbacks)
+        assert cb.on_phase_changed is not None
+        cb.on_phase_changed(0, "splitting", "disk_audio", 1, 1)
+        cb.on_phase_changed(0, "building", "disk_audio", 1, 1)
+        cb.on_phase_changed(0, "idle", "", 0, 1)
+        return []
+
+    mock_service.run_local_disk_folder.side_effect = _run_disk
+    disk_worker = HarvesterWorker(
+        service=mock_service,
+        mode="disk",
+        disk_folder=folder,
+        disk_prefix="disk_audio",
+    )
+    disk_phases: list[tuple[int, str, str, int, int]] = []
+    disk_worker.phase_changed.connect(
+        lambda tid, ph, det, idx, tot: disk_phases.append((tid, ph, det, idx, tot))
+    )
+    disk_worker.run()
+
+    assert disk_phases == [
+        (0, "splitting", "disk_audio", 1, 1),
+        (0, "building", "disk_audio", 1, 1),
+        (0, "idle", "", 0, 1),
+    ]
+

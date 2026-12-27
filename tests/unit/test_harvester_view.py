@@ -219,7 +219,7 @@ def test_harvester_view_renders_semantic_status_pills_and_tabular_failed_progres
             ("pill-ok", ui_strings.HARVESTER_STATUS_COMPLETED),
             ("pill-warn", ui_strings.HARVESTER_STATUS_PARTIAL),
             ("pill-error", ui_strings.HARVESTER_STATUS_FAILED),
-            ("pill-neutral", ui_strings.HARVESTER_STATUS_RUNNING),
+            ("pill-accent", ui_strings.HARVESTER_STATUS_RUNNING),
             ("pill-neutral", ui_strings.HARVESTER_STATUS_PENDING),
             ("pill-neutral", ui_strings.HARVESTER_STATUS_STOPPED),
             ("pill-neutral", ui_strings.HARVESTER_STATUS_SKIPPED),
@@ -400,3 +400,147 @@ def test_harvester_view_row_context_menu_actions_and_shutdown_disconnects_retry_
         assert view._backoff_banner.text() == ""
     finally:
         view.shutdown_worker(timeout_ms=2000)
+
+
+def test_harvester_view_idle_hidden_strip_discovery_indeterminate_and_inplace_progress(
+    qapp: QApplication, memory_db: DatabaseManager, tmp_path: Path
+) -> None:
+    """Verify idle-hidden rail/strip, indeterminate discovery (including crawl), tooltip, and in-place row updates."""
+    view, _repo = _build_harvester_view(memory_db, tmp_path)
+    try:
+        # Idle startup hides rail, status strip, and backoff badge
+        assert view._progress_bar.isHidden() is True
+        assert view._harvest_status_bar.isHidden() is True
+        assert view._backoff_banner.isHidden() is True
+
+        running_task = _make_task(7, HarvestTaskStatus.RUNNING, completed=0, total=0, failed=0)
+        view._service.list_queue.return_value = [running_task]
+        view.refresh_queue_table()
+
+        # Enter discovery phase
+        view.on_worker_phase_changed(7, "discovering", "@manuelortunder", 1, 2)
+        assert view._progress_bar.isHidden() is False
+        assert view._harvest_status_bar.isHidden() is False
+        assert view._progress_bar.minimum() == 0
+        assert view._progress_bar.maximum() == 0
+        expected_disc_text = ui_strings.HARVESTER_PHASE_DISCOVERING_FMT.format(
+            detail="@manuelortunder"
+        )
+        assert view._status_label.text() == expected_disc_text
+        assert view._status_label.toolTip() == expected_disc_text
+        assert view._progress_metric_label.text() == ui_strings.HARVESTER_METRIC_DISCOVERING_FMT.format(
+            current=1, total=2
+        )
+
+        # Raw status_changed must not clobber active discovery text
+        view._on_worker_status_changed("Processing task 1/2: @manuelortunder")
+        assert view._status_label.text() == expected_disc_text
+
+        # Active queue row shows pill-accent DISCOVERING and "..." progress
+        cell_widget = view._queue_table.cellWidget(0, 4)
+        assert cell_widget is not None
+        pill = cell_widget.findChild(QLabel)
+        assert pill is not None
+        assert pill.property("class") == "pill-accent"
+        assert pill.text() == ui_strings.HARVESTER_STATUS_DISCOVERING
+        assert view._queue_table.item(0, 5).text() == ui_strings.HARVESTER_DISCOVERY_PROGRESS_PLACEHOLDER
+        assert view._queue_table.item(0, 6).text() == ui_strings.HARVESTER_DISCOVERY_DETAILS
+
+        # WEB_DIRECTORY crawling during discovery keeps rail indeterminate and updates crawl metric
+        view.on_worker_progress(14, 14, "Crawling: 3 folders")
+        assert view._progress_bar.minimum() == 0
+        assert view._progress_bar.maximum() == 0
+        assert view._progress_metric_label.text() == ui_strings.HARVESTER_METRIC_CRAWL_FMT.format(
+            files=14
+        )
+
+        # Transition to downloading switches to determinate rail and RUNNING pill
+        view.on_worker_phase_changed(7, "downloading", "manuelortunder", 1, 2)
+        assert view._progress_bar.minimum() == 0
+        assert view._progress_bar.maximum() == 100
+        cell_widget_running = view._queue_table.cellWidget(0, 4)
+        assert cell_widget_running is not None
+        pill_running = cell_widget_running.findChild(QLabel)
+        assert pill_running is not None
+        assert pill_running.property("class") == "pill-accent"
+        assert pill_running.text() == ui_strings.HARVESTER_STATUS_RUNNING
+
+        # In-place row progress update preserves cellWidget identity without table rebuild
+        view.on_worker_task_progress(7, 4, 10, 1)
+        assert view._queue_table.cellWidget(0, 4) is cell_widget_running
+        assert view._queue_table.item(0, 5).text() == "4/10 · 1 failed"
+
+        # Determinate worker progress updates bar, tooltip, and mono metric
+        view.on_worker_progress(4, 10, "Downloaded: Track 4")
+        assert view._progress_bar.value() == 40
+        assert view._status_label.text() == "Downloaded: Track 4"
+        assert view._status_label.toolTip() == "Downloaded: Track 4"
+        assert view._progress_metric_label.text() == "4/10 · 40%"
+
+        # Returning to idle hides rail and strip; standalone retry_banner unhides strip
+        view.on_worker_phase_changed(0, "idle", "", 0, 2)
+        assert view._progress_bar.isHidden() is True
+        assert view._harvest_status_bar.isHidden() is True
+
+        view.on_worker_retry_banner("Retrying 1 timed-out track...", True)
+        assert view._harvest_status_bar.isHidden() is False
+        assert view._backoff_banner.isHidden() is False
+        assert view._backoff_banner.text() == "Retrying 1 timed-out track..."
+    finally:
+        view.shutdown_worker(timeout_ms=2000)
+
+
+def test_harvester_view_disk_build_shows_strip_and_shutdown_disconnects_phase_signals(
+    qapp: QApplication, memory_db: DatabaseManager, tmp_path: Path
+) -> None:
+    """start_disk_build shows status strip/rail, hides on finish, and shutdown disconnects phase/progress signals."""
+    started = threading.Event()
+    release = threading.Event()
+    audio_dir = tmp_path / "disk_src"
+    audio_dir.mkdir()
+
+    def _gated_disk_build(**kwargs: object) -> list[object]:
+        cb = kwargs.get("callbacks")
+        if isinstance(cb, HarvesterCallbacks) and cb.on_phase_changed is not None:
+            cb.on_phase_changed(0, "splitting", "disk_src", 1, 1)
+        started.set()
+        release.wait(timeout=2.0)
+        if isinstance(cb, HarvesterCallbacks) and cb.on_phase_changed is not None:
+            cb.on_phase_changed(0, "building", "late_after_shutdown", 1, 1)
+        return []
+
+    view, _repo = _build_harvester_view(memory_db, tmp_path)
+    try:
+        view._service.run_local_disk_folder.side_effect = _gated_disk_build
+        view._disk_folder_edit.setText(str(audio_dir))
+        view._disk_prefix_edit.setText("disk_src")
+
+        view.start_disk_build()
+        assert started.wait(timeout=2.0)
+        qapp.processEvents()
+
+        assert view._progress_bar.isHidden() is False
+        assert view._harvest_status_bar.isHidden() is False
+
+        thread = view._worker_thread
+        assert thread is not None
+        original_wait = thread.wait
+
+        def _release_on_wait(timeout_ms: int = -1) -> bool:
+            release.set()
+            return original_wait(timeout_ms)
+
+        with patch.object(thread, "wait", side_effect=_release_on_wait):
+            assert view.shutdown_worker(timeout_ms=2000) is True
+
+        qapp.sendPostedEvents()
+        qapp.processEvents()
+
+        # Late phase_changed signal after shutdown must not unhide strip or mutate label
+        assert view._progress_bar.isHidden() is True
+        assert view._harvest_status_bar.isHidden() is True
+        assert "late_after_shutdown" not in view._status_label.text()
+    finally:
+        release.set()
+        view.shutdown_worker(timeout_ms=2000)
+

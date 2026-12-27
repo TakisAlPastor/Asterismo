@@ -194,6 +194,8 @@ class HarvesterCallbacks:
     on_backoff: Callable[[float, str], None] | None = None
     on_catalog_entry_added: Callable[[PklzCatalogEntry], None] | None = None
     on_retry_banner: Callable[[str, bool], None] | None = None
+    on_phase_changed: Callable[[int, str, str, int, int], None] | None = None
+    on_task_progress: Callable[[int, int, int, int], None] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -622,6 +624,14 @@ class HarvesterService:
                             )
 
                     # 1. Discovery Phase
+                    if cb.on_phase_changed:
+                        cb.on_phase_changed(
+                            task.id,
+                            "discovering",
+                            task.prefix_label,
+                            task_idx,
+                            len(tasks_to_process),
+                        )
                     if cb.on_log:
                         cb.on_log(
                             f"[*] Discovering items for: {task.normalized_url}"
@@ -668,6 +678,8 @@ class HarvesterService:
                         prefix_label=effective_prefix,
                         total_items=len(discovered_items),
                     )
+                    if cb.on_task_updated:
+                        cb.on_task_updated(task.id)
 
                     candidate_keys = [item["item_key"] for item in discovered_items]
                     force_skip_fp = (
@@ -698,6 +710,14 @@ class HarvesterService:
                     downloaded_item_dirs: dict[Path, str] = {}
                     downloaded_paths_to_key: dict[Path, str] = {}
                     if items_to_download:
+                        if cb.on_phase_changed:
+                            cb.on_phase_changed(
+                                task.id,
+                                "downloading",
+                                effective_prefix,
+                                task_idx,
+                                len(tasks_to_process),
+                            )
                         dl_result = self._download_task_items(
                             task=task,
                             items=items_to_download,
@@ -708,6 +728,7 @@ class HarvesterService:
                             backoff_delay=backoff_delay,
                             cancel_event=task_cancel_event,
                             callbacks=cb,
+                            already_fingerprinted_count=len(already_fingerprinted),
                         )
                         backoff_delay = dl_result.backoff_delay
                         downloaded_item_dirs = dl_result.downloaded_item_dirs
@@ -755,6 +776,14 @@ class HarvesterService:
                         )
                         break
 
+                    if cb.on_phase_changed:
+                        cb.on_phase_changed(
+                            task.id,
+                            "splitting",
+                            effective_prefix,
+                            task_idx,
+                            len(tasks_to_process),
+                        )
                     if cb.on_status:
                         cb.on_status(
                             "Checking audio durations and splitting long tracks..."
@@ -800,6 +829,14 @@ class HarvesterService:
 
                     newly_fingerprinted: set[str] = set()
                     if split_summary.resulting_files:
+                        if cb.on_phase_changed:
+                            cb.on_phase_changed(
+                                task.id,
+                                "building",
+                                effective_prefix,
+                                task_idx,
+                                len(tasks_to_process),
+                            )
                         if cb.on_status:
                             cb.on_status(
                                 f"Compiling .pklz fingerprint database for {effective_prefix}..."
@@ -984,6 +1021,8 @@ class HarvesterService:
             )
 
         finally:
+            if cb.on_phase_changed:
+                cb.on_phase_changed(0, "idle", "", 0, len(tasks_to_process))
             self._active_js_runtimes = None
             try:
                 run_crawler.close()
@@ -1027,6 +1066,8 @@ class HarvesterService:
 
         try:
             # 1. In-Place Splitting
+            if cb.on_phase_changed:
+                cb.on_phase_changed(0, "splitting", effective_prefix, 1, 1)
             if cb.on_status:
                 cb.on_status("Checking audio durations and splitting long files...")
             split_summary = self._splitter.process_directory(
@@ -1050,6 +1091,8 @@ class HarvesterService:
                 return []
 
             # 2. .pklz Building
+            if cb.on_phase_changed:
+                cb.on_phase_changed(0, "building", effective_prefix, 1, 1)
             if cb.on_status:
                 cb.on_status(
                     f"Compiling .pklz fingerprint database for {effective_prefix}..."
@@ -1093,6 +1136,8 @@ class HarvesterService:
             return batch_results
 
         finally:
+            if cb.on_phase_changed:
+                cb.on_phase_changed(0, "idle", "", 0, 1)
             if self._injected_crawler is not None:
                 try:
                     self._injected_crawler.close()
@@ -1382,21 +1427,37 @@ class HarvesterService:
         backoff_delay: float,
         cancel_event: threading.Event,
         callbacks: HarvesterCallbacks,
+        already_fingerprinted_count: int = 0,
     ) -> _DownloadPassResult:
         """Download pending tracks via primary pass and automatic sequential deferred retry pass."""
         ytdlp = self._ytdlp_factory(
             settings.cookies_browser, resilience, callbacks.on_log
         )
         total_items = len(items)
+        task_total_items = already_fingerprinted_count + total_items
         max_workers = max(1, getattr(settings, "max_concurrent_downloads", 1))
 
         state_lock = threading.Lock()
-        completed_count = [0]
+        succeeded_count = [0]
         current_backoff = [min(_RATE_LIMIT_MAX_BACKOFF_SECONDS, backoff_delay)]
         downloaded_item_dirs: dict[Path, str] = {}
         downloaded_paths_to_key: dict[Path, str] = {}
         failed_items: dict[str, str] = {}
         deferred_items: list[dict[str, Any]] = []
+
+        def _commit_progress_locked() -> tuple[int, int, int]:
+            """Persist cumulative task progress while holding state_lock."""
+            cumulative_completed = already_fingerprinted_count + succeeded_count[0]
+            current_failed = len(failed_items)
+            processed = succeeded_count[0] + current_failed
+            if task.id is not None:
+                self._harvest_repo.update_task_progress(
+                    task.id,
+                    completed_items=cumulative_completed,
+                    skipped_items=0,
+                    failed_items=current_failed,
+                )
+            return processed, cumulative_completed, current_failed
 
         def _download_single_item(
             idx: int,
@@ -1419,10 +1480,14 @@ class HarvesterService:
                     downloaded_item_dirs[item_dir.resolve()] = item_key
                     for audio_p in existing_audio:
                         downloaded_paths_to_key[audio_p.resolve()] = item_key
-                    completed_count[0] += 1
-                    done = completed_count[0]
+                    succeeded_count[0] += 1
+                    done, cum_done, curr_failed = _commit_progress_locked()
                 if callbacks.on_progress:
                     callbacks.on_progress(done, total_items, f"Resumed: {item_title}")
+                if callbacks.on_task_progress and task.id is not None:
+                    callbacks.on_task_progress(
+                        task.id, cum_done, task_total_items, curr_failed
+                    )
                 return True
 
             rate_limit_cycles = 0
@@ -1474,11 +1539,15 @@ class HarvesterService:
                     with state_lock:
                         downloaded_item_dirs[item_dir.resolve()] = item_key
                         downloaded_paths_to_key[saved_path.resolve()] = item_key
-                        completed_count[0] += 1
-                        done = completed_count[0]
+                        succeeded_count[0] += 1
+                        done, cum_done, curr_failed = _commit_progress_locked()
                     if callbacks.on_progress:
                         callbacks.on_progress(
                             done, total_items, f"Downloaded: {item_title}"
+                        )
+                    if callbacks.on_task_progress and task.id is not None:
+                        callbacks.on_task_progress(
+                            task.id, cum_done, task_total_items, curr_failed
                         )
                     return True
 
@@ -1495,7 +1564,11 @@ class HarvesterService:
                         if rate_limit_cycles >= _RATE_LIMIT_MAX_CYCLES:
                             with state_lock:
                                 failed_items[item_key] = err_text
-                                completed_count[0] += 1
+                                _done, cum_done, curr_failed = _commit_progress_locked()
+                            if callbacks.on_task_progress and task.id is not None:
+                                callbacks.on_task_progress(
+                                    task.id, cum_done, task_total_items, curr_failed
+                                )
                             if callbacks.on_log:
                                 callbacks.on_log(
                                     f"  ! Rate-limit retries exhausted for '{item_title}': {exc}"
@@ -1563,7 +1636,11 @@ class HarvesterService:
                             continue
                         with state_lock:
                             failed_items[item_key] = err_text
-                            completed_count[0] += 1
+                            _done, cum_done, curr_failed = _commit_progress_locked()
+                        if callbacks.on_task_progress and task.id is not None:
+                            callbacks.on_task_progress(
+                                task.id, cum_done, task_total_items, curr_failed
+                            )
                         if callbacks.on_log:
                             callbacks.on_log(
                                 f"  ! Failed downloading '{item_title}' (403): {exc}"
@@ -1586,7 +1663,11 @@ class HarvesterService:
                         )
                     with state_lock:
                         failed_items[item_key] = err_text
-                        completed_count[0] += 1
+                        _done, cum_done, curr_failed = _commit_progress_locked()
+                    if callbacks.on_task_progress and task.id is not None:
+                        callbacks.on_task_progress(
+                            task.id, cum_done, task_total_items, curr_failed
+                        )
                     return False
 
             return False
