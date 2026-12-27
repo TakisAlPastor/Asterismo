@@ -344,16 +344,18 @@ class CatalogRepository:
         """
         self._db.execute(sql, (catalog_id, payload))
 
-    def get_track_cache(self, file_path: Path) -> tuple[int, list[str]] | None:
+    def get_track_cache(
+        self, file_path: Path, *, resolve_path: bool = True
+    ) -> tuple[int, list[str]] | None:
         """Fetch (file_size_bytes, track_names) from SQLite cache for file_path, or None."""
-        resolved_path = str(file_path.resolve())
+        lookup_path = str(file_path.resolve()) if resolve_path else str(file_path)
         sql = """
         SELECT c.file_size_bytes, t.track_names_json
         FROM pklz_catalog c
         INNER JOIN pklz_track_cache t ON t.catalog_id = c.id
         WHERE c.file_path = ?;
         """
-        row = self._db.query_one(sql, (resolved_path,))
+        row = self._db.query_one(sql, (lookup_path,))
         if row is None:
             return None
         try:

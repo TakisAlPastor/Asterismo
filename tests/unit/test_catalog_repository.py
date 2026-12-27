@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import sqlite3
+import pytest
 
 from src.core.config.models import LibrarySourceRecord, LibrarySourceType
 from src.core.database.catalog_repository import CatalogRepository
@@ -186,3 +187,39 @@ def test_catalog_repository_sql_injection_prevented(
     )
     assert entry.prefix_label == malicious_prefix
     assert repo.get_by_path(malicious_path) is not None
+
+
+def test_catalog_repository_get_track_cache_without_resolve_performs_zero_disk_io(
+    memory_db: DatabaseManager,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """get_track_cache(file_path, resolve_path=False) queries SQLite without calling Path.resolve/is_file/stat."""
+    repo = CatalogRepository(memory_db)
+    pklz_file = tmp_path / "offline_pack-1.pklz"
+    entry = repo.upsert_entry(
+        file_path=pklz_file,
+        prefix_label="offline_pack",
+        batch_index=1,
+        track_count=2,
+        total_hashes=200,
+        file_size_bytes=8192,
+        sha256_hash="sha_offline",
+    )
+    repo.upsert_track_cache(entry.id, ["Track One.mp3", "Track Two.flac"])
+
+    stored_path = entry.file_path
+
+    def _forbid(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("Disk I/O syscall forbidden when resolve_path=False")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "resolve", _forbid)
+        mp.setattr(Path, "is_file", _forbid)
+        mp.setattr(Path, "stat", _forbid)
+        cached = repo.get_track_cache(stored_path, resolve_path=False)
+        missing = repo.get_track_cache(Path("/nonexistent/missing.pklz"), resolve_path=False)
+
+    assert cached == (8192, ["Track One.mp3", "Track Two.flac"])
+    assert missing is None
+

@@ -1126,3 +1126,49 @@ def test_catalog_service_inherits_builder_coordinator_and_forwards_cancel_event_
     with pytest.raises(CatalogServiceCancelledError):
         cancel_service.add_pklz_files([cancel_file], cancel_event=cancel_ev)
     assert received_events == [cancel_ev]
+
+
+def test_get_cached_database_track_names_offline_skip_disk_check_performs_zero_io(
+    memory_db: DatabaseManager,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """get_cached_database_track_names(..., allow_offline=True, skip_disk_check=True) avoids all disk syscalls."""
+    repo = CatalogRepository(memory_db)
+    mock_builder = MagicMock(spec=FingerprintBuilderService)
+    service = CatalogService(catalog_repo=repo, builder=mock_builder)
+
+    pklz_file = tmp_path / "disconnected" / "archive-1.pklz"
+    entry = repo.upsert_entry(
+        file_path=pklz_file,
+        prefix_label="archive",
+        batch_index=1,
+        track_count=2,
+        total_hashes=150,
+        file_size_bytes=4096,
+        sha256_hash="sha_offline_svc",
+    )
+    repo.upsert_track_cache(entry.id, ["C:\\rips\\Unknown 1986.mp3", "/home/user/Demo.flac"])
+    stored_path = entry.file_path
+
+    def _forbid(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("Disk I/O syscall forbidden when skip_disk_check=True")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "resolve", _forbid)
+        mp.setattr(Path, "is_file", _forbid)
+        mp.setattr(Path, "stat", _forbid)
+        tracks = service.get_cached_database_track_names(
+            stored_path,
+            allow_offline=True,
+            skip_disk_check=True,
+        )
+        missing = service.get_cached_database_track_names(
+            Path("/missing/nowhere.pklz"),
+            allow_offline=True,
+            skip_disk_check=True,
+        )
+
+    assert tracks == ["C:\\rips\\Unknown 1986.mp3", "/home/user/Demo.flac"]
+    assert missing is None
+
