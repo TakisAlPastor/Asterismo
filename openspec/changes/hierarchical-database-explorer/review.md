@@ -1,0 +1,25 @@
+# Goldfish Review
+
+## Findings
+
+### Blocker
+- **Main-thread disk I/O violates offline inspection contract** (`openspec/changes/hierarchical-database-explorer/specs/hierarchical-database-explorer/spec.md:56`, `src/ui/views/database_catalog_view.py:669-671`, `src/ui/views/database_catalog_view.py:769-775`, `src/core/fingerprinter/catalog_service.py:657-677`, `src/core/database/catalog_repository.py:347-356`): `_on_tree_selection_changed()` invoked `get_cached_database_track_names(allow_offline=True)` and `_can_copy_to_builtin()`, both of which performed `Path.resolve()`, `is_file()`, and `stat()` on the Qt main thread.
+- **`QStringListModel` cannot store `ToolTipRole` for raw track paths** (`openspec/changes/hierarchical-database-explorer/design.md:76`, `openspec/changes/hierarchical-database-explorer/specs/hierarchical-database-explorer/spec.md:64`): `QStringListModel` ignores `ToolTipRole`, preventing raw path tooltips on cleaned track names.
+- **Per-root Inspector `Sync` action lacked backing `CatalogSyncMode` and Inspector mutation buttons were not gated** (`openspec/changes/hierarchical-database-explorer/specs/hierarchical-database-explorer/spec.md:69`, `openspec/changes/hierarchical-database-explorer/design.md:77`, `src/ui/workers/catalog_worker.py:23-29`, `src/ui/views/database_catalog_view.py:1214-1218`): Reusing `LINK_FOLDER` would fail on offline roots and overwrite nested-root semantics; Inspector mutation buttons also needed gating in `_set_mutation_controls_enabled()`.
+
+### Major
+- **`_open_directory` mutated disk via `mkdir()` and `STANDALONE_ROOT` (`path=None`) was unspecified** (`openspec/changes/hierarchical-database-explorer/proposal.md:25`, `src/ui/views/database_catalog_view.py:806-815`): Creating directories on reveal/open contradicted the no-filesystem-mutation non-goal, and `Standalone Files` behavior in Folder Inspector and Scanner context menu was undefined.
+- **`os.path.normpath` fails on Windows paths on POSIX runners and drive roots have empty `.name`** (`openspec/changes/hierarchical-database-explorer/design.md:34,38`): Required `ntpath`/`PureWindowsPath` vs `posixpath`/`PurePosixPath`, strict `len(entry_parts) > len(root_parts)`, and `str(source_path)` fallback.
+- **`_on_availability_probed`, `Delete` shortcut, and `_on_tree_context_menu` assumed flat archive-only top-level items** (`src/ui/views/database_catalog_view.py:227-229,778-825,1056-1090`): Needed full tree re-render on availability probe and typed `UserRole` metadata so `Delete` is a no-op on folders.
+- **`SortableTreeWidgetItem.__lt__` would invert folders-before-files on descending sort** (`openspec/changes/hierarchical-database-explorer/design.md:47`): Needed `header().sortIndicatorOrder()` awareness when comparing different node kinds.
+- **Underspecified initial `_user_db_check_states` seeding, folder-name filter matching, and overlapping-root chip filter semantics** (`src/ui/views/scanner_view.py:199,1514-1520`, `openspec/changes/hierarchical-database-explorer/design.md:58,72`): Needed eager seeding for online entries before filtering, descendant retention on folder-name match, and deepest-source-wins chip filtering.
+
+### Nit
+- **Inactive `source-chip-builtin` QSS collided with `active="true"` chip styling** (`src/ui/theme.py:303-307`, `openspec/changes/hierarchical-database-explorer/design.md:72`): Needed neutral inactive styling and a separate clickable label button isolated from `open_source_btn`/`unlink_source_btn`.
+- **Transient SHA-256 `"Copied!"` timer lifecycle** (`openspec/changes/hierarchical-database-explorer/design.md:76`, `src/ui/views/database_catalog_view.py:1224-1237`): Needed parenting to `self` and explicit `.stop()` during `request_cancel()` / `shutdown_worker()`.
+
+## Decisions & Applied Updates
+
+- **All 3 Blockers — Fixed**: Updated `design.md` and `specs/hierarchical-database-explorer/spec.md` with zero-disk-I/O offline cache lookup (`resolve_path=False` / `skip_disk_check=not is_available`) + lexical `_can_copy_to_builtin()`, a custom `QAbstractListModel` serving `(clean_name, raw_path)` for `DisplayRole`/`ToolTipRole`, delegation of root Inspector `Sync` to `start_sync_all()` (`SYNC_ALL`), and gating all Inspector mutation buttons in `_set_mutation_controls_enabled()`.
+- **All 5 Majors — Fixed**: Updated `design.md` and `specs/hierarchical-database-explorer/spec.md` to remove `mkdir()` from `_open_directory()`, disable `Open`/`Reveal` on offline/virtual nodes, define `STANDALONE_ROOT` Inspector and Scanner context-menu behavior, use `PureWindowsPath`/`PurePosixPath` with strict descendant check and empty `.name` fallback, re-render via `_apply_filter()` on `_on_availability_probed()` with typed `UserRole` metadata for `Delete`/context menu, inspect `sortIndicatorOrder()` in `SortableTreeWidgetItem.__lt__`, and specify `_user_db_check_states` seeding, folder-name descendant retention, and deepest-source-wins chip filtering.
+- **Both Nits — Fixed**: Updated `design.md` to use neutral styling for inactive `source-chip-builtin` with an isolated clickable label button, and to parent/stop the transient SHA-256 feedback `QTimer` during shutdown.
