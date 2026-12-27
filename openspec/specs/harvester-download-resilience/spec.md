@@ -1,10 +1,10 @@
-# Spec Delta
+# harvester-download-resilience Specification
 
 ## Purpose
 
 Defines resilient media and direct web directory downloads in Media Harvester with explicit retry and timeout controls, cooperative cancellation, automatic deferred batch recovery, accurate partial-task persistence, non-overwriting `.pklz` retries, resumable staging, and dedicated recovery and settings UX across Windows, Linux, and macOS.
 
-## ADDED Requirements
+## Requirements
 
 ### Requirement: Resilient Media Downloader Network Configuration and Cooperative Retries
 The media harvester downloader SHALL configure explicit socket timeouts, HTTP/fragment/extractor/file-access retry budgets, partial-file continuation, optional IPv4 binding, cooperative inter-request pacing, secret-redacted retry diagnostics, and cooperative cancellation across both Stop and Skip signals.
