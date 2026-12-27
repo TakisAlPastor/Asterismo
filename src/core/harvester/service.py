@@ -52,10 +52,12 @@ from src.core.harvester.audio_splitter import (
     AudioSplitterService,
 )
 from src.core.harvester.url_utils import (
+    canonicalize_youtube_channel_videos_url,
     classify_url,
     generate_item_key,
     normalize_url,
     slugify_title,
+    youtube_channel_root_url,
 )
 from src.core.harvester.web_crawler import (
     WebCrawlerCancelledError,
@@ -81,6 +83,14 @@ _ITEM_HASH_PREFIX_LEN: int = 16
 _PAUSE_POLL_INTERVAL_SECONDS: float = 0.2
 _ERROR_MESSAGE_MAX_CHARS: int = 300
 _STAGING_TASK_PREFIX: str = ".staging_task_"
+_FLATTEN_DEFAULT_MAX_DEPTH: int = 5
+_CONTAINER_ENTRY_TYPES: frozenset[str] = frozenset({"playlist", "multi_video"})
+_STUB_ENTRY_TYPES: frozenset[str] = frozenset({"url", "url_transparent"})
+_YOUTUBE_TAB_IE_KEY: str = "YoutubeTab"
+_MISSING_VIDEOS_TAB_REGEX: re.Pattern[str] = re.compile(
+    r"does not have a videos tab",
+    re.IGNORECASE,
+)
 
 _EMBEDDED_URL_REGEX: re.Pattern[str] = re.compile(r"https?://\S+", re.IGNORECASE)
 _RATE_LIMIT_REGEX: re.Pattern[str] = re.compile(
@@ -387,12 +397,26 @@ class HarvesterService:
         """Normalize, deduplicate, and enqueue links into the harvest queue."""
         added_tasks: list[HarvestTask] = []
         current_queue = self._harvest_repo.list_tasks()
+        existing_normalized = {task.normalized_url for task in current_queue}
+        existing_canonical = {
+            canonicalize_youtube_channel_videos_url(task.normalized_url)
+            for task in current_queue
+        }
         remaining_capacity = max(0, MAX_QUEUE_LINKS - len(current_queue))
         tokens = self._parse_link_tokens(raw_inputs)
 
         for raw_url in tokens[:remaining_capacity]:
             norm_url = normalize_url(raw_url)
             if not norm_url:
+                continue
+
+            legacy_root = youtube_channel_root_url(norm_url)
+            if (
+                norm_url in existing_normalized
+                or norm_url in existing_canonical
+                or (legacy_root is not None and legacy_root in existing_normalized)
+            ):
+                logger.debug("Skipped duplicate URL: %s", norm_url)
                 continue
 
             source_type = classify_url(norm_url)
@@ -407,6 +431,8 @@ class HarvesterService:
                     title=prefix,
                 )
                 added_tasks.append(task)
+                existing_normalized.add(norm_url)
+                existing_canonical.add(norm_url)
             except DuplicateHarvestTaskError:
                 logger.debug("Skipped duplicate URL: %s", norm_url)
                 continue
@@ -1113,27 +1139,42 @@ class HarvesterService:
             self._harvest_repo.upsert_items_batch(upsert_specs)
             return items, prefix
 
-        # YtDlp Discovery with transient-timeout retries and unsupported-URL fallback only
+        # YtDlp Discovery with legacy /videos resolution, missing-videos-tab fallback,
+        # transient-timeout retries, and unsupported-URL fallback
         ytdlp = self._ytdlp_factory(settings.cookies_browser, resilience, cb.on_log)
         max_attempts = resilience.max_retries + 1
         info: dict[str, Any] | None = None
+        discovery_url = canonicalize_youtube_channel_videos_url(task.normalized_url)
+        did_tab_fallback = False
+        attempt = 0
 
-        for attempt in range(max_attempts):
+        while attempt < max_attempts:
             try:
                 info = ytdlp.extract_info(
-                    task.normalized_url, cancel_event=cancel_event
+                    discovery_url, cancel_event=cancel_event
                 )
                 break
             except YtDlpCancelledError:
                 raise
             except YtDlpError as exc:
+                if not did_tab_fallback and _MISSING_VIDEOS_TAB_REGEX.search(str(exc)):
+                    root_url = youtube_channel_root_url(discovery_url)
+                    if root_url and root_url != discovery_url:
+                        did_tab_fallback = True
+                        discovery_url = root_url
+                        if cb.on_log:
+                            cb.on_log(
+                                f"[*] Channel has no /videos tab; retrying root URL: {root_url}"
+                            )
+                        continue
+
                 if is_unsupported_url_error(exc):
                     logger.debug(
                         "yt-dlp unsupported URL on %s, trying web crawler fallback",
-                        task.normalized_url,
+                        discovery_url,
                     )
                     crawl_results = crawler.crawl(
-                        start_url=task.normalized_url, cancel_event=cancel_event
+                        start_url=discovery_url, cancel_event=cancel_event
                     )
                     if crawl_results:
                         fallback_specs: list[HarvestItemUpsertSpec] = []
@@ -1176,6 +1217,7 @@ class HarvesterService:
                         )
                     if self._cooperative_sleep(delay, cancel_event):
                         raise YtDlpCancelledError("Discovery retry cancelled.")
+                    attempt += 1
                     continue
                 raise
 
@@ -1186,14 +1228,10 @@ class HarvesterService:
         if raw_title:
             prefix = slugify_title(raw_title)
 
-        raw_entries = info.get("entries")
-        entries = raw_entries if isinstance(raw_entries, list) else [info]
+        entries = self._flatten_ytdlp_entries(info)
         ytdlp_specs: list[HarvestItemUpsertSpec] = []
 
         for entry in entries:
-            if not isinstance(entry, dict):
-                continue
-
             entry_id = str(entry.get("id") or "")
             if not entry_id:
                 continue
@@ -1229,6 +1267,68 @@ class HarvesterService:
 
         self._harvest_repo.upsert_items_batch(ytdlp_specs)
         return items, prefix
+
+    @staticmethod
+    def _flatten_ytdlp_entries(
+        info: dict[str, Any],
+        *,
+        max_depth: int = _FLATTEN_DEFAULT_MAX_DEPTH,
+    ) -> list[dict[str, Any]]:
+        """Recursively flatten nested yt-dlp playlists into deduplicated leaf entries.
+
+        Guards against cyclic playlist references and excessive nesting depth,
+        skips unresolved YouTube channel-tab stubs, and preserves discovery order.
+        """
+        leaf_entries: list[dict[str, Any]] = []
+        seen_keys: set[str] = set()
+        visited_urls: set[str] = set()
+
+        def _visit_url(entry: dict[str, Any]) -> str | None:
+            raw = entry.get("webpage_url") or entry.get("original_url") or entry.get("url")
+            if isinstance(raw, str):
+                cleaned = raw.strip()
+                if cleaned:
+                    return cleaned
+            return None
+
+        def _walk(node: dict[str, Any], depth: int) -> None:
+            node_type = str(node.get("_type") or "").lower()
+            nested_entries = node.get("entries")
+            is_container = (
+                node_type in _CONTAINER_ENTRY_TYPES
+                or isinstance(nested_entries, (list, tuple))
+            )
+
+            if is_container:
+                if depth >= max_depth:
+                    return
+                container_url = _visit_url(node)
+                if container_url:
+                    if container_url in visited_urls:
+                        return
+                    visited_urls.add(container_url)
+                if isinstance(nested_entries, (list, tuple)):
+                    for child in nested_entries:
+                        if isinstance(child, dict):
+                            _walk(child, depth + 1)
+                return
+
+            ie_key = str(node.get("ie_key") or "")
+            if node_type in _STUB_ENTRY_TYPES and ie_key == _YOUTUBE_TAB_IE_KEY:
+                return
+
+            entry_id = str(node.get("id") or "").strip()
+            if not entry_id:
+                return
+
+            item_key = generate_item_key(HarvestSourceType.YTDLP_URL, entry_id)
+            if item_key in seen_keys:
+                return
+            seen_keys.add(item_key)
+            leaf_entries.append(node)
+
+        _walk(info, 0)
+        return leaf_entries
 
     def _download_task_items(
         self,

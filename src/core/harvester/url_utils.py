@@ -14,11 +14,31 @@ from src.core.config.constants import (
 )
 from src.core.config.models import HarvestSourceType
 
+_YOUTUBE_STANDARD_HOSTS: frozenset[str] = frozenset(
+    {"youtube.com", "m.youtube.com"})
 _YOUTUBE_DOMAINS: frozenset[str] = frozenset(
     {"youtube.com", "m.youtube.com", "youtu.be", "music.youtube.com"})
+_YOUTUBE_BARE_CHANNEL_REGEX: re.Pattern[str] = re.compile(
+    r"^(/(?:@[^/?#]+|channel/UC[\w-]+|c/[^/?#]+|user/[^/?#]+))/?$"
+)
+_YOUTUBE_EXPLICIT_TAB_TRAILING_SLASH_REGEX: re.Pattern[str] = re.compile(
+    r"^(/(?:@[^/?#]+|channel/UC[\w-]+|c/[^/?#]+|user/[^/?#]+)"
+    r"/(?:videos|shorts|streams|live|playlists|releases|podcasts|featured))/+$",
+    re.IGNORECASE,
+)
+_YOUTUBE_CHANNEL_ROOT_OR_VIDEOS_REGEX: re.Pattern[str] = re.compile(
+    r"^(/(?:@[^/?#]+|channel/UC[\w-]+|c/[^/?#]+|user/[^/?#]+))(?:/videos)?/?$",
+    re.IGNORECASE,
+)
 _SLUG_INVALID_CHARS_REGEX: re.Pattern[str] = re.compile(
     r"[^\w\s-]", re.UNICODE)
 _SLUG_WHITESPACE_REGEX: re.Pattern[str] = re.compile(r"[-\s]+")
+
+
+def _strip_www(netloc: str) -> str:
+    """Return lowercase netloc without a leading 'www.' prefix."""
+    lowered = netloc.lower()
+    return lowered[4:] if lowered.startswith("www.") else lowered
 
 
 def clean_tracking_params(url: str) -> str:
@@ -49,11 +69,12 @@ def normalize_url(raw_url: str) -> str:
     """Normalize input URL for canonical deduplication and consistent crawler/yt-dlp handling.
 
     - Strips whitespace.
-    - Expands bare '@channel' to 'https://www.youtube.com/@channel'.
+    - Expands bare '@channel' to 'https://www.youtube.com/@channel/videos'.
     - Canonicalizes scheme to https if missing.
     - Normalizes youtu.be/<id> to https://www.youtube.com/watch?v=<id>.
     - Strips tracking parameters (utm_*, si, fbclid, etc.).
-    - Collapses youtube channel '/videos' tab to bare channel page.
+    - Canonicalizes bare standard YouTube channels to their '/videos' tab while
+      preserving explicit tabs (stripping any trailing slash).
     """
     url = raw_url.strip()
     if not url:
@@ -82,7 +103,7 @@ def normalize_url(raw_url: str) -> str:
         netloc = netloc[:-4]
 
     # Normalize youtu.be shortlinks
-    clean_host = netloc[4:] if netloc.startswith("www.") else netloc
+    clean_host = _strip_www(netloc)
     if clean_host == "youtu.be" and path.strip("/"):
         video_id = path.strip("/")
         netloc = "www.youtube.com"
@@ -90,25 +111,69 @@ def normalize_url(raw_url: str) -> str:
         query_pairs = parse_qsl(query)
         query = urlencode([("v", video_id)] + [(k, v)
                           for k, v in query_pairs if k != "v"])
+        clean_host = "youtube.com"
 
     # Lowercase YouTube handles: /@Handle -> /@handle
-    if "youtube.com" in clean_host:
+    if clean_host in _YOUTUBE_DOMAINS:
         path = re.sub(r"^/@[^/?#]+", lambda m: m.group(0).lower(), path)
 
-    # Canonicalize YouTube channels: /@handle/videos -> /@handle
-    if "youtube.com" in clean_host:
-        channel_videos_match = re.match(
-            r"^(/(?:@[^/?#]+|channel/UC[\w-]+|c/[^/?#]+|user/[^/?#]+))/videos/?$",
-            path,
-        )
-        if channel_videos_match:
-            path = channel_videos_match.group(1)
+    # Canonicalize bare standard YouTube channels to /videos and strip trailing slash on explicit tabs
+    if clean_host in _YOUTUBE_STANDARD_HOSTS:
+        bare_match = _YOUTUBE_BARE_CHANNEL_REGEX.match(path)
+        if bare_match:
+            path = f"{bare_match.group(1)}/videos"
+        else:
+            tab_match = _YOUTUBE_EXPLICIT_TAB_TRAILING_SLASH_REGEX.match(path)
+            if tab_match:
+                path = tab_match.group(1)
 
     # Normalize empty path
     if not path:
         path = "/"
 
     return urlunsplit((scheme, netloc, path, query, ""))
+
+
+def canonicalize_youtube_channel_videos_url(url: str) -> str:
+    """Resolve a bare standard YouTube channel URL to its canonical '/videos' tab URL.
+
+    Explicit channel tabs (e.g., '/shorts', '/streams'), 'music.youtube.com',
+    and non-YouTube URLs are returned unchanged.
+    """
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return url
+
+    if _strip_www(parts.netloc) not in _YOUTUBE_STANDARD_HOSTS:
+        return url
+
+    bare_match = _YOUTUBE_BARE_CHANNEL_REGEX.match(parts.path)
+    if not bare_match:
+        return url
+
+    return urlunsplit(parts._replace(path=f"{bare_match.group(1)}/videos"))
+
+
+def youtube_channel_root_url(url: str) -> str | None:
+    """Return the bare channel root URL for a standard YouTube channel or '/videos' URL.
+
+    Returns None for explicit non-videos tabs (e.g., '/shorts'), watch URLs,
+    'music.youtube.com', and non-YouTube domains.
+    """
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return None
+
+    if _strip_www(parts.netloc) not in _YOUTUBE_STANDARD_HOSTS:
+        return None
+
+    root_match = _YOUTUBE_CHANNEL_ROOT_OR_VIDEOS_REGEX.match(parts.path)
+    if not root_match:
+        return None
+
+    return urlunsplit(parts._replace(path=root_match.group(1)))
 
 
 def classify_url(url: str) -> HarvestSourceType:
@@ -122,13 +187,15 @@ def classify_url(url: str) -> HarvestSourceType:
     path_lower = parts.path.lower()
     ext = posixpath.splitext(path_lower)[1]
 
-    if ext in SUPPORTED_AUDIO_EXTENSIONS or path_lower.endswith("/"):
+    if ext in SUPPORTED_AUDIO_EXTENSIONS:
         return HarvestSourceType.WEB_DIRECTORY
 
-    host = parts.netloc.lower()
-    host_no_www = host[4:] if host.startswith("www.") else host
+    host_no_www = _strip_www(parts.netloc)
     if host_no_www in _YOUTUBE_DOMAINS:
         return HarvestSourceType.YTDLP_URL
+
+    if path_lower.endswith("/"):
+        return HarvestSourceType.WEB_DIRECTORY
 
     return HarvestSourceType.YTDLP_URL
 
