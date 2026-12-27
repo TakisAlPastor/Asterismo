@@ -1960,11 +1960,12 @@ def test_run_queue_caches_detected_js_runtimes_for_default_factory_and_clears_af
     )
     task = service.add_links(["https://www.youtube.com/watch?v=jsTest1"])[0]
 
+    node_path = tmp_path / "node"
     detected_probe = JsRuntimeProbeResult(
         detected=DetectedJsRuntime(
             runtime_key="node",
             display_name="Node.js",
-            path=Path("/usr/bin/node"),
+            path=node_path,
             version="22.14.0",
         )
     )
@@ -2011,7 +2012,7 @@ def test_run_queue_caches_detected_js_runtimes_for_default_factory_and_clears_af
     assert mock_detect.call_count == 1
     assert len(created_adapters) >= 1
     assert all(
-        call["js_runtimes"] == {"node": {"path": "/usr/bin/node"}}
+        call["js_runtimes"] == {"node": {"path": str(node_path)}}
         for call in created_adapters
     )
     # Active js_runtimes cache must be cleared once run_queue() finishes
