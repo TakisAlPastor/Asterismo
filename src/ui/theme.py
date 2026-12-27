@@ -36,6 +36,7 @@ INPUT_BORDER_RADIUS: int = 6
 PILL_BORDER_RADIUS: int = 4
 PILL_PADDING_V: int = 2
 PILL_PADDING_H: int = 8
+TREE_INDENTATION_PX: int = 14
 
 FONT_SIZE_SMALL: int = 11
 FONT_SIZE_BODY: int = 13
@@ -301,9 +302,37 @@ def build_stylesheet(theme: ThemeMode) -> str:
     }}
 
     QFrame[class="source-chip-builtin"] {{
-        background-color: {pal.accent_subtle};
+        background-color: {pal.bg_surface_alt};
         border: 1px solid {pal.border};
         border-radius: {BUTTON_BORDER_RADIUS}px;
+    }}
+
+    QFrame[class="source-chip"][active="true"],
+    QFrame[class="source-chip-builtin"][active="true"] {{
+        background-color: {pal.accent_subtle};
+        border: 1px solid {pal.border_focus};
+    }}
+
+    QPushButton[class="chip-label-btn"] {{
+        background-color: transparent;
+        border: none;
+        border-radius: 4px;
+        padding: 2px 4px;
+        min-height: 16px;
+        font-size: 12px;
+        font-weight: 500;
+        color: {pal.text_primary};
+        text-align: left;
+    }}
+
+    QPushButton[class="chip-label-btn"]:hover {{
+        background-color: {pal.border};
+        color: {pal.text_primary};
+    }}
+
+    QPushButton[class="chip-label-btn"]:disabled {{
+        background-color: transparent;
+        color: {pal.text_muted};
     }}
 
     QPushButton[class="chip-btn"] {{
@@ -397,6 +426,27 @@ def build_stylesheet(theme: ThemeMode) -> str:
         font-size: {FONT_SIZE_SMALL}px;
         font-weight: 500;
         color: {pal.text_secondary};
+    }}
+
+    QLabel[class="meta-key"] {{
+        font-size: {FONT_SIZE_SMALL}px;
+        font-weight: 600;
+        color: {pal.text_muted};
+        text-transform: uppercase;
+        letter-spacing: 0.4px;
+    }}
+
+    QLabel[class="meta-value"] {{
+        font-family: {MONO_FONT_STACK};
+        font-size: 12px;
+        color: {pal.text_primary};
+    }}
+
+    QLabel[class="inspector-metric-value"] {{
+        font-family: {MONO_FONT_STACK};
+        font-size: 15px;
+        font-weight: 700;
+        color: {pal.text_primary};
     }}
 
     /* Semantic Status Pills */
@@ -640,7 +690,7 @@ def build_stylesheet(theme: ThemeMode) -> str:
     }}
 
     /* Tables, Trees & Lists */
-    QTableWidget, QTreeWidget, QListWidget {{
+    QTableWidget, QTreeWidget, QListWidget, QListView {{
         background-color: {pal.bg_surface};
         alternate-background-color: {pal.bg_main};
         color: {pal.text_primary};
@@ -650,14 +700,33 @@ def build_stylesheet(theme: ThemeMode) -> str:
         outline: none;
     }}
 
-    QTableWidget::item, QTreeWidget::item, QListWidget::item {{
-        padding: 6px 10px;
+    QTableWidget::item, QTreeWidget::item, QListWidget::item, QListView::item {{
+        padding: 5px 8px;
         border-bottom: 1px solid {pal.border_subtle};
     }}
 
-    QTableWidget::item:selected, QTreeWidget::item:selected, QListWidget::item:selected {{
+    QTreeWidget::item:hover, QListWidget::item:hover, QListView::item:hover {{
+        background-color: {pal.bg_surface_alt};
+    }}
+
+    QTableWidget::item:selected,
+    QTreeWidget::item:selected,
+    QListWidget::item:selected,
+    QListView::item:selected {{
         background-color: {pal.accent_subtle};
         color: {pal.text_primary};
+    }}
+
+    QTreeWidget::branch {{
+        background-color: transparent;
+    }}
+
+    QTreeWidget::branch:hover {{
+        background-color: {pal.bg_surface_alt};
+    }}
+
+    QTreeWidget::branch:selected {{
+        background-color: {pal.accent_subtle};
     }}
 
     QHeaderView::section {{
