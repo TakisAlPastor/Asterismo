@@ -64,7 +64,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     """Build the CLI argument parser for ``scripts/fetch_binaries.py``."""
     parser = argparse.ArgumentParser(
         prog="fetch_binaries.py",
-        description="Provision and verify pinned external binaries (ffmpeg, ffprobe, fpcalc).",
+        description="Provision and verify pinned external binaries (ffmpeg, ffprobe, fpcalc, deno).",
     )
     parser.add_argument(
         "--platform",
@@ -113,7 +113,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Provisioned {platform_key} binaries in {args.bin_dir}: {names}")
         if args.verify:
             print(
-                "Verification passed: ffmpeg (with rubberband), ffprobe, and fpcalc are operational."
+                "Verification passed: ffmpeg (with rubberband), ffprobe, fpcalc, and deno are operational."
             )
         return 0
     except (

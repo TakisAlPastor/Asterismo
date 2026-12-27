@@ -44,7 +44,8 @@ class TestRepositoryManifestAndValidation:
         win_cfg = fb.load_and_validate_manifest(REAL_MANIFEST_PATH, "win-x64")
         linux_cfg = fb.load_and_validate_manifest(REAL_MANIFEST_PATH, "linux-x64")
         for cfg in (win_cfg, linux_cfg):
-            assert len(cfg["archives"]) >= 2
+            assert len(cfg["archives"]) >= 3
+            assert any(a["name"] == "deno" for a in cfg["archives"])
             for archive in cfg["archives"]:
                 assert archive["url"].startswith("https://")
                 assert len(archive["sha256"]) == 64
@@ -71,6 +72,7 @@ class TestScriptProvisioningFlows:
     ) -> None:
         ffmpeg_zip = tmp_path / "ffmpeg.zip"
         fpcalc_zip = tmp_path / "fpcalc.zip"
+        deno_zip = tmp_path / "deno.zip"
         ffmpeg_sha = _write_zip(
             ffmpeg_zip,
             {
@@ -83,14 +85,24 @@ class TestScriptProvisioningFlows:
             fpcalc_zip,
             {"chromaprint-fpcalc-1.6.2-windows-x86_64/fpcalc.exe": b"WIN-FPCALC"},
         )
+        deno_sha = _write_zip(deno_zip, {"deno.exe": b"WIN-DENO"})
         manifest_path = write_manifest(
             tmp_path / "binaries.json",
-            build_schema_v1_manifest(win_ffmpeg_sha=ffmpeg_sha, win_fpcalc_sha=fpcalc_sha),
+            build_schema_v1_manifest(
+                win_ffmpeg_sha=ffmpeg_sha,
+                win_fpcalc_sha=fpcalc_sha,
+                win_deno_sha=deno_sha,
+            ),
         )
         bin_dir = tmp_path / "bin"
 
         def fake_download(url: str, dest: Path) -> None:
-            src = ffmpeg_zip if "ffmpeg" in url else fpcalc_zip
+            if "ffmpeg" in url:
+                src = ffmpeg_zip
+            elif "fpcalc" in url:
+                src = fpcalc_zip
+            else:
+                src = deno_zip
             dest.write_bytes(src.read_bytes())
 
         installed = fb.provision_binaries(
@@ -100,10 +112,16 @@ class TestScriptProvisioningFlows:
             downloader=fake_download,
         )
 
-        assert sorted(p.name for p in installed) == ["ffmpeg.exe", "ffprobe.exe", "fpcalc.exe"]
+        assert sorted(p.name for p in installed) == [
+            "deno.exe",
+            "ffmpeg.exe",
+            "ffprobe.exe",
+            "fpcalc.exe",
+        ]
         assert (bin_dir / "ffmpeg.exe").read_bytes() == b"WIN-FFMPEG"
         assert (bin_dir / "ffprobe.exe").read_bytes() == b"WIN-FFPROBE"
         assert (bin_dir / "fpcalc.exe").read_bytes() == b"WIN-FPCALC"
+        assert (bin_dir / "deno.exe").read_bytes() == b"WIN-DENO"
         assert not (bin_dir / "README.txt").exists()
         assert not (bin_dir / ".staging").exists()
         assert not (tmp_path / "THIRD_PARTY_LICENSES.txt").exists()
@@ -113,6 +131,7 @@ class TestScriptProvisioningFlows:
     ) -> None:
         ffmpeg_tar = tmp_path / "ffmpeg.tar.xz"
         fpcalc_tar = tmp_path / "fpcalc.tar.gz"
+        deno_zip = tmp_path / "deno.zip"
         ffmpeg_sha = _write_tar(
             ffmpeg_tar,
             {
@@ -126,14 +145,24 @@ class TestScriptProvisioningFlows:
             {"chromaprint-fpcalc-1.6.2-linux-x86_64/fpcalc": b"#!/bin/sh\necho fpcalc\n"},
             mode="w:gz",
         )
+        deno_sha = _write_zip(deno_zip, {"deno": b"#!/bin/sh\necho deno\n"})
         manifest_path = write_manifest(
             tmp_path / "binaries.json",
-            build_schema_v1_manifest(linux_ffmpeg_sha=ffmpeg_sha, linux_fpcalc_sha=fpcalc_sha),
+            build_schema_v1_manifest(
+                linux_ffmpeg_sha=ffmpeg_sha,
+                linux_fpcalc_sha=fpcalc_sha,
+                linux_deno_sha=deno_sha,
+            ),
         )
         bin_dir = tmp_path / "bin"
 
         def fake_download(url: str, dest: Path) -> None:
-            src = ffmpeg_tar if "ffmpeg" in url else fpcalc_tar
+            if "ffmpeg" in url:
+                src = ffmpeg_tar
+            elif "fpcalc" in url:
+                src = fpcalc_tar
+            else:
+                src = deno_zip
             dest.write_bytes(src.read_bytes())
 
         fb.provision_binaries(
@@ -143,7 +172,7 @@ class TestScriptProvisioningFlows:
             downloader=fake_download,
         )
 
-        for name in ("ffmpeg", "ffprobe", "fpcalc"):
+        for name in ("ffmpeg", "ffprobe", "fpcalc", "deno"):
             target = bin_dir / name
             assert target.is_file()
             if os.name != "nt":
@@ -159,6 +188,7 @@ class TestIdempotencyAndForce:
     ) -> None:
         ffmpeg_tar = tmp_path / "ffmpeg.tar.xz"
         fpcalc_tar = tmp_path / "fpcalc.tar.gz"
+        deno_zip = tmp_path / "deno.zip"
         ffmpeg_sha = _write_tar(
             ffmpeg_tar,
             {
@@ -172,21 +202,32 @@ class TestIdempotencyAndForce:
             {"chromaprint-fpcalc-1.6.2-linux-x86_64/fpcalc": b"FRESH-FPCALC"},
             mode="w:gz",
         )
+        deno_sha = _write_zip(deno_zip, {"deno": b"FRESH-DENO"})
         manifest_path = write_manifest(
             tmp_path / "binaries.json",
-            build_schema_v1_manifest(linux_ffmpeg_sha=ffmpeg_sha, linux_fpcalc_sha=fpcalc_sha),
+            build_schema_v1_manifest(
+                linux_ffmpeg_sha=ffmpeg_sha,
+                linux_fpcalc_sha=fpcalc_sha,
+                linux_deno_sha=deno_sha,
+            ),
         )
         bin_dir = tmp_path / "bin"
         bin_dir.mkdir()
         (bin_dir / "ffmpeg").write_bytes(b"EXISTING-FFMPEG")
         (bin_dir / "ffprobe").write_bytes(b"EXISTING-FFPROBE")
         (bin_dir / "fpcalc").write_bytes(b"EXISTING-FPCALC")
+        (bin_dir / "deno").write_bytes(b"EXISTING-DENO")
 
         download_calls: list[str] = []
 
         def fake_download(url: str, dest: Path) -> None:
             download_calls.append(url)
-            src = ffmpeg_tar if "ffmpeg" in url else fpcalc_tar
+            if "ffmpeg" in url:
+                src = ffmpeg_tar
+            elif "fpcalc" in url:
+                src = fpcalc_tar
+            else:
+                src = deno_zip
             dest.write_bytes(src.read_bytes())
 
         fb.provision_binaries(
@@ -206,9 +247,10 @@ class TestIdempotencyAndForce:
             force=True,
             downloader=fake_download,
         )
-        assert len(download_calls) == 2
+        assert len(download_calls) == 3
         assert (bin_dir / "ffmpeg").read_bytes() == b"FRESH-FFMPEG"
         assert (bin_dir / "fpcalc").read_bytes() == b"FRESH-FPCALC"
+        assert (bin_dir / "deno").read_bytes() == b"FRESH-DENO"
 
 
 class TestVerifySmokeChecks:
@@ -219,7 +261,7 @@ class TestVerifySmokeChecks:
     ) -> None:
         bin_dir = tmp_path / "bin"
         bin_dir.mkdir()
-        for name in ("ffmpeg", "ffprobe", "fpcalc"):
+        for name in ("ffmpeg", "ffprobe", "fpcalc", "deno"):
             (bin_dir / name).write_bytes(b"stub")
 
         executed: list[list[str]] = []
@@ -238,11 +280,12 @@ class TestVerifySmokeChecks:
         fb.verify_binaries(bin_dir, "linux-x64", runner=fake_runner)
         assert any("-filters" in cmd for cmd in executed)
         assert any(cmd[0].endswith("fpcalc") and "-v" in cmd for cmd in executed)
+        assert any(cmd[0].endswith("deno") and "--version" in cmd for cmd in executed)
 
     def test_verify_fails_when_rubberband_filter_is_missing(self, tmp_path: Path) -> None:
         bin_dir = tmp_path / "bin"
         bin_dir.mkdir()
-        for name in ("ffmpeg", "ffprobe", "fpcalc"):
+        for name in ("ffmpeg", "ffprobe", "fpcalc", "deno"):
             (bin_dir / name).write_bytes(b"stub")
 
         def fake_runner(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
@@ -269,7 +312,7 @@ class TestVerifySmokeChecks:
     def test_verify_fails_when_subprocess_returns_nonzero(self, tmp_path: Path) -> None:
         bin_dir = tmp_path / "bin"
         bin_dir.mkdir()
-        for name in ("ffmpeg", "ffprobe", "fpcalc"):
+        for name in ("ffmpeg", "ffprobe", "fpcalc", "deno"):
             (bin_dir / name).write_bytes(b"stub")
 
         def fake_runner(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:

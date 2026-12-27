@@ -42,8 +42,10 @@ def build_schema_v1_manifest(
     *,
     win_ffmpeg_sha: str = "a" * 64,
     win_fpcalc_sha: str = "b" * 64,
+    win_deno_sha: str = "e" * 64,
     linux_ffmpeg_sha: str = "c" * 64,
     linux_fpcalc_sha: str = "d" * 64,
+    linux_deno_sha: str = "f" * 64,
 ) -> dict[str, Any]:
     """Build a valid binaries.json manifest matching packaging/binaries.json schema."""
     return {
@@ -76,6 +78,18 @@ def build_schema_v1_manifest(
                         "license": "LGPL-2.1-or-later / MIT",
                         "source_url": "https://github.com/acoustid/chromaprint",
                     },
+                    {
+                        "name": "deno",
+                        "version": "2.9.10",
+                        "url": "https://example.com/deno-x86_64-pc-windows-msvc.zip",
+                        "sha256": win_deno_sha,
+                        "format": "zip",
+                        "extract": {
+                            "deno.exe": "deno.exe",
+                        },
+                        "license": "MIT",
+                        "source_url": "https://github.com/denoland/deno/releases/tag/v2.9.10",
+                    },
                 ]
             },
             "linux-x64": {
@@ -104,6 +118,18 @@ def build_schema_v1_manifest(
                         },
                         "license": "LGPL-2.1-or-later / MIT",
                         "source_url": "https://github.com/acoustid/chromaprint",
+                    },
+                    {
+                        "name": "deno",
+                        "version": "2.9.10",
+                        "url": "https://example.com/deno-x86_64-unknown-linux-gnu.zip",
+                        "sha256": linux_deno_sha,
+                        "format": "zip",
+                        "extract": {
+                            "deno": "deno",
+                        },
+                        "license": "MIT",
+                        "source_url": "https://github.com/denoland/deno/releases/tag/v2.9.10",
                     },
                 ]
             },
@@ -183,8 +209,20 @@ class TestManifestValidation:
 
     def test_valid_manifest_passes(self, tmp_path: Path) -> None:
         manifest_path = write_manifest(tmp_path / "binaries.json", build_schema_v1_manifest())
-        assert len(bp.load_and_validate_manifest(manifest_path, "win-x64")["archives"]) == 2
-        assert len(bp.load_and_validate_manifest(manifest_path, "linux-x64")["archives"]) == 2
+        assert len(bp.load_and_validate_manifest(manifest_path, "win-x64")["archives"]) == 3
+        assert len(bp.load_and_validate_manifest(manifest_path, "linux-x64")["archives"]) == 3
+
+    @pytest.mark.parametrize("platform_key", ["win-x64", "linux-x64"])
+    def test_missing_deno_binary_in_manifest_rejected(
+        self, tmp_path: Path, platform_key: str
+    ) -> None:
+        data = build_schema_v1_manifest()
+        data["platforms"][platform_key]["archives"] = [
+            a for a in data["platforms"][platform_key]["archives"] if a["name"] != "deno"
+        ]
+        manifest_path = write_manifest(tmp_path / "binaries.json", data)
+        with pytest.raises(bp.ManifestError, match="deno"):
+            bp.load_and_validate_manifest(manifest_path, platform_key)
 
     def test_unsupported_platform_raises_manifest_error(self, tmp_path: Path) -> None:
         manifest_path = write_manifest(tmp_path / "binaries.json", build_schema_v1_manifest())
@@ -253,6 +291,41 @@ class TestSelectiveProvisioningAndStreaming:
         assert (bin_dir / "fpcalc").read_bytes() == b"FPCALC-BIN"
         assert not (bin_dir / "ffmpeg").exists()
         assert not (bin_dir / "ffprobe").exists()
+        assert not (bin_dir / "deno").exists()
+
+    def test_selective_component_provisioning_downloads_only_deno(
+        self, tmp_path: Path
+    ) -> None:
+        deno_zip = tmp_path / "deno.zip"
+        deno_sha = _write_zip(deno_zip, {"deno": b"DENO-BIN"})
+        manifest_path = write_manifest(
+            tmp_path / "binaries.json",
+            build_schema_v1_manifest(linux_deno_sha=deno_sha),
+        )
+        bin_dir = tmp_path / "bin"
+        downloaded_urls: list[str] = []
+
+        def fake_opener(req: Any, timeout: float | None = None) -> _FakeHTTPResponse:
+            url = req.full_url if hasattr(req, "full_url") else str(req)
+            downloaded_urls.append(url)
+            payload = deno_zip.read_bytes()
+            return _FakeHTTPResponse(payload, content_length=len(payload))
+
+        installed = bp.provision_binaries(
+            platform_key="linux-x64",
+            bin_dir=bin_dir,
+            manifest_path=manifest_path,
+            components=["deno"],
+            opener=fake_opener,
+        )
+
+        assert [p.name for p in installed] == ["deno"]
+        assert len(downloaded_urls) == 1
+        assert "deno" in downloaded_urls[0]
+        assert (bin_dir / "deno").read_bytes() == b"DENO-BIN"
+        assert not (bin_dir / "ffmpeg").exists()
+        assert not (bin_dir / "ffprobe").exists()
+        assert not (bin_dir / "fpcalc").exists()
 
     def test_streaming_progress_callbacks_report_bytes_and_stages(
         self, tmp_path: Path
@@ -435,7 +508,7 @@ class TestSecurityAndAtomicInstall:
     ) -> None:
         bin_dir = tmp_path / "bin"
         bin_dir.mkdir()
-        for name in ("ffmpeg", "ffprobe", "fpcalc"):
+        for name in ("ffmpeg", "ffprobe", "fpcalc", "deno"):
             (bin_dir / name).write_bytes(b"stub")
 
         monkeypatch.setattr(sys, "frozen", True, raising=False)
@@ -443,17 +516,17 @@ class TestSecurityAndAtomicInstall:
         monkeypatch.setenv("LD_LIBRARY_PATH", "/tmp/_MEI/_internal")
         monkeypatch.setenv("LD_LIBRARY_PATH_ORIG", "/usr/lib/host")
 
-        captured_kwargs: list[dict[str, Any]] = []
+        captured_calls: list[tuple[list[str], dict[str, Any]]] = []
 
         def fake_runner(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
-            captured_kwargs.append(kwargs)
+            captured_calls.append((cmd, kwargs))
             stdout = "rubberband" if "-filters" in cmd else "ok"
             return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr="")
 
         bp.verify_binaries(bin_dir, "linux-x64", runner=fake_runner)
 
-        assert captured_kwargs
-        for kw in captured_kwargs:
+        assert any(cmd[0].endswith("deno") and "--version" in cmd for cmd, _ in captured_calls)
+        for _, kw in captured_calls:
             assert kw["env"]["LD_LIBRARY_PATH"] == "/usr/lib/host"
             assert kw["env"]["PYINSTALLER_RESET_ENVIRONMENT"] == "1"
 
@@ -462,7 +535,7 @@ class TestSecurityAndAtomicInstall:
     ) -> None:
         bin_dir = tmp_path / "bin"
         bin_dir.mkdir()
-        for name in ("ffmpeg.exe", "ffprobe.exe", "fpcalc.exe"):
+        for name in ("ffmpeg.exe", "ffprobe.exe", "fpcalc.exe", "deno.exe"):
             (bin_dir / name).write_bytes(b"stub")
 
         class _FakeStartupInfo:
@@ -475,10 +548,10 @@ class TestSecurityAndAtomicInstall:
         monkeypatch.setattr(subprocess, "STARTUPINFO", _FakeStartupInfo, raising=False)
         monkeypatch.setattr(subprocess, "STARTF_USESHOWWINDOW", fake_startf, raising=False)
 
-        captured_kwargs: list[dict[str, Any]] = []
+        captured_calls: list[tuple[list[str], dict[str, Any]]] = []
 
         def fake_runner(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
-            captured_kwargs.append(kwargs)
+            captured_calls.append((cmd, kwargs))
             stdout = "rubberband" if "-filters" in cmd else "ok"
             return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr="")
 
@@ -487,9 +560,33 @@ class TestSecurityAndAtomicInstall:
         expected_create_no_window = 0x08000000
         expected_sw_hide = 0
 
-        assert captured_kwargs
-        for kw in captured_kwargs:
+        assert any(cmd[0].endswith("deno.exe") and "--version" in cmd for cmd, _ in captured_calls)
+        for _, kw in captured_calls:
             assert kw["creationflags"] == expected_create_no_window
             assert kw["startupinfo"] is not None
             assert kw["startupinfo"].wShowWindow == expected_sw_hide
             assert kw["startupinfo"].dwFlags & fake_startf
+
+    def test_verify_binaries_fails_when_deno_is_missing(self, tmp_path: Path) -> None:
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        for name in ("ffmpeg", "ffprobe", "fpcalc"):
+            (bin_dir / name).write_bytes(b"stub")
+
+        with pytest.raises(bp.VerificationError, match="deno"):
+            bp.verify_binaries(bin_dir, "linux-x64")
+
+    def test_verify_binaries_fails_when_deno_exits_nonzero(self, tmp_path: Path) -> None:
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        for name in ("ffmpeg", "ffprobe", "fpcalc", "deno"):
+            (bin_dir / name).write_bytes(b"stub")
+
+        def fake_runner(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            if cmd[0].endswith("deno"):
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="deno broken")
+            stdout = "rubberband" if "-filters" in cmd else "ok"
+            return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr="")
+
+        with pytest.raises(bp.VerificationError, match="deno"):
+            bp.verify_binaries(bin_dir, "linux-x64", runner=fake_runner)

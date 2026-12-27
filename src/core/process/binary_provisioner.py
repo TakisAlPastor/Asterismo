@@ -1,6 +1,6 @@
 """Stdlib-only verified external binary provisioning engine.
 
-Downloads pinned external binaries (ffmpeg, ffprobe, fpcalc) declared in
+Downloads pinned external binaries (ffmpeg, ffprobe, fpcalc, deno) declared in
 ``packaging/binaries.json``, verifies SHA-256 checksums before extraction,
 blocks archive path traversal (zip-slip / tar traversal), supports streaming
 progress callbacks and cooperative cancellation via ``threading.Event``,
@@ -49,8 +49,8 @@ REQUIRED_ARCHIVE_STRING_FIELDS = (
     "source_url",
 )
 REQUIRED_BINARIES_BY_PLATFORM: dict[str, tuple[str, ...]] = {
-    "win-x64": ("ffmpeg.exe", "ffprobe.exe", "fpcalc.exe"),
-    "linux-x64": ("ffmpeg", "ffprobe", "fpcalc"),
+    "win-x64": ("ffmpeg.exe", "ffprobe.exe", "fpcalc.exe", "deno.exe"),
+    "linux-x64": ("ffmpeg", "ffprobe", "fpcalc", "deno"),
 }
 
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -419,8 +419,9 @@ def verify_binaries(
     ffmpeg_path = bin_dir / f"ffmpeg{exe_suffix}"
     ffprobe_path = bin_dir / f"ffprobe{exe_suffix}"
     fpcalc_path = bin_dir / f"fpcalc{exe_suffix}"
+    deno_path = bin_dir / f"deno{exe_suffix}"
 
-    for binary_path in (ffmpeg_path, ffprobe_path, fpcalc_path):
+    for binary_path in (ffmpeg_path, ffprobe_path, fpcalc_path, deno_path):
         if not binary_path.is_file():
             raise VerificationError(f"Required binary not found: {binary_path}")
 
@@ -429,6 +430,7 @@ def verify_binaries(
         ("ffmpeg -filters", [str(ffmpeg_path), "-filters"], RUBBERBAND_FILTER_TOKEN),
         ("ffprobe -version", [str(ffprobe_path), "-version"], None),
         ("fpcalc -v", [str(fpcalc_path), "-v"], None),
+        ("deno --version", [str(deno_path), "--version"], None),
     ]
 
     run_kwargs: dict[str, Any] = {

@@ -66,9 +66,15 @@ def _populate_spec_fixture(tmp_path: Path) -> Path:
     win_fpcalc = bin_dir / "fpcalc.exe"
     win_fpcalc.write_bytes(b"MZ")
     win_fpcalc.chmod(0o755)
+    win_deno = bin_dir / "deno.exe"
+    win_deno.write_bytes(b"MZ")
+    win_deno.chmod(0o755)
     posix_ffmpeg = bin_dir / "ffmpeg"
     posix_ffmpeg.write_text("#!/bin/sh\n", encoding="utf-8")
     posix_ffmpeg.chmod(0o755)
+    posix_deno = bin_dir / "deno"
+    posix_deno.write_text("#!/bin/sh\n", encoding="utf-8")
+    posix_deno.chmod(0o755)
 
     packaging_dir = tmp_path / "packaging"
     packaging_dir.mkdir(parents=True, exist_ok=True)
@@ -107,7 +113,19 @@ def test_spec_excludes_binaries_and_licenses_while_bundling_audfprint_and_manife
     assert ("hash_table.py", "src/core/fingerprinter/audfprint") in af_datas
     assert not any("__pycache__" in src or src.endswith(".pyc") for src, _ in datas)
     assert binaries == []
+    assert len(hidden_imports) == len(set(hidden_imports))
     assert "scipy.fft" in hidden_imports
+    assert "yt_dlp_ejs" in hidden_imports
+    assert "yt_dlp_ejs.yt.solver" in hidden_imports
+    assert "src.core.process.js_runtime" in hidden_imports
+    ejs_datas = [
+        (Path(src).name, dest)
+        for src, dest in datas
+        if src.endswith(".js") and dest.startswith("yt_dlp_ejs")
+    ]
+    assert ejs_datas, "Expected yt_dlp_ejs solver .js assets to be collected into datas"
     assert (str(spec_root / "packaging" / "binaries.json"), "packaging") in datas
     assert not any("THIRD_PARTY_LICENSES.txt" in src for src, _ in datas)
     assert not any("THIRD_PARTY_LICENSES.txt" in src for src, _ in binaries)
+    assert captured["exe"][1]["upx"] is False
+    assert captured["collect"][1]["upx"] is False

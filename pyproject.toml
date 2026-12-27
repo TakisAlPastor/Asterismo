@@ -12,7 +12,7 @@ dependencies = [
     "httpx>=0.28.0",
     "shazamio>=0.9.0",
     # Media Harvesting & Anti-Bot Impersonation
-    "yt-dlp>=2026.01.01",
+    "yt-dlp[default]>=2026.01.01",
     "curl_cffi>=0.7.0",
     # Scientific & Acoustic Landmark Fingerprinting (audfprint)
     "numpy>=2.0.0",
