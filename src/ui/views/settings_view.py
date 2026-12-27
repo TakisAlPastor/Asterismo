@@ -9,7 +9,9 @@ from pathlib import Path
 from PySide6.QtCore import Qt, QThread, QTimer, QUrl, Signal, Slot
 from PySide6.QtGui import QAction, QDesktopServices
 from PySide6.QtWidgets import (
+    QCheckBox,
     QComboBox,
+    QDoubleSpinBox,
     QFileDialog,
     QFrame,
     QGridLayout,
@@ -27,6 +29,12 @@ import shiboken6
 from src.core.config.constants import (
     DEFAULT_LONG_SCAN_SEMITONE_STEPS,
     DEFAULT_LONG_SCAN_SPEED_DRIFT_STEPS,
+    MAX_DOWNLOAD_MAX_RETRIES,
+    MAX_DOWNLOAD_REQUEST_DELAY_SECONDS,
+    MAX_DOWNLOAD_SOCKET_TIMEOUT_SECONDS,
+    MIN_DOWNLOAD_MAX_RETRIES,
+    MIN_DOWNLOAD_REQUEST_DELAY_SECONDS,
+    MIN_DOWNLOAD_SOCKET_TIMEOUT_SECONDS,
     MIN_POSITIVE_INT,
     REDACTED_SECRET_PLACEHOLDER,
     SETTINGS_SAVED_FEEDBACK_DURATION_MS,
@@ -78,6 +86,10 @@ class _SettingsFormSnapshot:
     theme: str
     scan_mode: str
     max_concurrent_downloads: int
+    download_socket_timeout_seconds: int
+    download_max_retries: int
+    download_request_delay_seconds: float
+    download_force_ipv4: bool
     fp_worker_count: int
     long_scan_semitones: str
     long_scan_speed_drifts: str
@@ -227,21 +239,87 @@ class SettingsView(QWidget):
         opts_grid.addWidget(self._scan_combo, 0, 3)
 
         opts_grid.addWidget(
-            QLabel(ui_strings.SETTINGS_LABEL_MAX_DOWNLOADS, opts_panel), 1, 0
-        )
-        self._downloads_spin = QSpinBox(opts_panel)
-        self._downloads_spin.setRange(MIN_POSITIVE_INT, 16)
-        opts_grid.addWidget(self._downloads_spin, 1, 1)
-
-        opts_grid.addWidget(
-            QLabel(ui_strings.SETTINGS_LABEL_FP_WORKERS, opts_panel), 1, 2
+            QLabel(ui_strings.SETTINGS_LABEL_FP_WORKERS, opts_panel), 1, 0
         )
         self._workers_spin = QSpinBox(opts_panel)
         self._workers_spin.setRange(MIN_POSITIVE_INT, 32)
-        opts_grid.addWidget(self._workers_spin, 1, 3)
+        opts_grid.addWidget(self._workers_spin, 1, 1)
 
         opts_layout.addLayout(opts_grid)
         container_layout.addWidget(opts_panel)
+
+        # Section 2: Download Resilience
+        resilience_panel = QFrame(container)
+        resilience_panel.setProperty("class", "panel")
+        resilience_layout = QVBoxLayout(resilience_panel)
+        resilience_layout.setContentsMargins(16, 14, 16, 16)
+        resilience_layout.setSpacing(10)
+
+        resilience_title = QLabel(
+            ui_strings.SETTINGS_SECTION_DOWNLOAD_RESILIENCE, resilience_panel
+        )
+        resilience_title.setProperty("class", "section-label")
+        resilience_layout.addWidget(resilience_title)
+
+        resilience_desc = QLabel(
+            ui_strings.SETTINGS_DOWNLOAD_RESILIENCE_DESC, resilience_panel
+        )
+        resilience_desc.setProperty("class", "muted")
+        resilience_desc.setWordWrap(True)
+        resilience_layout.addWidget(resilience_desc)
+
+        resilience_grid = QGridLayout()
+        resilience_grid.setHorizontalSpacing(14)
+        resilience_grid.setVerticalSpacing(10)
+
+        resilience_grid.addWidget(
+            QLabel(ui_strings.SETTINGS_LABEL_MAX_DOWNLOADS, resilience_panel), 0, 0
+        )
+        self._downloads_spin = QSpinBox(resilience_panel)
+        self._downloads_spin.setRange(MIN_POSITIVE_INT, 16)
+        resilience_grid.addWidget(self._downloads_spin, 0, 1)
+
+        resilience_grid.addWidget(
+            QLabel(ui_strings.SETTINGS_LABEL_SOCKET_TIMEOUT, resilience_panel), 0, 2
+        )
+        self._socket_timeout_spin = QSpinBox(resilience_panel)
+        self._socket_timeout_spin.setRange(
+            MIN_DOWNLOAD_SOCKET_TIMEOUT_SECONDS,
+            MAX_DOWNLOAD_SOCKET_TIMEOUT_SECONDS,
+        )
+        self._socket_timeout_spin.setSingleStep(5)
+        resilience_grid.addWidget(self._socket_timeout_spin, 0, 3)
+
+        resilience_grid.addWidget(
+            QLabel(ui_strings.SETTINGS_LABEL_MAX_RETRIES, resilience_panel), 1, 0
+        )
+        self._max_retries_spin = QSpinBox(resilience_panel)
+        self._max_retries_spin.setRange(
+            MIN_DOWNLOAD_MAX_RETRIES,
+            MAX_DOWNLOAD_MAX_RETRIES,
+        )
+        resilience_grid.addWidget(self._max_retries_spin, 1, 1)
+
+        resilience_grid.addWidget(
+            QLabel(ui_strings.SETTINGS_LABEL_REQUEST_DELAY, resilience_panel), 1, 2
+        )
+        self._request_delay_spin = QDoubleSpinBox(resilience_panel)
+        self._request_delay_spin.setRange(
+            MIN_DOWNLOAD_REQUEST_DELAY_SECONDS,
+            MAX_DOWNLOAD_REQUEST_DELAY_SECONDS,
+        )
+        self._request_delay_spin.setDecimals(2)
+        self._request_delay_spin.setSingleStep(0.1)
+        resilience_grid.addWidget(self._request_delay_spin, 1, 3)
+
+        self._force_ipv4_cb = QCheckBox(
+            ui_strings.SETTINGS_LABEL_FORCE_IPV4, resilience_panel
+        )
+        self._force_ipv4_cb.setToolTip(ui_strings.SETTINGS_FORCE_IPV4_TOOLTIP)
+        resilience_grid.addWidget(self._force_ipv4_cb, 2, 0, 1, 2)
+
+        resilience_layout.addLayout(resilience_grid)
+        container_layout.addWidget(resilience_panel)
 
         # Section 2: Workspace Directories
         paths_panel = QFrame(container)
@@ -499,6 +577,10 @@ class SettingsView(QWidget):
         self._theme_combo.currentTextChanged.connect(self._on_form_field_changed)
         self._scan_combo.currentTextChanged.connect(self._on_form_field_changed)
         self._downloads_spin.valueChanged.connect(self._on_form_field_changed)
+        self._socket_timeout_spin.valueChanged.connect(self._on_form_field_changed)
+        self._max_retries_spin.valueChanged.connect(self._on_form_field_changed)
+        self._request_delay_spin.valueChanged.connect(self._on_form_field_changed)
+        self._force_ipv4_cb.toggled.connect(self._on_form_field_changed)
         self._workers_spin.valueChanged.connect(self._on_form_field_changed)
         for line_edit in (
             self._db_dir_edit,
@@ -524,6 +606,10 @@ class SettingsView(QWidget):
             theme=self._theme_combo.currentText(),
             scan_mode=self._scan_combo.currentText(),
             max_concurrent_downloads=self._downloads_spin.value(),
+            download_socket_timeout_seconds=self._socket_timeout_spin.value(),
+            download_max_retries=self._max_retries_spin.value(),
+            download_request_delay_seconds=round(self._request_delay_spin.value(), 2),
+            download_force_ipv4=self._force_ipv4_cb.isChecked(),
             fp_worker_count=self._workers_spin.value(),
             long_scan_semitones=self._semitones_edit.text().strip(),
             long_scan_speed_drifts=self._speed_drifts_edit.text().strip(),
@@ -757,6 +843,10 @@ class SettingsView(QWidget):
             self._theme_combo.setCurrentText(settings.theme.value)
             self._scan_combo.setCurrentText(settings.scan_mode.value)
             self._downloads_spin.setValue(settings.max_concurrent_downloads)
+            self._socket_timeout_spin.setValue(settings.download_socket_timeout_seconds)
+            self._max_retries_spin.setValue(settings.download_max_retries)
+            self._request_delay_spin.setValue(settings.download_request_delay_seconds)
+            self._force_ipv4_cb.setChecked(settings.download_force_ipv4)
             self._workers_spin.setValue(settings.fp_worker_count)
 
             self._semitones_edit.setText(
@@ -805,6 +895,10 @@ class SettingsView(QWidget):
             theme=ThemeMode(self._theme_combo.currentText()),
             scan_mode=ScanMode(self._scan_combo.currentText()),
             max_concurrent_downloads=self._downloads_spin.value(),
+            download_socket_timeout_seconds=self._socket_timeout_spin.value(),
+            download_max_retries=self._max_retries_spin.value(),
+            download_request_delay_seconds=round(self._request_delay_spin.value(), 2),
+            download_force_ipv4=self._force_ipv4_cb.isChecked(),
             fp_worker_count=self._workers_spin.value(),
             long_scan_semitones=semitones,
             long_scan_speed_drifts=speed_drifts,
@@ -856,6 +950,10 @@ class SettingsView(QWidget):
             self._theme_combo.setCurrentText(defaults.theme.value)
             self._scan_combo.setCurrentText(defaults.scan_mode.value)
             self._downloads_spin.setValue(defaults.max_concurrent_downloads)
+            self._socket_timeout_spin.setValue(defaults.download_socket_timeout_seconds)
+            self._max_retries_spin.setValue(defaults.download_max_retries)
+            self._request_delay_spin.setValue(defaults.download_request_delay_seconds)
+            self._force_ipv4_cb.setChecked(defaults.download_force_ipv4)
             self._workers_spin.setValue(defaults.fp_worker_count)
 
             self._semitones_edit.setText(

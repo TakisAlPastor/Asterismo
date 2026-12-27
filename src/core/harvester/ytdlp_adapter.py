@@ -3,7 +3,10 @@ from __future__ import annotations
 
 import logging
 import os
+import random
+import re
 import threading
+import time
 from pathlib import Path
 from typing import Any, Callable
 
@@ -12,12 +15,99 @@ from yt_dlp.networking.impersonate import ImpersonateTarget
 
 from src.core.config.constants import (
     ARCHIVE_ORG_HOST_SUBSTRING,
+    REDACTED_SECRET_PLACEHOLDER,
     YTDLP_BEST_AUDIO_FORMAT,
     YTDLP_FILENAME_TEMPLATE,
 )
-from src.core.config.models import BrowserCookieSource
+from src.core.config.models import BrowserCookieSource, DownloadResilienceConfig
 
 logger = logging.getLogger(__name__)
+
+_IPV4_BIND_ADDRESS: str = "0.0.0.0"
+_RETRY_BACKOFF_CAP_SECONDS: float = 20.0
+_RETRY_BACKOFF_JITTER_MAX_SECONDS: float = 0.5
+_MIN_FRAGMENT_RETRIES: int = 10
+_MAX_EXTRACTOR_RETRIES: int = 3
+_MIN_FILE_ACCESS_RETRIES: int = 5
+_RETRY_SLEEP_CATEGORIES: tuple[str, ...] = (
+    "http",
+    "fragment",
+    "extractor",
+    "file_access",
+)
+_URL_USERINFO_REGEX: re.Pattern[str] = re.compile(
+    r"(https?://)([^/\s@]+)@",
+    re.IGNORECASE,
+)
+_SENSITIVE_QUERY_PARAM_REGEX: re.Pattern[str] = re.compile(
+    r"([?&][^=&\s]*(?:token|key|auth|sig|cookie|password|secret)[^=&\s]*=)([^&\s]*)",
+    re.IGNORECASE,
+)
+_DEBUG_RETRY_KEYWORDS: tuple[str, ...] = (
+    "retrying",
+    "retry",
+    "timed out",
+    "timeout",
+    "sleeping",
+    "got error",
+)
+
+
+def _redact_log_message(message: str) -> str:
+    """Redact URL credentials and sensitive query parameter values from log lines."""
+    redacted = _URL_USERINFO_REGEX.sub(
+        rf"\1{REDACTED_SECRET_PLACEHOLDER}@", message
+    )
+    redacted = _SENSITIVE_QUERY_PARAM_REGEX.sub(
+        rf"\1{REDACTED_SECRET_PLACEHOLDER}", redacted
+    )
+    return redacted
+
+
+class _YtDlpLogger:
+    """Custom yt-dlp logger forwarding redacted retry diagnostics and warnings."""
+
+    def __init__(self, on_log: Callable[[str], None] | None = None) -> None:
+        self._on_log = on_log
+
+    def debug(self, msg: str) -> None:
+        """Forward retry and timeout notices emitted via to_screen/debug."""
+        if self._on_log is None or not msg:
+            return
+        lower_msg = msg.lower()
+        if any(keyword in lower_msg for keyword in _DEBUG_RETRY_KEYWORDS):
+            self._on_log(_redact_log_message(msg))
+
+    def warning(self, msg: str) -> None:
+        """Forward warnings after redacting embedded credentials and tokens."""
+        if self._on_log is not None and msg:
+            self._on_log(_redact_log_message(msg))
+
+    def error(self, msg: str) -> None:
+        """Forward errors after redacting embedded credentials and tokens."""
+        if self._on_log is not None and msg:
+            self._on_log(_redact_log_message(msg))
+
+
+def _make_cooperative_retry_sleep(
+    cancel_event: threading.Event | None,
+) -> Callable[[int], float]:
+    """Return a yt-dlp retry_sleep_function that aborts promptly on cancel_event."""
+
+    def _sleep(retry_number: int) -> float:
+        if cancel_event is not None and cancel_event.is_set():
+            raise YtDlpCancelledError("Retry wait cancelled by user.")
+        delay = min(_RETRY_BACKOFF_CAP_SECONDS, float(2 ** max(0, int(retry_number))))
+        delay += random.uniform(0.0, _RETRY_BACKOFF_JITTER_MAX_SECONDS)
+        if cancel_event is not None:
+            if cancel_event.wait(delay):
+                raise YtDlpCancelledError("Retry wait cancelled by user.")
+        else:
+            time.sleep(delay)
+        # Return 0 so yt-dlp does not invoke blocking time.sleep() itself.
+        return 0.0
+
+    return _sleep
 
 
 class YtDlpError(Exception):
@@ -37,28 +127,58 @@ class YtDlpAdapter:
         impersonate_target: str = "",
         extra_opts: dict[str, Any] | None = None,
         ffmpeg_location: Path | None = None,
+        resilience: DownloadResilienceConfig | None = None,
+        on_log: Callable[[str], None] | None = None,
     ) -> None:
         self._cookie_source = cookie_source
         self._impersonate_target = impersonate_target.strip()
         self._extra_opts = dict(extra_opts) if extra_opts else {}
         self._ffmpeg_location = ffmpeg_location
+        self._resilience = resilience or DownloadResilienceConfig()
+        self._on_log = on_log
 
     def _build_opts(
         self,
         outtmpl: str | None = None,
         flat_playlist: bool = False,
         progress_hook: Callable[[dict[str, Any]], None] | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> dict[str, Any]:
         """Construct a baseline options dictionary for YoutubeDL."""
+        max_retries = self._resilience.max_retries
+        fragment_retries = (
+            max(max_retries * 2, _MIN_FRAGMENT_RETRIES) if max_retries > 0 else 0
+        )
+        extractor_retries = (
+            min(max(max_retries, 1), _MAX_EXTRACTOR_RETRIES) if max_retries > 0 else 0
+        )
+        file_access_retries = (
+            max(max_retries, _MIN_FILE_ACCESS_RETRIES) if max_retries > 0 else 0
+        )
+        retry_sleep_fn = _make_cooperative_retry_sleep(cancel_event)
+
         opts: dict[str, Any] = {
             "quiet": True,
-            "no_warnings": True,
+            "no_warnings": False,
+            "logger": _YtDlpLogger(on_log=self._on_log),
             "format": YTDLP_BEST_AUDIO_FORMAT,
             "noplaylist": True,
             "ignoreerrors": False,
             "windowsfilenames": True,
             "restrictfilenames": False,
+            "socket_timeout": self._resilience.socket_timeout_seconds,
+            "retries": max_retries,
+            "fragment_retries": fragment_retries,
+            "extractor_retries": extractor_retries,
+            "file_access_retries": file_access_retries,
+            "continuedl": True,
+            "retry_sleep_functions": {
+                category: retry_sleep_fn for category in _RETRY_SLEEP_CATEGORIES
+            },
         }
+
+        if self._resilience.force_ipv4:
+            opts["source_address"] = _IPV4_BIND_ADDRESS
 
         if flat_playlist:
             opts["extract_flat"] = "in_playlist"
@@ -126,11 +246,13 @@ class YtDlpAdapter:
         if cancel_event is not None and cancel_event.is_set():
             raise YtDlpCancelledError("Extraction cancelled before starting.")
 
-        opts = self._build_opts(flat_playlist=True)
+        opts = self._build_opts(flat_playlist=True, cancel_event=cancel_event)
         try:
             with yt_dlp.YoutubeDL(opts) as ydl:
                 info = ydl.extract_info(
                     url, download=download, process=process)
+        except YtDlpCancelledError:
+            raise
         except Exception as exc:
             raise YtDlpError(
                 f"Failed to extract info from {url}: {exc}") from exc
@@ -163,6 +285,9 @@ class YtDlpAdapter:
         Raises YtDlpCancelledError if cancel_event is set during download.
         Returns Path to the downloaded audio file.
         """
+        if cancel_event is not None and cancel_event.is_set():
+            raise YtDlpCancelledError("Download cancelled before starting.")
+
         output_dir.mkdir(parents=True, exist_ok=True)
         outtmpl = str(output_dir / filename_template)
         downloaded_filepath: list[str] = []
@@ -192,7 +317,11 @@ class YtDlpAdapter:
             if filepath and os.path.exists(filepath):
                 downloaded_filepath.append(filepath)
 
-        opts = self._build_opts(outtmpl=outtmpl, progress_hook=_hook)
+        opts = self._build_opts(
+            outtmpl=outtmpl,
+            progress_hook=_hook,
+            cancel_event=cancel_event,
+        )
         opts["postprocessor_hooks"] = [_postprocessor_hook]
 
         try:

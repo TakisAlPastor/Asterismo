@@ -1,19 +1,23 @@
 """Harvester orchestration service managing the URL queue, crawling, downloading, and fingerprinting."""
 from __future__ import annotations
 
-import logging
-import os
-import shutil
-import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
+from enum import StrEnum
+import hashlib
+import logging
+import os
 from pathlib import Path
-from typing import Any, Callable, Sequence
+import re
+import shutil
 import threading
+import time
+from typing import Any, Callable, Sequence
+
+import httpx
 
 from src.core.config.constants import (
     BACKOFF_INITIAL_SECONDS,
-    BACKOFF_MAX_SECONDS,
     BACKOFF_MULTIPLIER,
     BIN_NAME_FFMPEG,
     COMMENT_LINE_PREFIX,
@@ -24,7 +28,7 @@ from src.core.config.constants import (
 )
 from src.core.config.models import (
     BrowserCookieSource,
-    HarvestItemRecord,
+    DownloadResilienceConfig,
     HarvestItemStatus,
     HarvestSourceType,
     HarvestTask,
@@ -40,16 +44,24 @@ from src.core.database.harvest_repository import (
 from src.core.database.settings_repository import SettingsRepository
 from src.core.fingerprinter.builder import (
     FingerprintBatchResult,
+    FingerprintBuilderCancelledError,
     FingerprintBuilderService,
 )
-from src.core.harvester.audio_splitter import AudioSplitterService
+from src.core.harvester.audio_splitter import (
+    AudioSplitterCancelledError,
+    AudioSplitterService,
+)
 from src.core.harvester.url_utils import (
     classify_url,
     generate_item_key,
     normalize_url,
     slugify_title,
 )
-from src.core.harvester.web_crawler import WebDirectoryCrawler
+from src.core.harvester.web_crawler import (
+    WebCrawlerCancelledError,
+    WebDirectoryCrawler,
+    _parse_retry_after,
+)
 from src.core.harvester.ytdlp_adapter import (
     YtDlpAdapter,
     YtDlpCancelledError,
@@ -57,6 +69,102 @@ from src.core.harvester.ytdlp_adapter import (
 )
 
 logger = logging.getLogger(__name__)
+
+_RATE_LIMIT_MAX_CYCLES: int = 3
+_RATE_LIMIT_MAX_BACKOFF_SECONDS: float = 120.0
+_FORBIDDEN_MAX_ATTEMPTS: int = 2
+_FORBIDDEN_RETRY_DELAY_SECONDS: float = 2.0
+_DISCOVERY_BACKOFF_CAP_SECONDS: float = 20.0
+_DEFERRED_TIMEOUT_CAP_SECONDS: int = 120
+_DEFERRED_TIMEOUT_MULTIPLIER: int = 2
+_ITEM_HASH_PREFIX_LEN: int = 16
+_PAUSE_POLL_INTERVAL_SECONDS: float = 0.2
+_ERROR_MESSAGE_MAX_CHARS: int = 300
+_STAGING_TASK_PREFIX: str = ".staging_task_"
+
+_EMBEDDED_URL_REGEX: re.Pattern[str] = re.compile(r"https?://\S+", re.IGNORECASE)
+_RATE_LIMIT_REGEX: re.Pattern[str] = re.compile(
+    r"\bhttp(?: error)?\s*429\b"
+    r"|\b(?:too many requests|rate[- ]limited|cloudflare|confirm you(?:'re| are) not a bot)\b",
+    re.IGNORECASE,
+)
+_FORBIDDEN_REGEX: re.Pattern[str] = re.compile(
+    r"\bhttp(?: error)?\s*403\b|\b403\s+forbidden\b",
+    re.IGNORECASE,
+)
+_TRANSIENT_NETWORK_REGEX: re.Pattern[str] = re.compile(
+    r"\bhttp(?: error)?\s*50[0234]\b"
+    r"|\b(?:timed out|read timeout|connect timeout|connection reset|incomplete read"
+    r"|unexpected eof|remoteprotocolerror|temporary failure in name resolution"
+    r"|connection aborted|broken pipe)\b",
+    re.IGNORECASE,
+)
+_PERMANENT_ERROR_REGEX: re.Pattern[str] = re.compile(
+    r"\bhttp(?: error)?\s*(?:404|410)\b"
+    r"|\b(?:private video|video unavailable|has been removed|unsupported url"
+    r"|members-only|account associated with this video has been terminated)\b",
+    re.IGNORECASE,
+)
+_UNSUPPORTED_URL_REGEX: re.Pattern[str] = re.compile(
+    r"\bunsupported url\b",
+    re.IGNORECASE,
+)
+
+
+class DownloadErrorCategory(StrEnum):
+    """Classification of download and extraction errors for retry orchestration."""
+
+    TRANSIENT_NETWORK = "transient_network"
+    RATE_LIMIT = "rate_limit"
+    FORBIDDEN = "forbidden"
+    PERMANENT = "permanent"
+
+
+def _strip_embedded_urls(message: str) -> str:
+    """Remove embedded HTTP(S) URLs so path/query tokens cannot trigger false error matches."""
+    return _EMBEDDED_URL_REGEX.sub("", message)
+
+
+def classify_download_error(exc: BaseException | str) -> DownloadErrorCategory:
+    """Classify a download/extraction failure using typed checks and anchored regexes."""
+    if isinstance(
+        exc,
+        (
+            TimeoutError,
+            ConnectionError,
+            httpx.TimeoutException,
+            httpx.NetworkError,
+            httpx.RemoteProtocolError,
+        ),
+    ):
+        return DownloadErrorCategory.TRANSIENT_NETWORK
+
+    if isinstance(exc, httpx.HTTPStatusError) and exc.response is not None:
+        status = exc.response.status_code
+        if status == 429:
+            return DownloadErrorCategory.RATE_LIMIT
+        if status == 403:
+            return DownloadErrorCategory.FORBIDDEN
+        if status in (404, 410):
+            return DownloadErrorCategory.PERMANENT
+        if status in (500, 502, 503, 504):
+            return DownloadErrorCategory.TRANSIENT_NETWORK
+
+    sanitized = _strip_embedded_urls(str(exc))
+    if _RATE_LIMIT_REGEX.search(sanitized):
+        return DownloadErrorCategory.RATE_LIMIT
+    if _FORBIDDEN_REGEX.search(sanitized):
+        return DownloadErrorCategory.FORBIDDEN
+    if _TRANSIENT_NETWORK_REGEX.search(sanitized):
+        return DownloadErrorCategory.TRANSIENT_NETWORK
+    if _PERMANENT_ERROR_REGEX.search(sanitized):
+        return DownloadErrorCategory.PERMANENT
+    return DownloadErrorCategory.PERMANENT
+
+
+def is_unsupported_url_error(exc: BaseException | str) -> bool:
+    """Return True when an extractor error specifically indicates an unsupported URL."""
+    return bool(_UNSUPPORTED_URL_REGEX.search(_strip_embedded_urls(str(exc))))
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,6 +177,7 @@ class HarvesterCallbacks:
     on_task_updated: Callable[[int], None] | None = None
     on_backoff: Callable[[float, str], None] | None = None
     on_catalog_entry_added: Callable[[PklzCatalogEntry], None] | None = None
+    on_retry_banner: Callable[[str, bool], None] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -80,6 +189,18 @@ class HarvestRunSummary:
     tasks_failed: int
     pklz_files_created: tuple[Path, ...]
     was_stopped: bool
+    tasks_partial: int = 0
+
+
+@dataclass(slots=True)
+class _DownloadPassResult:
+    """Outcome of primary + deferred download passes for a harvest task."""
+
+    completed: bool
+    backoff_delay: float
+    downloaded_item_dirs: dict[Path, str]
+    downloaded_paths_to_key: dict[Path, str]
+    failed_items: dict[str, str]
 
 
 class HarvesterService:
@@ -93,21 +214,30 @@ class HarvesterService:
         splitter: AudioSplitterService,
         builder: FingerprintBuilderService,
         crawler: WebDirectoryCrawler | None = None,
-        ytdlp_factory: Callable[[BrowserCookieSource,
-                                 str], YtDlpAdapter] | None = None,
+        ytdlp_factory: Callable[
+            [BrowserCookieSource, DownloadResilienceConfig, Callable[[str], None] | None],
+            YtDlpAdapter,
+        ]
+        | None = None,
+        crawler_factory: Callable[[DownloadResilienceConfig], WebDirectoryCrawler]
+        | None = None,
     ) -> None:
         self._harvest_repo = harvest_repo
         self._catalog_repo = catalog_repo
         self._settings_repo = settings_repo
         self._splitter = splitter
         self._builder = builder
-        self._crawler = crawler or WebDirectoryCrawler()
+        self._injected_crawler = crawler
+        self._crawler_factory = crawler_factory or (
+            lambda resilience: WebDirectoryCrawler(resilience=resilience)
+        )
         self._ytdlp_factory = ytdlp_factory or self._default_ytdlp_factory
 
         self._pause_gate = threading.Event()
         self._pause_gate.set()  # set() = running, clear() = paused
         self._stop_event = threading.Event()
         self._skip_event = threading.Event()
+        self._active_task_cancel_event: threading.Event | None = None
         self._is_running = False
         self._lock = threading.Lock()
         self._backoff_lock = threading.Lock()
@@ -118,6 +248,7 @@ class HarvesterService:
         on_catalog_entry_added: Callable[[PklzCatalogEntry], None],
     ) -> Callable[[FingerprintBatchResult], None]:
         """Bridge FingerprintBatchResult callbacks to on_catalog_entry_added when a catalog entry exists."""
+
         def _forward(batch_result: FingerprintBatchResult) -> None:
             if batch_result.catalog_entry is not None:
                 on_catalog_entry_added(batch_result.catalog_entry)
@@ -127,18 +258,59 @@ class HarvesterService:
     def _default_ytdlp_factory(
         self,
         cookies: BrowserCookieSource,
-        impersonate: str,
+        resilience: DownloadResilienceConfig,
+        on_log: Callable[[str], None] | None = None,
     ) -> YtDlpAdapter:
-        """Create a YtDlpAdapter wired with the BinaryLocator-resolved FFmpeg directory."""
+        """Create a YtDlpAdapter wired with resilience settings and BinaryLocator FFmpeg directory."""
         locator = getattr(self._splitter, "locator", None) or getattr(
             self._splitter, "_locator", None
         )
         ffmpeg_path = locator.locate(BIN_NAME_FFMPEG) if locator is not None else None
         return YtDlpAdapter(
             cookie_source=cookies,
-            impersonate_target=impersonate,
+            resilience=resilience,
+            on_log=on_log,
             ffmpeg_location=ffmpeg_path.parent if ffmpeg_path is not None else None,
         )
+
+    @staticmethod
+    def _staging_dir_for_task(archive_dir: Path, task_id: int) -> Path:
+        """Return deterministic task-scoped staging root independent of prefix label changes."""
+        return archive_dir / f"{_STAGING_TASK_PREFIX}{task_id}"
+
+    @staticmethod
+    def _item_staging_dir(staging_dir: Path, item_key: str) -> Path:
+        """Return isolated per-item staging directory keyed by a SHA-1 prefix of item_key."""
+        item_hash = hashlib.sha1(item_key.encode(UTF8_ENCODING)).hexdigest()[
+            :_ITEM_HASH_PREFIX_LEN
+        ]
+        return staging_dir / item_hash
+
+    @staticmethod
+    def _list_intact_audio_files(item_dir: Path) -> list[Path]:
+        """Return sorted non-.part audio files already present inside an item's staging directory."""
+        if not item_dir.is_dir():
+            return []
+        return sorted(
+            p
+            for p in item_dir.iterdir()
+            if p.is_file() and p.suffix.lower() in SUPPORTED_AUDIO_EXTENSIONS
+        )
+
+    @staticmethod
+    def _cooperative_sleep(
+        seconds: float,
+        cancel_event: threading.Event | None,
+    ) -> bool:
+        """Sleep cooperatively up to seconds; return True if cancelled early."""
+        if cancel_event is not None and cancel_event.is_set():
+            return True
+        if seconds <= 0.0:
+            return False
+        if cancel_event is not None:
+            return cancel_event.wait(seconds)
+        time.sleep(seconds)
+        return False
 
     # --------------------------------------------------------------------------
     # Lifecycle State Machine Controls
@@ -165,18 +337,28 @@ class HarvesterService:
     def skip_current(self) -> None:
         """Signal the currently running task to abort and advance to the next link."""
         self._skip_event.set()
+        with self._lock:
+            active_evt = self._active_task_cancel_event
+        if active_evt is not None:
+            active_evt.set()
 
     def stop(self) -> None:
         """Signal immediate cooperative termination of the entire run."""
         self._stop_event.set()
+        with self._lock:
+            active_evt = self._active_task_cancel_event
+        if active_evt is not None:
+            active_evt.set()
         self.resume()  # Unblock any paused worker so it can exit
 
-    def wait_if_paused(self) -> None:
-        """Block while the pause gate is cleared, unless stopped."""
+    def wait_if_paused(self, cancel_event: threading.Event | None = None) -> None:
+        """Block while the pause gate is cleared, unless stopped or cancelled."""
         while not self._pause_gate.is_set():
             if self._stop_event.is_set():
                 break
-            time.sleep(0.2)
+            if cancel_event is not None and cancel_event.is_set():
+                break
+            time.sleep(_PAUSE_POLL_INTERVAL_SECONDS)
 
     # --------------------------------------------------------------------------
     # Queue Management CRUD
@@ -214,7 +396,6 @@ class HarvesterService:
                 continue
 
             source_type = classify_url(norm_url)
-            # Default prefix from url (or handle)
             prefix = self._derive_initial_prefix(norm_url)
 
             try:
@@ -252,51 +433,84 @@ class HarvesterService:
         return len(tasks)
 
     def remove_task(self, task_id: int) -> bool:
-        """Remove a task from the queue."""
-        return self._harvest_repo.delete_task(task_id)
+        """Remove a task from the queue and delete any preserved staging directory."""
+        deleted = self._harvest_repo.delete_task(task_id)
+        try:
+            settings = self._settings_repo.load()
+            staging_dir = self._staging_dir_for_task(
+                settings.paths.archive_dir, task_id
+            )
+            if staging_dir.exists():
+                shutil.rmtree(staging_dir, ignore_errors=True)
+        except Exception as exc:
+            logger.debug("Error cleaning staging dir for task %s: %s", task_id, exc)
+        return deleted
 
     def clear_completed_tasks(self) -> int:
-        """Remove all completed or skipped tasks from the queue."""
+        """Remove all completed or skipped tasks from the queue (retaining PARTIAL tasks)."""
         tasks = self._harvest_repo.list_tasks()
         removed = 0
         for task in tasks:
             if task.status in (HarvestTaskStatus.COMPLETED, HarvestTaskStatus.SKIPPED):
-                if self._harvest_repo.delete_task(task.id):
+                if task.id is not None and self._harvest_repo.delete_task(task.id):
                     removed += 1
         return removed
 
     def reset_task_to_pending(self, task_id: int) -> None:
-        """Reset a failed, stopped, or skipped task back to pending status."""
-        self._harvest_repo.update_task_status(
-            task_id, HarvestTaskStatus.PENDING)
+        """Reset a task to PENDING, clearing failed counts/errors and resetting FAILED items."""
+        self._harvest_repo.reset_task_to_pending(task_id)
 
     # --------------------------------------------------------------------------
     # Main Queue Execution Pipeline
     # --------------------------------------------------------------------------
 
-    def run_queue(self, callbacks: HarvesterCallbacks | None = None) -> HarvestRunSummary:
-        """Execute the entire pending queue through discovery, download, split, and .pklz build."""
+    def run_queue(
+        self,
+        callbacks: HarvesterCallbacks | None = None,
+        task_ids: Sequence[int] | None = None,
+        retry_failed_only: bool = False,
+    ) -> HarvestRunSummary:
+        """Execute queued tasks through discovery, download, split, and .pklz build."""
         with self._lock:
             self._is_running = True
             self._stop_event.clear()
             self._skip_event.clear()
+            self._active_task_cancel_event = None
             self._pause_gate.set()
+        with self._backoff_lock:
+            self._backoff_until = 0.0
 
         cb = callbacks or HarvesterCallbacks()
         settings = self._settings_repo.load()
+        resilience = settings.download_resilience
+        run_crawler = (
+            self._injected_crawler
+            if self._injected_crawler is not None
+            else self._crawler_factory(resilience)
+        )
 
-        tasks_to_process = [
-            t
-            for t in self._harvest_repo.list_tasks()
-            if t.status in (
+        eligible_statuses = (
+            (HarvestTaskStatus.FAILED, HarvestTaskStatus.PARTIAL)
+            if retry_failed_only
+            else (
                 HarvestTaskStatus.PENDING,
                 HarvestTaskStatus.PAUSED,
                 HarvestTaskStatus.STOPPED,
                 HarvestTaskStatus.FAILED,
+                HarvestTaskStatus.PARTIAL,
+                HarvestTaskStatus.RUNNING,
             )
+        )
+        target_id_set = set(task_ids) if task_ids is not None else None
+        tasks_to_process = [
+            t
+            for t in self._harvest_repo.list_tasks()
+            if t.status in eligible_statuses
+            and (target_id_set is None or t.id in target_id_set)
         ]
 
         completed_count = 0
+        partial_count = 0
         skipped_count = 0
         failed_count = 0
         created_pklz_list: list[Path] = []
@@ -304,53 +518,84 @@ class HarvesterService:
 
         if cb.on_log:
             cb.on_log(
-                f"Starting harvester queue run: {len(tasks_to_process)} task(s) queued.")
+                f"Starting harvester queue run: {len(tasks_to_process)} task(s) queued."
+            )
 
         try:
             for task_idx, task in enumerate(tasks_to_process, start=1):
+                assert task.id is not None
                 self.wait_if_paused()
                 if self._stop_event.is_set():
                     break
 
                 self._skip_event.clear()
+                task_cancel_event = threading.Event()
+                if self._stop_event.is_set():
+                    task_cancel_event.set()
+                with self._lock:
+                    self._active_task_cancel_event = task_cancel_event
+
+                prior_status = task.status
                 self._harvest_repo.update_task_status(
-                    task.id, HarvestTaskStatus.RUNNING)
+                    task.id, HarvestTaskStatus.RUNNING
+                )
                 if cb.on_task_updated:
                     cb.on_task_updated(task.id)
                 if cb.on_status:
                     cb.on_status(
-                        f"Processing task {task_idx}/{len(tasks_to_process)}: {task.prefix_label}")
+                        f"Processing task {task_idx}/{len(tasks_to_process)}: {task.prefix_label}"
+                    )
 
-                # Staging directory for this task's audio files (kept under archive_dir for same-volume hardlinks)
-                staging_dir = settings.paths.archive_dir / \
-                    f".staging_task_{task.id}_{task.prefix_label}"
+                staging_dir = self._staging_dir_for_task(
+                    settings.paths.archive_dir, task.id
+                )
                 staging_dir.mkdir(parents=True, exist_ok=True)
+                preserve_staging = False
+                already_fingerprinted: set[str] = set()
+                failed_items_map: dict[str, str] = {}
 
                 try:
                     # 1. Discovery Phase
                     if cb.on_log:
                         cb.on_log(
-                            f"[*] Discovering items for: {task.normalized_url}")
+                            f"[*] Discovering items for: {task.normalized_url}"
+                        )
                     discovered_items, effective_prefix = self._discover_items(
-                        task, settings, cb)
+                        task=task,
+                        settings=settings,
+                        resilience=resilience,
+                        crawler=run_crawler,
+                        cancel_event=task_cancel_event,
+                        cb=cb,
+                    )
 
                     if self._skip_event.is_set():
                         self._handle_skipped_task(task, staging_dir, cb)
                         skipped_count += 1
                         continue
+                    if self._stop_event.is_set():
+                        preserve_staging = True
+                        self._handle_stopped_task(
+                            task.id,
+                            completed_items=len(already_fingerprinted),
+                            failed_items=len(failed_items_map),
+                            cb=cb,
+                        )
+                        break
 
                     if not discovered_items:
                         if cb.on_log:
                             cb.on_log(
-                                f"[!] No audio tracks found for {task.normalized_url}.")
+                                f"[!] No audio tracks found for {task.normalized_url}."
+                            )
                         self._harvest_repo.update_task_status(
-                            task.id, HarvestTaskStatus.COMPLETED)
+                            task.id, HarvestTaskStatus.COMPLETED
+                        )
                         if cb.on_task_updated:
                             cb.on_task_updated(task.id)
                         completed_count += 1
                         continue
 
-                    # Update metadata with discovered total and refined prefix
                     self._harvest_repo.update_task_metadata(
                         task.id,
                         title=effective_prefix,
@@ -358,16 +603,22 @@ class HarvesterService:
                         total_items=len(discovered_items),
                     )
 
-                    # Deduplicate against existing completed items when enabled
-                    candidate_keys = [item["item_key"]
-                                      for item in discovered_items]
-                    if settings.skip_already_fingerprinted:
-                        already_fingerprinted = self._harvest_repo.get_fingerprinted_item_keys(
-                            candidate_keys)
-                    else:
-                        already_fingerprinted = set()
+                    candidate_keys = [item["item_key"] for item in discovered_items]
+                    force_skip_fp = (
+                        retry_failed_only
+                        or prior_status == HarvestTaskStatus.PARTIAL
+                        or settings.skip_already_fingerprinted
+                    )
+                    if force_skip_fp:
+                        already_fingerprinted = (
+                            self._harvest_repo.get_fingerprinted_item_keys(
+                                candidate_keys
+                            )
+                        )
                     items_to_download = [
-                        item for item in discovered_items if item["item_key"] not in already_fingerprinted
+                        item
+                        for item in discovered_items
+                        if item["item_key"] not in already_fingerprinted
                     ]
 
                     if cb.on_log:
@@ -377,75 +628,120 @@ class HarvesterService:
                             f"{len(items_to_download)} to download."
                         )
 
-                    # 2. Download Phase with Rate-Limit Backoff
+                    # 2. Download Phase (Primary + Automatic Deferred Retry Pass)
+                    downloaded_item_dirs: dict[Path, str] = {}
+                    downloaded_paths_to_key: dict[Path, str] = {}
                     if items_to_download:
-                        download_ok, backoff_delay = self._download_task_items(
+                        dl_result = self._download_task_items(
                             task=task,
                             items=items_to_download,
                             staging_dir=staging_dir,
                             settings=settings,
+                            resilience=resilience,
+                            crawler=run_crawler,
                             backoff_delay=backoff_delay,
+                            cancel_event=task_cancel_event,
                             callbacks=cb,
                         )
-                        if not download_ok:
+                        backoff_delay = dl_result.backoff_delay
+                        downloaded_item_dirs = dl_result.downloaded_item_dirs
+                        downloaded_paths_to_key = dl_result.downloaded_paths_to_key
+                        failed_items_map.update(dl_result.failed_items)
+
+                        if not dl_result.completed:
                             if self._skip_event.is_set():
-                                self._handle_skipped_task(
-                                    task, staging_dir, cb)
+                                self._handle_skipped_task(task, staging_dir, cb)
                                 skipped_count += 1
                                 continue
                             if self._stop_event.is_set():
+                                preserve_staging = True
+                                self._handle_stopped_task(
+                                    task.id,
+                                    completed_items=len(already_fingerprinted),
+                                    failed_items=len(failed_items_map),
+                                    cb=cb,
+                                )
                                 break
 
-                    # Reset backoff on success
                     backoff_delay = BACKOFF_INITIAL_SECONDS
 
                     # 3. Audio Retention Phase (Pre-Split)
-                    # Retain original whole tracks before splitting breaks them down
                     if settings.keep_downloaded_audio and staging_dir.exists():
                         self._retain_downloaded_audio(
-                            staging_dir, settings.paths.archive_dir / effective_prefix, cb)
+                            staging_dir,
+                            settings.paths.archive_dir / effective_prefix,
+                            cb,
+                        )
 
                     # 4. Audio Splitting Phase
-                    self.wait_if_paused()
-                    if self._stop_event.is_set() or self._skip_event.is_set():
-                        if self._skip_event.is_set():
-                            self._handle_skipped_task(task, staging_dir, cb)
-                            skipped_count += 1
-                            continue
+                    self.wait_if_paused(task_cancel_event)
+                    if self._skip_event.is_set():
+                        self._handle_skipped_task(task, staging_dir, cb)
+                        skipped_count += 1
+                        continue
+                    if self._stop_event.is_set():
+                        preserve_staging = True
+                        self._handle_stopped_task(
+                            task.id,
+                            completed_items=len(already_fingerprinted),
+                            failed_items=len(failed_items_map),
+                            cb=cb,
+                        )
                         break
 
                     if cb.on_status:
                         cb.on_status(
-                            "Checking audio durations and splitting long tracks...")
+                            "Checking audio durations and splitting long tracks..."
+                        )
                     split_summary = self._splitter.process_directory(
                         folder=staging_dir,
-                        recursive=False,
+                        recursive=True,
                         split_enabled=settings.split_long_audio,
                         threshold_seconds=settings.split_threshold_seconds,
                         segment_seconds=settings.split_segment_seconds,
-                        cancel_event=self._stop_event,
+                        cancel_event=task_cancel_event,
                         progress_callback=lambda fname, done, tot: cb.on_progress(
-                            done, tot, f"Splitting: {fname}")
+                            done, tot, f"Splitting: {fname}"
+                        )
                         if cb.on_progress
                         else None,
                         worker_count=settings.fp_worker_count,
                     )
 
+                    # Build piece_path -> item_key attribution map
+                    piece_to_item_key = self._build_piece_attribution_map(
+                        split_summary.source_map,
+                        split_summary.resulting_files,
+                        downloaded_item_dirs,
+                        downloaded_paths_to_key,
+                    )
+
                     # 5. .pklz Database Building & Catalog Registration Phase
-                    self.wait_if_paused()
-                    if self._stop_event.is_set() or self._skip_event.is_set():
-                        if self._skip_event.is_set():
-                            self._handle_skipped_task(task, staging_dir, cb)
-                            skipped_count += 1
-                            continue
+                    self.wait_if_paused(task_cancel_event)
+                    if self._skip_event.is_set():
+                        self._handle_skipped_task(task, staging_dir, cb)
+                        skipped_count += 1
+                        continue
+                    if self._stop_event.is_set():
+                        preserve_staging = True
+                        self._handle_stopped_task(
+                            task.id,
+                            completed_items=len(already_fingerprinted),
+                            failed_items=len(failed_items_map),
+                            cb=cb,
+                        )
                         break
 
+                    newly_fingerprinted: set[str] = set()
                     if split_summary.resulting_files:
                         if cb.on_status:
                             cb.on_status(
-                                f"Compiling .pklz fingerprint database for {effective_prefix}...")
+                                f"Compiling .pklz fingerprint database for {effective_prefix}..."
+                            )
                         on_batch_built = (
-                            self._make_catalog_entry_forwarder(cb.on_catalog_entry_added)
+                            self._make_catalog_entry_forwarder(
+                                cb.on_catalog_entry_added
+                            )
                             if cb.on_catalog_entry_added is not None
                             else None
                         )
@@ -455,22 +751,54 @@ class HarvesterService:
                             archive_prefix=effective_prefix,
                             batch_size=DEFAULT_BATCH_SIZE,
                             worker_count=settings.fp_worker_count,
-                            cancel_event=self._stop_event,
+                            cancel_event=task_cancel_event,
                             progress_callback=lambda done, tot, fname: cb.on_progress(
                                 done, tot, f"Landmarks: {fname}"
                             )
                             if cb.on_progress
                             else None,
                             on_batch_built=on_batch_built,
+                            overwrite=False,
                         )
+
+                        unreadable_keys: set[str] = set()
+                        for b_res in batch_results:
+                            for unreadable_path in b_res.unreadable_files:
+                                u_key = self._resolve_item_key_for_path(
+                                    unreadable_path,
+                                    piece_to_item_key,
+                                    downloaded_item_dirs,
+                                )
+                                if u_key is not None:
+                                    unreadable_keys.add(u_key)
+                                    failed_items_map[u_key] = (
+                                        f"Unreadable audio file: {unreadable_path.name}"
+                                    )
 
                         for b_res in batch_results:
                             created_pklz_list.append(b_res.pklz_path)
-                            # Mark newly fingerprinted items
-                            self._harvest_repo.mark_items_fingerprinted(
-                                candidate_keys,
-                                pklz_filename=b_res.pklz_path.name,
-                            )
+                            compiled_keys_for_batch: list[str] = []
+                            seen_batch_keys: set[str] = set()
+                            for compiled_path in b_res.compiled_files:
+                                c_key = self._resolve_item_key_for_path(
+                                    compiled_path,
+                                    piece_to_item_key,
+                                    downloaded_item_dirs,
+                                )
+                                if (
+                                    c_key is not None
+                                    and c_key not in unreadable_keys
+                                    and c_key not in seen_batch_keys
+                                ):
+                                    seen_batch_keys.add(c_key)
+                                    compiled_keys_for_batch.append(c_key)
+                                    newly_fingerprinted.add(c_key)
+
+                            if compiled_keys_for_batch:
+                                self._harvest_repo.mark_items_fingerprinted(
+                                    compiled_keys_for_batch,
+                                    pklz_filename=b_res.pklz_path.name,
+                                )
                             if cb.on_log:
                                 cb.on_log(
                                     f"[+] Created {b_res.pklz_path.name} "
@@ -478,29 +806,87 @@ class HarvesterService:
                                     f"{b_res.stats.total_hashes} hashes)."
                                 )
 
-                    # Mark Task Completed
+                    if failed_items_map:
+                        self._harvest_repo.mark_items_failed(failed_items_map)
+
+                    # Cumulative status calculation
+                    total_fingerprinted = len(
+                        already_fingerprinted | newly_fingerprinted
+                    )
+                    remaining_failed = len(failed_items_map)
+
+                    if remaining_failed == 0:
+                        final_status = HarvestTaskStatus.COMPLETED
+                        error_summary = ""
+                        completed_count += 1
+                    elif total_fingerprinted >= 1:
+                        final_status = HarvestTaskStatus.PARTIAL
+                        error_summary = (
+                            f"{remaining_failed} track(s) failed to download or compile."
+                        )
+                        partial_count += 1
+                    else:
+                        final_status = HarvestTaskStatus.FAILED
+                        first_err = next(iter(failed_items_map.values()), "All tracks failed.")
+                        error_summary = first_err[:_ERROR_MESSAGE_MAX_CHARS]
+                        failed_count += 1
+
                     self._harvest_repo.update_task_status(
-                        task.id, HarvestTaskStatus.COMPLETED)
+                        task.id,
+                        final_status,
+                        error_message=error_summary,
+                    )
                     self._harvest_repo.update_task_progress(
                         task.id,
-                        completed_items=len(discovered_items),
+                        completed_items=total_fingerprinted,
                         skipped_items=0,
+                        failed_items=remaining_failed,
                     )
                     if cb.on_task_updated:
                         cb.on_task_updated(task.id)
-                    completed_count += 1
 
-                except Exception as exc:
-                    logger.error("Error processing harvest task %s: %s",
-                                 task.id, exc, exc_info=True)
+                except (
+                    YtDlpCancelledError,
+                    WebCrawlerCancelledError,
+                    AudioSplitterCancelledError,
+                    FingerprintBuilderCancelledError,
+                ):
                     if self._skip_event.is_set():
                         self._handle_skipped_task(task, staging_dir, cb)
                         skipped_count += 1
                     else:
+                        preserve_staging = True
+                        self._handle_stopped_task(
+                            task.id,
+                            completed_items=len(already_fingerprinted),
+                            failed_items=len(failed_items_map),
+                            cb=cb,
+                        )
+                        break
+                except Exception as exc:
+                    logger.error(
+                        "Error processing harvest task %s: %s",
+                        task.id,
+                        exc,
+                        exc_info=True,
+                    )
+                    if self._skip_event.is_set():
+                        self._handle_skipped_task(task, staging_dir, cb)
+                        skipped_count += 1
+                    elif self._stop_event.is_set():
+                        preserve_staging = True
+                        self._handle_stopped_task(
+                            task.id,
+                            completed_items=len(already_fingerprinted),
+                            failed_items=len(failed_items_map),
+                            cb=cb,
+                        )
+                        break
+                    else:
                         self._harvest_repo.update_task_status(
                             task.id,
                             HarvestTaskStatus.FAILED,
-                            error_message=str(exc)[:300],
+                            error_message=str(exc)[:_ERROR_MESSAGE_MAX_CHARS],
                         )
                         if cb.on_task_updated:
                             cb.on_task_updated(task.id)
@@ -508,7 +894,10 @@ class HarvesterService:
                             cb.on_log(f"[X] Task {task.id} failed: {exc}")
                         failed_count += 1
                 finally:
-                    shutil.rmtree(staging_dir, ignore_errors=True)
+                    with self._lock:
+                        self._active_task_cancel_event = None
+                    if not preserve_staging:
+                        shutil.rmtree(staging_dir, ignore_errors=True)
 
             was_stopped = self._stop_event.is_set()
             if was_stopped and cb.on_log:
@@ -516,7 +905,7 @@ class HarvesterService:
             elif cb.on_log:
                 cb.on_log(
                     f"[+] Queue processing finished: {completed_count} completed, "
-                    f"{skipped_count} skipped, {failed_count} failed."
+                    f"{partial_count} partial, {skipped_count} skipped, {failed_count} failed."
                 )
 
             return HarvestRunSummary(
@@ -525,14 +914,16 @@ class HarvesterService:
                 tasks_failed=failed_count,
                 pklz_files_created=tuple(created_pklz_list),
                 was_stopped=was_stopped,
+                tasks_partial=partial_count,
             )
 
         finally:
             try:
-                self._crawler.close()
+                run_crawler.close()
             except Exception as exc:
                 logger.debug("Error closing web crawler client: %s", exc)
             with self._lock:
+                self._active_task_cancel_event = None
                 self._is_running = False
 
     # --------------------------------------------------------------------------
@@ -556,18 +947,21 @@ class HarvesterService:
         settings = self._settings_repo.load()
 
         effective_prefix = slugify_title(
-            prefix_label.strip() or source_folder.name or "local_archive")
-        split_enabled = settings.split_long_audio if split_override is None else split_override
+            prefix_label.strip() or source_folder.name or "local_archive"
+        )
+        split_enabled = (
+            settings.split_long_audio if split_override is None else split_override
+        )
 
         if cb.on_log:
             cb.on_log(
-                f"[*] Starting local audio build from: {source_folder} (prefix: {effective_prefix})")
+                f"[*] Starting local audio build from: {source_folder} (prefix: {effective_prefix})"
+            )
 
         try:
             # 1. In-Place Splitting
             if cb.on_status:
-                cb.on_status(
-                    "Checking audio durations and splitting long files...")
+                cb.on_status("Checking audio durations and splitting long files...")
             split_summary = self._splitter.process_directory(
                 folder=source_folder,
                 recursive=True,
@@ -576,7 +970,8 @@ class HarvesterService:
                 segment_seconds=settings.split_segment_seconds,
                 cancel_event=self._stop_event,
                 progress_callback=lambda fname, done, tot: cb.on_progress(
-                    done, tot, f"Splitting: {fname}")
+                    done, tot, f"Splitting: {fname}"
+                )
                 if cb.on_progress
                 else None,
                 worker_count=settings.fp_worker_count,
@@ -590,7 +985,8 @@ class HarvesterService:
             # 2. .pklz Building
             if cb.on_status:
                 cb.on_status(
-                    f"Compiling .pklz fingerprint database for {effective_prefix}...")
+                    f"Compiling .pklz fingerprint database for {effective_prefix}..."
+                )
 
             on_batch_built = (
                 self._make_catalog_entry_forwarder(cb.on_catalog_entry_added)
@@ -625,14 +1021,16 @@ class HarvesterService:
                         f"{b_res.stats.total_hashes} hashes{unreadable_suffix})."
                     )
                 cb.on_log(
-                    f"[+] Successfully compiled {len(batch_results)} .pklz database(s).")
+                    f"[+] Successfully compiled {len(batch_results)} .pklz database(s)."
+                )
             return batch_results
 
         finally:
-            try:
-                self._crawler.close()
-            except Exception as exc:
-                logger.debug("Error closing web crawler client: %s", exc)
+            if self._injected_crawler is not None:
+                try:
+                    self._injected_crawler.close()
+                except Exception as exc:
+                    logger.debug("Error closing web crawler client: %s", exc)
             with self._lock:
                 self._is_running = False
 
@@ -644,26 +1042,32 @@ class HarvesterService:
         self,
         task: HarvestTask,
         settings: Any,
+        resilience: DownloadResilienceConfig,
+        crawler: WebDirectoryCrawler,
+        cancel_event: threading.Event,
         cb: HarvesterCallbacks,
     ) -> tuple[list[dict[str, Any]], str]:
         """Extract item listings from a task URL via yt-dlp or web directory crawler."""
+        assert task.id is not None
         items: list[dict[str, Any]] = []
         prefix = task.prefix_label
 
         if task.source_type == HarvestSourceType.WEB_DIRECTORY:
-            # Check if direct single audio file
             ext = os.path.splitext(task.normalized_url.lower())[1]
             if ext in SUPPORTED_AUDIO_EXTENSIONS:
                 key = generate_item_key(
-                    HarvestSourceType.WEB_DIRECTORY, task.normalized_url)
+                    HarvestSourceType.WEB_DIRECTORY, task.normalized_url
+                )
                 name = os.path.basename(task.normalized_url)
-                items.append({
-                    "id": key,
-                    "item_key": key,
-                    "title": name,
-                    "url": task.normalized_url,
-                    "duration": None,
-                })
+                items.append(
+                    {
+                        "id": key,
+                        "item_key": key,
+                        "title": name,
+                        "url": task.normalized_url,
+                        "duration": None,
+                    }
+                )
                 self._harvest_repo.upsert_items_batch(
                     [
                         HarvestItemUpsertSpec(
@@ -676,10 +1080,9 @@ class HarvesterService:
                 )
                 return items, prefix
 
-            # Open directory crawler
-            crawl_results = self._crawler.crawl(
+            crawl_results = crawler.crawl(
                 start_url=task.normalized_url,
-                cancel_event=self._stop_event,
+                cancel_event=cancel_event,
                 progress_callback=lambda curr_url, folders, files: cb.on_progress(
                     files, files, f"Crawling: {folders} folders"
                 )
@@ -687,17 +1090,18 @@ class HarvesterService:
                 else None,
             )
             upsert_specs: list[HarvestItemUpsertSpec] = []
-            for file_url, date_str in crawl_results:
-                key = generate_item_key(
-                    HarvestSourceType.WEB_DIRECTORY, file_url)
+            for file_url, _date_str in crawl_results:
+                key = generate_item_key(HarvestSourceType.WEB_DIRECTORY, file_url)
                 title = os.path.basename(file_url)
-                items.append({
-                    "id": key,
-                    "item_key": key,
-                    "title": title,
-                    "url": file_url,
-                    "duration": None,
-                })
+                items.append(
+                    {
+                        "id": key,
+                        "item_key": key,
+                        "title": title,
+                        "url": file_url,
+                        "duration": None,
+                    }
+                )
                 upsert_specs.append(
                     HarvestItemUpsertSpec(
                         task_id=task.id,
@@ -709,46 +1113,76 @@ class HarvesterService:
             self._harvest_repo.upsert_items_batch(upsert_specs)
             return items, prefix
 
-        # YtDlp Discovery
-        ytdlp = self._ytdlp_factory(
-            settings.cookies_browser, settings.extra_ytdlp_args)
-        try:
-            info = ytdlp.extract_info(
-                task.normalized_url, cancel_event=self._stop_event)
-        except YtDlpError as exc:
-            # Automatic fallback to web crawler if extraction fails on open web directory
-            logger.debug(
-                "yt-dlp extract_info failed on %s, trying web crawler fallback", task.normalized_url)
-            crawl_results = self._crawler.crawl(
-                start_url=task.normalized_url, cancel_event=self._stop_event)
-            if crawl_results:
-                fallback_specs: list[HarvestItemUpsertSpec] = []
-                for file_url, date_str in crawl_results:
-                    key = generate_item_key(
-                        HarvestSourceType.WEB_DIRECTORY, file_url)
-                    title = os.path.basename(file_url)
-                    items.append({
-                        "id": key,
-                        "item_key": key,
-                        "title": title,
-                        "url": file_url,
-                        "duration": None,
-                    })
-                    fallback_specs.append(
-                        HarvestItemUpsertSpec(
-                            task_id=task.id,
-                            item_key=key,
-                            title=title,
-                            source_url=file_url,
-                        )
-                    )
-                self._harvest_repo.upsert_items_batch(fallback_specs)
-                return items, prefix
-            raise exc
+        # YtDlp Discovery with transient-timeout retries and unsupported-URL fallback only
+        ytdlp = self._ytdlp_factory(settings.cookies_browser, resilience, cb.on_log)
+        max_attempts = resilience.max_retries + 1
+        info: dict[str, Any] | None = None
 
-        # Determine refined prefix
-        raw_title = info.get("title") or info.get(
-            "uploader") or info.get("channel") or ""
+        for attempt in range(max_attempts):
+            try:
+                info = ytdlp.extract_info(
+                    task.normalized_url, cancel_event=cancel_event
+                )
+                break
+            except YtDlpCancelledError:
+                raise
+            except YtDlpError as exc:
+                if is_unsupported_url_error(exc):
+                    logger.debug(
+                        "yt-dlp unsupported URL on %s, trying web crawler fallback",
+                        task.normalized_url,
+                    )
+                    crawl_results = crawler.crawl(
+                        start_url=task.normalized_url, cancel_event=cancel_event
+                    )
+                    if crawl_results:
+                        fallback_specs: list[HarvestItemUpsertSpec] = []
+                        for file_url, _date_str in crawl_results:
+                            key = generate_item_key(
+                                HarvestSourceType.WEB_DIRECTORY, file_url
+                            )
+                            title = os.path.basename(file_url)
+                            items.append(
+                                {
+                                    "id": key,
+                                    "item_key": key,
+                                    "title": title,
+                                    "url": file_url,
+                                    "duration": None,
+                                }
+                            )
+                            fallback_specs.append(
+                                HarvestItemUpsertSpec(
+                                    task_id=task.id,
+                                    item_key=key,
+                                    title=title,
+                                    source_url=file_url,
+                                )
+                            )
+                        self._harvest_repo.upsert_items_batch(fallback_specs)
+                        return items, prefix
+                    raise exc
+
+                category = classify_download_error(exc)
+                if (
+                    category == DownloadErrorCategory.TRANSIENT_NETWORK
+                    and attempt + 1 < max_attempts
+                ):
+                    delay = min(_DISCOVERY_BACKOFF_CAP_SECONDS, float(2**attempt))
+                    if cb.on_log:
+                        cb.on_log(
+                            f"[!] Discovery timed out ({attempt + 1}/{resilience.max_retries}), "
+                            f"retrying in {delay:.1f}s..."
+                        )
+                    if self._cooperative_sleep(delay, cancel_event):
+                        raise YtDlpCancelledError("Discovery retry cancelled.")
+                    continue
+                raise
+
+        assert info is not None
+        raw_title = (
+            info.get("title") or info.get("uploader") or info.get("channel") or ""
+        )
         if raw_title:
             prefix = slugify_title(raw_title)
 
@@ -766,18 +1200,23 @@ class HarvesterService:
 
             item_key = generate_item_key(HarvestSourceType.YTDLP_URL, entry_id)
             title = str(entry.get("title") or entry_id)
-            url = str(entry.get("webpage_url") or entry.get("url")
-                      or f"https://www.youtube.com/watch?v={entry_id}")
+            url = str(
+                entry.get("webpage_url")
+                or entry.get("url")
+                or f"https://www.youtube.com/watch?v={entry_id}"
+            )
             dur = entry.get("duration")
             duration_sec = float(dur) if dur is not None else None
 
-            items.append({
-                "id": entry_id,
-                "item_key": item_key,
-                "title": title,
-                "url": url,
-                "duration": duration_sec,
-            })
+            items.append(
+                {
+                    "id": entry_id,
+                    "item_key": item_key,
+                    "title": title,
+                    "url": url,
+                    "duration": duration_sec,
+                }
+            )
             ytdlp_specs.append(
                 HarvestItemUpsertSpec(
                     task_id=task.id,
@@ -797,138 +1236,379 @@ class HarvesterService:
         items: list[dict[str, Any]],
         staging_dir: Path,
         settings: Any,
+        resilience: DownloadResilienceConfig,
+        crawler: WebDirectoryCrawler,
         backoff_delay: float,
+        cancel_event: threading.Event,
         callbacks: HarvesterCallbacks,
-    ) -> tuple[bool, float]:
-        """Download pending audio tracks with rate-limit detection and exponential backoff."""
+    ) -> _DownloadPassResult:
+        """Download pending tracks via primary pass and automatic sequential deferred retry pass."""
         ytdlp = self._ytdlp_factory(
-            settings.cookies_browser, settings.extra_ytdlp_args)
+            settings.cookies_browser, resilience, callbacks.on_log
+        )
         total_items = len(items)
         max_workers = max(1, getattr(settings, "max_concurrent_downloads", 1))
 
-        # Thread-safe tracking state
         state_lock = threading.Lock()
         completed_count = [0]
-        current_backoff = [backoff_delay]
-        aborted = [False]
+        current_backoff = [min(_RATE_LIMIT_MAX_BACKOFF_SECONDS, backoff_delay)]
+        downloaded_item_dirs: dict[Path, str] = {}
+        downloaded_paths_to_key: dict[Path, str] = {}
+        failed_items: dict[str, str] = {}
+        deferred_items: list[dict[str, Any]] = []
 
-        def _download_single_item(idx: int, item: dict[str, Any]) -> bool:
-            item_title = item.get("title", f"Track {idx}")
-            item_url = item.get("url", "")
+        def _download_single_item(
+            idx: int,
+            item: dict[str, Any],
+            active_ytdlp: YtDlpAdapter,
+            active_crawler: WebDirectoryCrawler,
+            active_resilience: DownloadResilienceConfig,
+            allow_defer: bool,
+        ) -> bool:
+            item_key = str(item["item_key"])
+            item_title = str(item.get("title") or f"Track {idx}")
+            item_url = str(item.get("url") or "")
+            item_dir = self._item_staging_dir(staging_dir, item_key)
+            item_dir.mkdir(parents=True, exist_ok=True)
 
-            while not aborted[0] and not self._stop_event.is_set() and not self._skip_event.is_set():
-                self.wait_if_paused()
+            # Reuse intact staged or already-split audio files on resume after STOPPED
+            existing_audio = self._list_intact_audio_files(item_dir)
+            if existing_audio:
+                with state_lock:
+                    downloaded_item_dirs[item_dir.resolve()] = item_key
+                    for audio_p in existing_audio:
+                        downloaded_paths_to_key[audio_p.resolve()] = item_key
+                    completed_count[0] += 1
+                    done = completed_count[0]
+                if callbacks.on_progress:
+                    callbacks.on_progress(done, total_items, f"Resumed: {item_title}")
+                return True
 
-                # Wait on global backoff cooldown if another worker triggered backoff
+            rate_limit_cycles = 0
+            forbidden_attempts = 0
+
+            while not cancel_event.is_set():
+                self.wait_if_paused(cancel_event)
+                if cancel_event.is_set():
+                    return False
+
+                # Wait on global backoff cooldown if another worker triggered 429 backoff
                 with self._backoff_lock:
                     target_time = self._backoff_until
                 now = time.monotonic()
                 if now < target_time:
-                    sleep_dur = target_time - now
-                    t_end = time.monotonic() + sleep_dur
-                    while time.monotonic() < t_end:
-                        if self._stop_event.is_set() or self._skip_event.is_set():
-                            return False
-                        time.sleep(0.2)
+                    if self._cooperative_sleep(target_time - now, cancel_event):
+                        return False
+
+                is_direct_web = (
+                    task.source_type == HarvestSourceType.WEB_DIRECTORY
+                    or item_url.lower().endswith(SUPPORTED_AUDIO_EXTENSIONS)
+                )
+                if not is_direct_web and active_resilience.request_delay_seconds > 0.0:
+                    if self._cooperative_sleep(
+                        active_resilience.request_delay_seconds, cancel_event
+                    ):
+                        return False
 
                 try:
-                    if task.source_type == HarvestSourceType.WEB_DIRECTORY or item_url.endswith(
-                        SUPPORTED_AUDIO_EXTENSIONS
-                    ):
-                        target_file = staging_dir / os.path.basename(item_url)
-                        self._crawler.download_file(
+                    if is_direct_web:
+                        target_file = item_dir / (
+                            os.path.basename(item_url) or f"track_{idx}.mp3"
+                        )
+                        saved_path = active_crawler.download_file(
                             url=item_url,
                             target_path=target_file,
-                            cancel_event=self._stop_event,
+                            cancel_event=cancel_event,
                         )
                     else:
-                        ytdlp.download_track(
+                        saved_path = active_ytdlp.download_track(
                             url=item_url,
-                            output_dir=staging_dir,
-                            cancel_event=self._stop_event,
+                            output_dir=item_dir,
+                            cancel_event=cancel_event,
                         )
 
+                    self._harvest_repo.mark_items_downloaded(
+                        {item_key: str(saved_path)}
+                    )
                     with state_lock:
+                        downloaded_item_dirs[item_dir.resolve()] = item_key
+                        downloaded_paths_to_key[saved_path.resolve()] = item_key
                         completed_count[0] += 1
                         done = completed_count[0]
                     if callbacks.on_progress:
                         callbacks.on_progress(
-                            done, total_items, f"Downloaded: {item_title}")
+                            done, total_items, f"Downloaded: {item_title}"
+                        )
                     return True
 
-                except (YtDlpCancelledError, Exception) as exc:
-                    if self._stop_event.is_set() or self._skip_event.is_set():
+                except (YtDlpCancelledError, WebCrawlerCancelledError):
+                    return False
+                except Exception as exc:
+                    if cancel_event.is_set():
                         return False
 
-                    err_msg = str(exc).lower()
-                    is_rate_limit = any(
-                        marker in err_msg
-                        for marker in ("429", "403", "too many requests", "bot", "cloudflare", "rate-limited")
-                    )
+                    category = classify_download_error(exc)
+                    err_text = str(exc)[:_ERROR_MESSAGE_MAX_CHARS]
 
-                    if is_rate_limit:
+                    if category == DownloadErrorCategory.RATE_LIMIT:
+                        if rate_limit_cycles >= _RATE_LIMIT_MAX_CYCLES:
+                            with state_lock:
+                                failed_items[item_key] = err_text
+                                completed_count[0] += 1
+                            if callbacks.on_log:
+                                callbacks.on_log(
+                                    f"  ! Rate-limit retries exhausted for '{item_title}': {exc}"
+                                )
+                            return False
+
+                        rate_limit_cycles += 1
+                        retry_after_secs: float | None = None
+                        if (
+                            isinstance(exc, httpx.HTTPStatusError)
+                            and exc.response is not None
+                        ):
+                            retry_after_secs = _parse_retry_after(
+                                exc.response.headers.get("retry-after")
+                            )
+
                         with self._backoff_lock:
-                            delay = current_backoff[0]
+                            delay = (
+                                retry_after_secs
+                                if retry_after_secs is not None
+                                else min(
+                                    _RATE_LIMIT_MAX_BACKOFF_SECONDS, current_backoff[0]
+                                )
+                            )
                             now_mono = time.monotonic()
-                            # Extend backoff gate for all workers
                             self._backoff_until = max(
-                                self._backoff_until, now_mono + delay)
+                                self._backoff_until, now_mono + delay
+                            )
                             current_backoff[0] = min(
-                                BACKOFF_MAX_SECONDS, delay * BACKOFF_MULTIPLIER)
+                                _RATE_LIMIT_MAX_BACKOFF_SECONDS,
+                                delay * BACKOFF_MULTIPLIER,
+                            )
 
                         if callbacks.on_backoff:
                             callbacks.on_backoff(delay, f"Rate limited: {exc}")
+                        if callbacks.on_retry_banner:
+                            callbacks.on_retry_banner(
+                                f"Rate limit detected — pausing {delay:.0f}s...", True
+                            )
                         if callbacks.on_log:
                             callbacks.on_log(
-                                f"[!] Rate limit detected ({exc}). Backing off for {delay:.1f}s..."
+                                f"[!] Rate limit detected ({exc}). Backing off for {delay:.1f}s "
+                                f"(cycle {rate_limit_cycles}/{_RATE_LIMIT_MAX_CYCLES})..."
                             )
 
-                        # Wait out this worker's backoff window
-                        t_end = time.monotonic() + delay
-                        while time.monotonic() < t_end:
-                            if self._stop_event.is_set() or self._skip_event.is_set():
+                        cancelled = self._cooperative_sleep(delay, cancel_event)
+                        if callbacks.on_retry_banner:
+                            callbacks.on_retry_banner("", False)
+                        if cancelled:
+                            return False
+                        continue
+
+                    if category == DownloadErrorCategory.FORBIDDEN:
+                        forbidden_attempts += 1
+                        if forbidden_attempts < _FORBIDDEN_MAX_ATTEMPTS:
+                            if callbacks.on_log:
+                                callbacks.on_log(
+                                    f"  ! HTTP 403 on '{item_title}', retrying track "
+                                    f"({forbidden_attempts}/{_FORBIDDEN_MAX_ATTEMPTS})..."
+                                )
+                            if self._cooperative_sleep(
+                                _FORBIDDEN_RETRY_DELAY_SECONDS, cancel_event
+                            ):
                                 return False
-                            time.sleep(0.5)
-                    else:
-                        logger.warning(
-                            "Download error on track %s: %s", item_title, exc)
+                            continue
+                        with state_lock:
+                            failed_items[item_key] = err_text
+                            completed_count[0] += 1
                         if callbacks.on_log:
                             callbacks.on_log(
-                                f"  ! Failed downloading '{item_title}': {exc}")
-                        # Non-rate-limit failure: mark single track done to let pipeline proceed
-                        with state_lock:
-                            completed_count[0] += 1
+                                f"  ! Failed downloading '{item_title}' (403): {exc}"
+                            )
                         return False
+
+                    if category == DownloadErrorCategory.TRANSIENT_NETWORK and allow_defer:
+                        with state_lock:
+                            deferred_items.append(item)
+                        if callbacks.on_log:
+                            callbacks.on_log(
+                                f"  ! Transient network error on '{item_title}'; deferring for retry pass: {exc}"
+                            )
+                        return False
+
+                    logger.warning("Download error on track %s: %s", item_title, exc)
+                    if callbacks.on_log:
+                        callbacks.on_log(
+                            f"  ! Failed downloading '{item_title}': {exc}"
+                        )
+                    with state_lock:
+                        failed_items[item_key] = err_text
+                        completed_count[0] += 1
+                    return False
 
             return False
 
+        # Primary download pass
         if max_workers <= 1 or total_items <= 1:
             for idx, item in enumerate(items, start=1):
-                self.wait_if_paused()
-                if self._stop_event.is_set() or self._skip_event.is_set():
-                    return False, current_backoff[0]
-                _download_single_item(idx, item)
+                self.wait_if_paused(cancel_event)
+                if cancel_event.is_set():
+                    return _DownloadPassResult(
+                        completed=False,
+                        backoff_delay=current_backoff[0],
+                        downloaded_item_dirs=downloaded_item_dirs,
+                        downloaded_paths_to_key=downloaded_paths_to_key,
+                        failed_items=failed_items,
+                    )
+                _download_single_item(idx, item, ytdlp, crawler, resilience, True)
         else:
-            with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            pool = ThreadPoolExecutor(max_workers=max_workers)
+            cancelled_pool = False
+            try:
                 futures = {
-                    pool.submit(_download_single_item, idx, item): item
+                    pool.submit(
+                        _download_single_item,
+                        idx,
+                        item,
+                        ytdlp,
+                        crawler,
+                        resilience,
+                        True,
+                    ): item
                     for idx, item in enumerate(items, start=1)
                 }
                 for fut in as_completed(futures):
-                    if self._stop_event.is_set() or self._skip_event.is_set():
-                        aborted[0] = True
-                        pool.shutdown(wait=False, cancel_futures=True)
-                        return False, current_backoff[0]
+                    if cancel_event.is_set():
+                        cancelled_pool = True
+                        break
                     try:
                         fut.result()
                     except Exception as err:
                         logger.warning(
-                            "Worker thread exception during download: %s", err)
+                            "Worker thread exception during download: %s", err
+                        )
+            finally:
+                if cancelled_pool or cancel_event.is_set():
+                    pool.shutdown(wait=False, cancel_futures=True)
+                else:
+                    pool.shutdown(wait=True)
 
-        if self._stop_event.is_set() or self._skip_event.is_set():
-            return False, current_backoff[0]
+        if cancel_event.is_set():
+            return _DownloadPassResult(
+                completed=False,
+                backoff_delay=current_backoff[0],
+                downloaded_item_dirs=downloaded_item_dirs,
+                downloaded_paths_to_key=downloaded_paths_to_key,
+                failed_items=failed_items,
+            )
 
-        return True, current_backoff[0]
+        # Automatic sequential deferred retry pass for transient network failures
+        if deferred_items and not cancel_event.is_set():
+            expanded_timeout = min(
+                _DEFERRED_TIMEOUT_CAP_SECONDS,
+                resilience.socket_timeout_seconds * _DEFERRED_TIMEOUT_MULTIPLIER,
+            )
+            deferred_resilience = DownloadResilienceConfig(
+                socket_timeout_seconds=expanded_timeout,
+                max_retries=resilience.max_retries,
+                force_ipv4=resilience.force_ipv4,
+                request_delay_seconds=resilience.request_delay_seconds,
+            )
+            deferred_ytdlp = self._ytdlp_factory(
+                settings.cookies_browser, deferred_resilience, callbacks.on_log
+            )
+            deferred_crawler = (
+                self._injected_crawler
+                if self._injected_crawler is not None
+                else self._crawler_factory(deferred_resilience)
+            )
+            banner_msg = (
+                f"Retrying {len(deferred_items)} timed-out track(s) "
+                f"(timeout {expanded_timeout}s)..."
+            )
+            if callbacks.on_retry_banner:
+                callbacks.on_retry_banner(banner_msg, True)
+            if callbacks.on_log:
+                callbacks.on_log(f"[*] {banner_msg}")
+
+            try:
+                for idx, item in enumerate(deferred_items, start=1):
+                    self.wait_if_paused(cancel_event)
+                    if cancel_event.is_set():
+                        return _DownloadPassResult(
+                            completed=False,
+                            backoff_delay=current_backoff[0],
+                            downloaded_item_dirs=downloaded_item_dirs,
+                            downloaded_paths_to_key=downloaded_paths_to_key,
+                            failed_items=failed_items,
+                        )
+                    _download_single_item(
+                        idx,
+                        item,
+                        deferred_ytdlp,
+                        deferred_crawler,
+                        deferred_resilience,
+                        False,
+                    )
+            finally:
+                if callbacks.on_retry_banner:
+                    callbacks.on_retry_banner("", False)
+                if self._injected_crawler is None:
+                    try:
+                        deferred_crawler.close()
+                    except Exception as exc:
+                        logger.debug("Error closing deferred crawler: %s", exc)
+
+        return _DownloadPassResult(
+            completed=not cancel_event.is_set(),
+            backoff_delay=current_backoff[0],
+            downloaded_item_dirs=downloaded_item_dirs,
+            downloaded_paths_to_key=downloaded_paths_to_key,
+            failed_items=failed_items,
+        )
+
+    @staticmethod
+    def _build_piece_attribution_map(
+        source_map: dict[Path, tuple[Path, ...]],
+        resulting_files: Sequence[Path],
+        downloaded_item_dirs: dict[Path, str],
+        downloaded_paths_to_key: dict[Path, str],
+    ) -> dict[Path, str]:
+        """Map every resulting audio file (original or split piece) back to its item_key."""
+        piece_to_key: dict[Path, str] = {}
+        for orig_path, pieces in source_map.items():
+            resolved_orig = orig_path.resolve()
+            item_key = downloaded_paths_to_key.get(
+                resolved_orig
+            ) or downloaded_item_dirs.get(resolved_orig.parent)
+            if item_key is not None:
+                for piece in pieces:
+                    piece_to_key[piece.resolve()] = item_key
+
+        for res_path in resulting_files:
+            resolved = res_path.resolve()
+            if resolved not in piece_to_key:
+                item_key = downloaded_paths_to_key.get(
+                    resolved
+                ) or downloaded_item_dirs.get(resolved.parent)
+                if item_key is not None:
+                    piece_to_key[resolved] = item_key
+
+        return piece_to_key
+
+    @staticmethod
+    def _resolve_item_key_for_path(
+        file_path: Path,
+        piece_to_item_key: dict[Path, str],
+        downloaded_item_dirs: dict[Path, str],
+    ) -> str | None:
+        """Resolve an audio file path to its owning harvest item_key."""
+        resolved = file_path.resolve()
+        return piece_to_item_key.get(resolved) or downloaded_item_dirs.get(
+            resolved.parent
+        )
 
     def _handle_skipped_task(
         self,
@@ -937,13 +1617,31 @@ class HarvesterService:
         cb: HarvesterCallbacks,
     ) -> None:
         """Mark task skipped, clean up its staging files, and notify listeners."""
+        assert task.id is not None
         shutil.rmtree(staging_dir, ignore_errors=True)
-        self._harvest_repo.update_task_status(
-            task.id, HarvestTaskStatus.SKIPPED)
+        self._harvest_repo.update_task_status(task.id, HarvestTaskStatus.SKIPPED)
         if cb.on_task_updated:
             cb.on_task_updated(task.id)
         if cb.on_log:
             cb.on_log(f"[*] Skipped link {task.prefix_label}.")
+
+    def _handle_stopped_task(
+        self,
+        task_id: int,
+        completed_items: int,
+        failed_items: int,
+        cb: HarvesterCallbacks,
+    ) -> None:
+        """Persist STOPPED status and current counts while preserving staging for resume."""
+        self._harvest_repo.update_task_status(task_id, HarvestTaskStatus.STOPPED)
+        self._harvest_repo.update_task_progress(
+            task_id,
+            completed_items=completed_items,
+            skipped_items=0,
+            failed_items=failed_items,
+        )
+        if cb.on_task_updated:
+            cb.on_task_updated(task_id)
 
     @staticmethod
     def _derive_initial_prefix(url: str) -> str:
@@ -970,32 +1668,37 @@ class HarvesterService:
         try:
             dest_dir.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
-            logger.warning(
-                "Could not create retention folder %s: %s", dest_dir, exc)
+            logger.warning("Could not create retention folder %s: %s", dest_dir, exc)
             return
 
         retained = 0
-        for f in staging_dir.iterdir():
-            if not f.is_file() or f.suffix.lower() not in SUPPORTED_AUDIO_EXTENSIONS:
-                continue
+        for root_str, _dirnames, filenames in os.walk(staging_dir, followlinks=False):
+            root_path = Path(root_str)
+            for fname in filenames:
+                f = root_path / fname
+                if not f.is_file() or f.suffix.lower() not in SUPPORTED_AUDIO_EXTENSIONS:
+                    continue
 
-            target_file = dest_dir / f.name
-            if target_file.exists() and target_file.stat().st_size == f.stat().st_size:
-                continue
+                target_file = dest_dir / f.name
+                if (
+                    target_file.exists()
+                    and target_file.stat().st_size == f.stat().st_size
+                ):
+                    continue
 
-            try:
-                # Primary attempt: OS hardlink (0 bytes extra disk space, instant on same volume)
-                os.link(f, target_file)
-                retained += 1
-            except OSError:
                 try:
-                    # Fallback: cross-device/volume copy
-                    shutil.copy2(f, target_file)
+                    os.link(f, target_file)
                     retained += 1
-                except Exception as copy_err:
-                    logger.warning(
-                        "Failed retaining audio file %s: %s", f.name, copy_err)
+                except OSError:
+                    try:
+                        shutil.copy2(f, target_file)
+                        retained += 1
+                    except Exception as copy_err:
+                        logger.warning(
+                            "Failed retaining audio file %s: %s", f.name, copy_err
+                        )
 
         if retained > 0 and cb.on_log:
             cb.on_log(
-                f"[*] Retained {retained} whole audio track(s) in: {dest_dir}")
+                f"[*] Retained {retained} whole audio track(s) in: {dest_dir}"
+            )

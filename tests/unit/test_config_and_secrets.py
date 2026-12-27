@@ -20,6 +20,7 @@ from src.core.config.models import (
     AppSettings,
     BrowserCookieSource,
     ConfigurationError,
+    DownloadResilienceConfig,
     LocalMatchResult,
     MatchOptions,
     ScanCandidateRecord,
@@ -135,12 +136,75 @@ def test_app_settings_legacy_harvester_fields_backward_compatibility(tmp_path: P
 
     assert settings.cookies_browser == BrowserCookieSource.NONE
     assert settings.skip_already_fingerprinted is True
-    assert settings.extra_ytdlp_args == ""
+    assert not hasattr(settings, "extra_ytdlp_args")
+    assert settings.download_socket_timeout_seconds == 30
+    assert settings.download_max_retries == 5
+    assert settings.download_force_ipv4 is True
+    assert settings.download_request_delay_seconds == 0.5
 
     invalid_dict = dict(legacy_dict)
     invalid_dict["cookies_browser"] = "unsupported_browser"
     with pytest.raises(ConfigurationError, match="Invalid browser cookie source"):
         AppSettings.from_dict(invalid_dict, base_dir=tmp_path)
+
+
+def test_app_settings_download_resilience_defaults_and_legacy_extra_args_ignored(
+    tmp_path: Path,
+) -> None:
+    """Verify new resilience defaults, removal of extra_ytdlp_args, and legacy JSON tolerance."""
+    settings = AppSettings.default(tmp_path)
+
+    assert settings.max_concurrent_downloads == 2
+    assert settings.download_socket_timeout_seconds == 30
+    assert settings.download_max_retries == 5
+    assert settings.download_force_ipv4 is True
+    assert settings.download_request_delay_seconds == 0.5
+    assert not hasattr(settings, "extra_ytdlp_args")
+    assert "extra_ytdlp_args" not in settings.to_dict()
+
+    legacy_payload = settings.to_dict()
+    legacy_payload["extra_ytdlp_args"] = "--impersonate chrome"
+    restored = AppSettings.from_dict(legacy_payload, base_dir=tmp_path)
+
+    assert not hasattr(restored, "extra_ytdlp_args")
+    assert "extra_ytdlp_args" not in restored.to_dict()
+    assert restored.download_socket_timeout_seconds == 30
+    assert restored.download_max_retries == 5
+    assert restored.download_force_ipv4 is True
+    assert restored.download_request_delay_seconds == 0.5
+
+
+def test_download_resilience_config_defaults_and_bounds() -> None:
+    """Verify DownloadResilienceConfig defaults, immutability, and validation bounds."""
+    default_cfg = DownloadResilienceConfig()
+    assert default_cfg.socket_timeout_seconds == 30
+    assert default_cfg.max_retries == 5
+    assert default_cfg.force_ipv4 is True
+    assert default_cfg.request_delay_seconds == 0.5
+
+    custom_cfg = DownloadResilienceConfig(
+        socket_timeout_seconds=120,
+        max_retries=0,
+        force_ipv4=False,
+        request_delay_seconds=0.0,
+    )
+    assert custom_cfg.socket_timeout_seconds == 120
+    assert custom_cfg.max_retries == 0
+    assert custom_cfg.force_ipv4 is False
+    assert custom_cfg.request_delay_seconds == 0.0
+
+    with pytest.raises(ConfigurationError, match="socket_timeout_seconds"):
+        DownloadResilienceConfig(socket_timeout_seconds=4)
+    with pytest.raises(ConfigurationError, match="socket_timeout_seconds"):
+        DownloadResilienceConfig(socket_timeout_seconds=301)
+    with pytest.raises(ConfigurationError, match="max_retries"):
+        DownloadResilienceConfig(max_retries=-1)
+    with pytest.raises(ConfigurationError, match="max_retries"):
+        DownloadResilienceConfig(max_retries=21)
+    with pytest.raises(ConfigurationError, match="request_delay_seconds"):
+        DownloadResilienceConfig(request_delay_seconds=-0.1)
+    with pytest.raises(ConfigurationError, match="request_delay_seconds"):
+        DownloadResilienceConfig(request_delay_seconds=30.1)
 
 
 @pytest.mark.parametrize(
@@ -154,10 +218,16 @@ def test_app_settings_legacy_harvester_fields_backward_compatibility(tmp_path: P
         ),
         ({"max_concurrent_downloads": 0}, "max_concurrent_downloads must be >="),
         ({"fp_worker_count": -1}, "fp_worker_count must be >="),
+        ({"download_socket_timeout_seconds": 4}, "download_socket_timeout_seconds"),
+        ({"download_socket_timeout_seconds": 301}, "download_socket_timeout_seconds"),
+        ({"download_max_retries": -1}, "download_max_retries"),
+        ({"download_max_retries": 21}, "download_max_retries"),
+        ({"download_request_delay_seconds": -0.1}, "download_request_delay_seconds"),
+        ({"download_request_delay_seconds": 30.1}, "download_request_delay_seconds"),
     ],
 )
 def test_app_settings_rejects_invalid_numeric_bounds(
-    tmp_path: Path, kwargs: dict[str, int], expected_msg: str
+    tmp_path: Path, kwargs: dict[str, int | float], expected_msg: str
 ) -> None:
     """Verify that boundary violations raise ConfigurationError."""
     paths = WorkspacePaths.default(tmp_path)

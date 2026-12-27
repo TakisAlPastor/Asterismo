@@ -22,6 +22,7 @@ class HarvesterWorker(QObject):
     progress_updated = Signal(int, int, str)
     task_updated = Signal(int)
     backoff_triggered = Signal(float, str)
+    retry_banner_changed = Signal(str, bool)
     catalog_entry_added = Signal(object)  # PklzCatalogEntry
     queue_completed = Signal(object)  # HarvestRunSummary
     disk_completed = Signal(list)  # list[FingerprintBatchResult]
@@ -35,6 +36,8 @@ class HarvesterWorker(QObject):
         disk_folder: Path | None = None,
         disk_prefix: str = "",
         disk_split: bool | None = None,
+        retry_failed_only: bool = False,
+        task_ids: tuple[int, ...] | None = None,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
@@ -43,6 +46,8 @@ class HarvesterWorker(QObject):
         self._disk_folder = disk_folder
         self._disk_prefix = disk_prefix
         self._disk_split = disk_split
+        self._retry_failed_only = retry_failed_only
+        self._task_ids = tuple(task_ids) if task_ids is not None else None
 
     @Slot()
     def run(self) -> None:
@@ -54,12 +59,17 @@ class HarvesterWorker(QObject):
             on_task_updated=self.task_updated.emit,
             on_backoff=self.backoff_triggered.emit,
             on_catalog_entry_added=self.catalog_entry_added.emit,
+            on_retry_banner=self.retry_banner_changed.emit,
         )
 
         try:
             if self._mode == "queue":
-                summary: HarvestRunSummary = self._service.run_queue(
-                    callbacks=callbacks)
+                run_kwargs: dict[str, object] = {"callbacks": callbacks}
+                if self._task_ids is not None:
+                    run_kwargs["task_ids"] = self._task_ids
+                if self._retry_failed_only:
+                    run_kwargs["retry_failed_only"] = True
+                summary: HarvestRunSummary = self._service.run_queue(**run_kwargs)  # type: ignore[arg-type]
                 self.queue_completed.emit(summary)
             elif self._mode == "disk":
                 if self._disk_folder is None or not self._disk_folder.is_dir():

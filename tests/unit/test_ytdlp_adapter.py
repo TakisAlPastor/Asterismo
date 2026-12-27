@@ -7,8 +7,11 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from src.core.config.constants import YTDLP_BEST_AUDIO_FORMAT
-from src.core.config.models import BrowserCookieSource
+from src.core.config.constants import (
+    REDACTED_SECRET_PLACEHOLDER,
+    YTDLP_BEST_AUDIO_FORMAT,
+)
+from src.core.config.models import BrowserCookieSource, DownloadResilienceConfig
 from src.core.harvester.ytdlp_adapter import (
     YtDlpAdapter,
     YtDlpCancelledError,
@@ -233,3 +236,128 @@ def test_ytdlp_adapter_ffmpeg_location_configured_omitted_and_overridable() -> N
             extra_opts={"ffmpeg_location": override_path},
         ).extract_info("https://example.com/v1")
     assert opts_override["ffmpeg_location"] == override_path
+
+
+def test_ytdlp_adapter_resilience_opts_default_and_ipv6_and_zero_retries() -> None:
+    """Verify explicit socket_timeout, retry budgets, continuedl, and IPv4 source_address."""
+    payload = {"id": "v1", "title": "Track"}
+
+    # Default resilience config (force_ipv4=True, socket_timeout=30, max_retries=5)
+    default_opts: dict = {}
+    with patch("yt_dlp.YoutubeDL", side_effect=_capturing_ydl_factory(default_opts, payload)):
+        YtDlpAdapter().extract_info("https://example.com/v1")
+
+    assert default_opts["socket_timeout"] == 30
+    assert default_opts["retries"] == 5
+    assert default_opts["fragment_retries"] == 10
+    assert default_opts["extractor_retries"] == 3
+    assert default_opts["file_access_retries"] == 5
+    assert default_opts["continuedl"] is True
+    assert default_opts["source_address"] == "0.0.0.0"
+    assert "sleep_interval_requests" not in default_opts
+    assert set(default_opts["retry_sleep_functions"].keys()) == {
+        "http",
+        "fragment",
+        "extractor",
+        "file_access",
+    }
+
+    # force_ipv4=False omits source_address; max_retries=0 disables all retry counters
+    ipv6_opts: dict = {}
+    resilience = DownloadResilienceConfig(
+        socket_timeout_seconds=45,
+        max_retries=0,
+        force_ipv4=False,
+        request_delay_seconds=0.0,
+    )
+    with patch("yt_dlp.YoutubeDL", side_effect=_capturing_ydl_factory(ipv6_opts, payload)):
+        YtDlpAdapter(resilience=resilience).extract_info("https://example.com/v1")
+
+    assert ipv6_opts["socket_timeout"] == 45
+    assert ipv6_opts["retries"] == 0
+    assert ipv6_opts["fragment_retries"] == 0
+    assert ipv6_opts["extractor_retries"] == 0
+    assert ipv6_opts["file_access_retries"] == 0
+    assert ipv6_opts["continuedl"] is True
+    assert "source_address" not in ipv6_opts
+
+
+def test_ytdlp_adapter_cooperative_retry_sleep_interrupts_on_cancel_event() -> None:
+    """Verify retry_sleep_functions wait cooperatively and abort immediately on cancel_event."""
+    cancel_event = threading.Event()
+    captured_opts: dict = {}
+
+    def _fake_init(opts: dict) -> MagicMock:
+        captured_opts.update(opts)
+        mock_ydl = MagicMock()
+        mock_ydl.__enter__.return_value = mock_ydl
+
+        def _trigger_retry_sleep(*_args: object, **_kwargs: object) -> dict:
+            # Signal cancel on a short timer so cooperative wait aborts promptly
+            timer = threading.Timer(0.03, cancel_event.set)
+            timer.start()
+            try:
+                opts["retry_sleep_functions"]["http"](4)  # 2**4 = 16s without cancel
+            finally:
+                timer.cancel()
+            return {"id": "v1"}
+
+        mock_ydl.extract_info.side_effect = _trigger_retry_sleep
+        return mock_ydl
+
+    with patch("yt_dlp.YoutubeDL", side_effect=_fake_init):
+        with pytest.raises(YtDlpCancelledError):
+            YtDlpAdapter().extract_info(
+                "https://example.com/v1", cancel_event=cancel_event
+            )
+
+
+def test_ytdlp_adapter_extract_info_reraises_cancelled_error_unwrapped() -> None:
+    """Verify extract_info re-raises YtDlpCancelledError directly instead of wrapping as YtDlpError."""
+    adapter = YtDlpAdapter()
+
+    with patch("yt_dlp.YoutubeDL") as mock_ydl_cls:
+        mock_ydl = MagicMock()
+        mock_ydl.__enter__.return_value = mock_ydl
+        mock_ydl.extract_info.side_effect = YtDlpCancelledError("stop requested")
+        mock_ydl_cls.return_value = mock_ydl
+
+        with pytest.raises(YtDlpCancelledError, match="stop requested"):
+            adapter.extract_info("https://example.com/playlist")
+
+
+def test_ytdlp_adapter_retry_logger_forwards_and_redacts_secrets() -> None:
+    """Verify custom yt-dlp logger forwards debug retries, warnings, and errors with redaction."""
+    logged: list[str] = []
+    captured_opts: dict = {}
+
+    with patch(
+        "yt_dlp.YoutubeDL",
+        side_effect=_capturing_ydl_factory(captured_opts, {"id": "v1"}),
+    ):
+        YtDlpAdapter(on_log=logged.append).extract_info("https://example.com/v1")
+
+    ydl_logger = captured_opts["logger"]
+    # Routine non-retry debug noise is ignored
+    ydl_logger.debug("[youtube] Extracting URL: https://example.com/v1")
+    assert logged == []
+
+    # Retry debug notice with embedded credentials and sensitive query tokens is forwarded and redacted
+    ydl_logger.debug(
+        "[download] Got error: timed out. Retrying (1/5) https://alice:s3cr3t@cdn.example.com/a.m4a?token=abc123&sig=xyz&v=1"
+    )
+    ydl_logger.warning(
+        "WARNING: proxy https://bob:hunter2@proxy.local/get?api_key=k999&password=pw1 failed"
+    )
+    ydl_logger.error(
+        "ERROR: auth failure at https://cdn.example.com/dl?auth=tok99&cookie=c1&secret=shh"
+    )
+
+    assert len(logged) == 3
+    joined = "\n".join(logged)
+    for secret in ("alice:s3cr3t", "abc123", "xyz", "bob:hunter2", "k999", "pw1", "tok99", "c1", "shh"):
+        assert secret not in joined
+    assert REDACTED_SECRET_PLACEHOLDER in logged[0]
+    assert REDACTED_SECRET_PLACEHOLDER in logged[1]
+    assert REDACTED_SECRET_PLACEHOLDER in logged[2]
+    assert "v=1" in logged[0]

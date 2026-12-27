@@ -1,15 +1,20 @@
 """Unit tests for WebDirectoryCrawler parsing, pooling, BFS traversal, and downloads."""
 from __future__ import annotations
 
+import datetime
+from email.utils import format_datetime
 import threading
+import time
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
 
+from src.core.config.models import DownloadResilienceConfig
 from src.core.harvester.web_crawler import (
     WebCrawlerCancelledError,
+    WebCrawlerError,
     WebDirectoryCrawler,
     parse_listing_date,
 )
@@ -234,3 +239,314 @@ def test_web_crawler_traverses_directories_breadth_first() -> None:
         "https://example.com/root/dir_b/b.mp3",
         "https://example.com/root/dir_a/sub_a1/sub.mp3",
     ]
+
+
+def test_web_crawler_client_configures_granular_timeout_and_optional_ipv4() -> None:
+    """Verify owned httpx.Client uses granular Timeout and optional IPv4 transport binding."""
+    captured_kwargs: list[dict] = []
+    real_client_cls = httpx.Client
+
+    def _capture_client(*_args: object, **kwargs: object) -> MagicMock:
+        captured_kwargs.append(dict(kwargs))
+        client = MagicMock(spec=real_client_cls)
+        client.is_closed = False
+        resp = MagicMock()
+        resp.text = _APACHE_HTML
+        resp.url = "https://example.com/media/music/"
+        resp.status_code = 200
+        resp.raise_for_status.return_value = None
+        client.get.return_value = resp
+        return client
+
+    with patch("src.core.harvester.web_crawler.httpx.Client", side_effect=_capture_client):
+        ipv4_cfg = DownloadResilienceConfig(
+            socket_timeout_seconds=45,
+            max_retries=2,
+            force_ipv4=True,
+            request_delay_seconds=0.0,
+        )
+        WebDirectoryCrawler(resilience=ipv4_cfg).crawl(
+            "https://example.com/media/music/", max_depth=0
+        )
+
+        ipv6_cfg = DownloadResilienceConfig(
+            socket_timeout_seconds=10,
+            max_retries=2,
+            force_ipv4=False,
+            request_delay_seconds=0.0,
+        )
+        WebDirectoryCrawler(resilience=ipv6_cfg).crawl(
+            "https://example.com/media/music/", max_depth=0
+        )
+
+    assert len(captured_kwargs) == 2
+    timeout_v4 = captured_kwargs[0]["timeout"]
+    assert isinstance(timeout_v4, httpx.Timeout)
+    assert timeout_v4.connect == 15.0
+    assert timeout_v4.read == 45.0
+    assert timeout_v4.write == 45.0
+    assert timeout_v4.pool == 15.0
+    assert isinstance(captured_kwargs[0]["transport"], httpx.HTTPTransport)
+
+    timeout_v6 = captured_kwargs[1]["timeout"]
+    assert isinstance(timeout_v6, httpx.Timeout)
+    assert timeout_v6.connect == 10.0
+    assert timeout_v6.read == 10.0
+    assert "transport" not in captured_kwargs[1]
+
+
+def test_web_crawler_cooperative_request_delay_aborts_on_cancel(tmp_path: Path) -> None:
+    """Verify request_delay_seconds pacing waits cooperatively and interrupts on cancel_event."""
+    cancel_event = threading.Event()
+    transport = httpx.MockTransport(lambda _req: httpx.Response(200, content=b"DATA"))
+    cfg = DownloadResilienceConfig(
+        socket_timeout_seconds=10,
+        max_retries=1,
+        force_ipv4=True,
+        request_delay_seconds=5.0,
+    )
+    timer = threading.Timer(0.05, cancel_event.set)
+    timer.start()
+    start = time.monotonic()
+    try:
+        with httpx.Client(transport=transport) as client:
+            crawler = WebDirectoryCrawler(http_client=client, resilience=cfg)
+            with pytest.raises(WebCrawlerCancelledError):
+                crawler.download_file(
+                    "https://example.com/track.mp3",
+                    tmp_path / "track.mp3",
+                    cancel_event=cancel_event,
+                )
+    finally:
+        timer.cancel()
+    elapsed = time.monotonic() - start
+    assert elapsed < 1.0
+
+
+def test_web_crawler_root_crawl_retries_and_raises_while_subfolder_errors_nonfatal() -> None:
+    """Verify root URL retries transient errors and raises on exhaustion, while subfolders stay non-fatal."""
+    # Case 1: Root fails once with ReadTimeout, then succeeds; subfolder 500 is non-fatal
+    root_attempts = 0
+
+    def _handler_recover(request: httpx.Request) -> httpx.Response:
+        nonlocal root_attempts
+        url = str(request.url)
+        if url == "https://example.com/root/":
+            root_attempts += 1
+            if root_attempts == 1:
+                raise httpx.ReadTimeout("root timeout")
+            return httpx.Response(
+                200,
+                text=(
+                    "<html><head><title>Index of /root/</title></head><body>"
+                    '<a href="bad_sub/">bad_sub/</a><a href="ok.mp3">ok.mp3</a>'
+                    "</body></html>"
+                ),
+            )
+        return httpx.Response(500, text="subfolder error")
+
+    cfg = DownloadResilienceConfig(
+        socket_timeout_seconds=10,
+        max_retries=1,
+        request_delay_seconds=0.0,
+    )
+    with patch("src.core.harvester.web_crawler.time.sleep"):
+        with httpx.Client(transport=httpx.MockTransport(_handler_recover)) as client:
+            crawler = WebDirectoryCrawler(http_client=client, resilience=cfg)
+            files = crawler.crawl("https://example.com/root/", max_depth=2)
+    assert root_attempts == 2
+    assert [u for u, _ in files] == ["https://example.com/root/ok.mp3"]
+
+    # Case 2: Root exhausts retries -> raises WebCrawlerError
+    fail_attempts = 0
+
+    def _handler_always_timeout(_request: httpx.Request) -> httpx.Response:
+        nonlocal fail_attempts
+        fail_attempts += 1
+        raise httpx.ReadTimeout("still timing out")
+
+    with patch("src.core.harvester.web_crawler.time.sleep"):
+        with httpx.Client(transport=httpx.MockTransport(_handler_always_timeout)) as client:
+            crawler = WebDirectoryCrawler(http_client=client, resilience=cfg)
+            with pytest.raises(WebCrawlerError):
+                crawler.crawl("https://example.com/root/", max_depth=1)
+    assert fail_attempts == 2
+
+
+def test_web_crawler_download_206_range_resume_and_safe_content_length(
+    tmp_path: Path,
+) -> None:
+    """Verify transient mid-stream failure resumes via Range 206 with cumulative progress and safe Content-Length."""
+    full_payload = b"AAAAABBBBB"
+    seen_ranges: list[str | None] = []
+
+    class _InterruptingStream(httpx.SyncByteStream):
+        def __iter__(self):
+            yield b"AAAAA"
+            raise httpx.ReadTimeout("mid-stream timeout")
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        rng = request.headers.get("range")
+        seen_ranges.append(rng)
+        if rng is None:
+            return httpx.Response(
+                200,
+                headers={"Content-Length": str(len(full_payload))},
+                stream=_InterruptingStream(),
+            )
+        # Second attempt: 206 Partial Content with remaining bytes and non-numeric Content-Length test
+        return httpx.Response(
+            206,
+            headers={"Content-Length": "5"},
+            content=b"BBBBB",
+        )
+
+    cfg = DownloadResilienceConfig(max_retries=2, request_delay_seconds=0.0)
+    progress: list[tuple[int, int]] = []
+    target = tmp_path / "resumed.mp3"
+
+    with patch("src.core.harvester.web_crawler.time.sleep"):
+        with httpx.Client(transport=httpx.MockTransport(_handler)) as client:
+            crawler = WebDirectoryCrawler(http_client=client, resilience=cfg)
+            saved = crawler.download_file(
+                "https://example.com/resumed.mp3",
+                target,
+                progress_callback=lambda dl, tot: progress.append((dl, tot)),
+            )
+
+    assert saved == target
+    assert target.read_bytes() == full_payload
+    assert not target.with_name(target.name + ".part").exists()
+    assert seen_ranges == [None, "bytes=5-"]
+    assert progress[-1] == (10, 10)
+
+    # Non-numeric / missing Content-Length on 206 does not crash
+    part_file = tmp_path / "nolength.mp3.part"
+    part_file.write_bytes(b"1234")
+    progress_no_cl: list[tuple[int, int]] = []
+    with httpx.Client(
+        transport=httpx.MockTransport(
+            lambda _req: httpx.Response(
+                206, headers={"Content-Length": "not-a-number"}, content=b"5678"
+            )
+        )
+    ) as client:
+        crawler = WebDirectoryCrawler(http_client=client, resilience=cfg)
+        saved2 = crawler.download_file(
+            "https://example.com/nolength.mp3",
+            tmp_path / "nolength.mp3",
+            progress_callback=lambda dl, tot: progress_no_cl.append((dl, tot)),
+        )
+    assert saved2.read_bytes() == b"12345678"
+    assert progress_no_cl[-1] == (8, 0)
+
+
+def test_web_crawler_download_200_and_416_clean_restart(tmp_path: Path) -> None:
+    """Verify server returning 200 OK or 416 restarts cleanly from byte 0 without duplicating bytes."""
+    cfg = DownloadResilienceConfig(max_retries=2, request_delay_seconds=0.0)
+
+    # 200 OK ignoring Range header overwrites stale .part
+    target_200 = tmp_path / "ignore_range.mp3"
+    target_200.with_name(target_200.name + ".part").write_bytes(b"STALE")
+    with httpx.Client(
+        transport=httpx.MockTransport(
+            lambda _req: httpx.Response(
+                200, headers={"Content-Length": "7"}, content=b"FRESH!!"
+            )
+        )
+    ) as client:
+        crawler = WebDirectoryCrawler(http_client=client, resilience=cfg)
+        crawler.download_file("https://example.com/ignore_range.mp3", target_200)
+    assert target_200.read_bytes() == b"FRESH!!"
+
+    # 416 Range Not Satisfiable unlinks .part and retries once without Range
+    target_416 = tmp_path / "bad_range.mp3"
+    target_416.with_name(target_416.name + ".part").write_bytes(b"OVERFLOW_BYTES")
+    seen_ranges: list[str | None] = []
+
+    def _handler_416(request: httpx.Request) -> httpx.Response:
+        rng = request.headers.get("range")
+        seen_ranges.append(rng)
+        if rng is not None:
+            return httpx.Response(416)
+        return httpx.Response(200, headers={"Content-Length": "4"}, content=b"GOOD")
+
+    with httpx.Client(transport=httpx.MockTransport(_handler_416)) as client:
+        crawler = WebDirectoryCrawler(http_client=client, resilience=cfg)
+        crawler.download_file("https://example.com/bad_range.mp3", target_416)
+    assert seen_ranges == ["bytes=14-", None]
+    assert target_416.read_bytes() == b"GOOD"
+
+
+def test_web_crawler_download_honors_retry_after_delta_and_http_date_capped(
+    tmp_path: Path,
+) -> None:
+    """Verify Retry-After delta-seconds and HTTP-date headers are honored and capped at 120s."""
+    cfg = DownloadResilienceConfig(max_retries=3, request_delay_seconds=0.0)
+    future_http_date = format_datetime(
+        datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=300),
+        usegmt=True,
+    )
+    attempts = 0
+
+    def _handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return httpx.Response(429, headers={"Retry-After": "15"})
+        if attempts == 2:
+            return httpx.Response(503, headers={"Retry-After": future_http_date})
+        return httpx.Response(200, headers={"Content-Length": "2"}, content=b"OK")
+
+    waited: list[float] = []
+    with patch(
+        "src.core.harvester.web_crawler.time.sleep",
+        side_effect=lambda secs: waited.append(secs),
+    ):
+        with httpx.Client(transport=httpx.MockTransport(_handler)) as client:
+            crawler = WebDirectoryCrawler(http_client=client, resilience=cfg)
+            target = tmp_path / "retry_after.mp3"
+            crawler.download_file("https://example.com/retry_after.mp3", target)
+
+    assert target.read_bytes() == b"OK"
+    assert len(waited) == 2
+    assert waited[0] == 15.0
+    assert waited[1] == 120.0
+
+
+def test_web_crawler_mid_stream_cancellation_preserves_part_file_closed(
+    tmp_path: Path,
+) -> None:
+    """Verify mid-stream cancellation closes the file handle and preserves .part bytes on disk."""
+    cancel_event = threading.Event()
+
+    class _TwoChunkStream(httpx.SyncByteStream):
+        def __iter__(self):
+            yield b"FIRST_CHUNK"
+            cancel_event.set()
+            yield b"SECOND_CHUNK"
+
+    cfg = DownloadResilienceConfig(max_retries=2, request_delay_seconds=0.0)
+    target = tmp_path / "mid_cancel.mp3"
+    part_path = target.with_name(target.name + ".part")
+
+    with httpx.Client(
+        transport=httpx.MockTransport(
+            lambda _req: httpx.Response(200, stream=_TwoChunkStream())
+        )
+    ) as client:
+        crawler = WebDirectoryCrawler(http_client=client, resilience=cfg)
+        with pytest.raises(WebCrawlerCancelledError):
+            crawler.download_file(
+                "https://example.com/mid_cancel.mp3",
+                target,
+                cancel_event=cancel_event,
+            )
+
+    assert not target.exists()
+    assert part_path.exists()
+    assert part_path.read_bytes() == b"FIRST_CHUNK"
+    # Verify handle is closed by renaming cleanly
+    renamed = tmp_path / "renamed_part.tmp"
+    part_path.replace(renamed)
+    assert renamed.read_bytes() == b"FIRST_CHUNK"

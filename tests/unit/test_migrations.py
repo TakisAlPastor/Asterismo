@@ -13,6 +13,7 @@ from src.core.config.constants import (
     MIGRATION_V3_VERSION,
     MIGRATION_V4_VERSION,
     MIGRATION_V5_VERSION,
+    MIGRATION_V6_VERSION,
 )
 from src.core.database.connection import DatabaseError, DatabaseManager
 from src.core.database.migrations import (
@@ -22,6 +23,7 @@ from src.core.database.migrations import (
     MIGRATION_V3,
     MIGRATION_V4,
     MIGRATION_V5,
+    MIGRATION_V6,
     Migration,
     MigrationManager,
 )
@@ -432,3 +434,127 @@ class TestAtomicMigrations:
             (catalog_id,),
         )
         assert cache_after is not None and cache_after["track_names_json"] == '["Track 1", "Track 2"]'
+
+    @pytest.mark.parametrize("use_memory", [False, True], ids=["file_wal", "memory"])
+    def test_migration_v6_upgrade_from_v5_and_rollback(
+        self, tmp_path: Path, use_memory: bool
+    ) -> None:
+        """V5->V6 adds resilience tracking columns preserving rows and V6->V5 rolls back cleanly."""
+        target: Path | str = MEMORY_DB_TARGET if use_memory else tmp_path / "v6_upgrade.db"
+        db = DatabaseManager(target)
+        try:
+            v5_manager = MigrationManager(
+                db,
+                migrations=(MIGRATION_V1, MIGRATION_V2, MIGRATION_V3, MIGRATION_V4, MIGRATION_V5),
+            )
+            assert v5_manager.apply_all() == 5
+            assert v5_manager.current_version() == MIGRATION_V5_VERSION
+
+            # Seed existing V5 rows before upgrading to V6
+            db.execute(
+                """
+                INSERT INTO harvest_queue (
+                    raw_url, normalized_url, source_type, prefix_label, title, status,
+                    total_items, completed_items, skipped_items
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
+                """,
+                (
+                    "https://example.com/playlist",
+                    "https://example.com/playlist",
+                    "ytdlp_url",
+                    "legacy_pack",
+                    "Legacy Playlist",
+                    "pending",
+                    3,
+                    1,
+                    0,
+                ),
+            )
+            task_row = db.query_one(
+                "SELECT id FROM harvest_queue WHERE normalized_url = ?;",
+                ("https://example.com/playlist",),
+            )
+            assert task_row is not None
+            task_id = int(task_row["id"])
+
+            db.execute(
+                """
+                INSERT INTO harvest_items (
+                    task_id, item_key, title, source_url, duration_seconds, status
+                ) VALUES (?, ?, ?, ?, ?, ?);
+                """,
+                (task_id, "yt:legacy1", "Legacy Track", "https://example.com/1", 120.0, "pending"),
+            )
+
+            v6_manager = MigrationManager(db, migrations=ALL_MIGRATIONS)
+            assert MIGRATION_V6 in ALL_MIGRATIONS
+            assert v6_manager.apply_all() == 1
+            assert v6_manager.current_version() == MIGRATION_V6_VERSION
+
+            # Verify new columns and preserved rows with defaults
+            queue_cols = {
+                str(r["name"]) for r in db.query_all("PRAGMA table_info(harvest_queue);")
+            }
+            item_cols = {
+                str(r["name"]) for r in db.query_all("PRAGMA table_info(harvest_items);")
+            }
+            assert "failed_items" in queue_cols
+            assert {"error_message", "local_path"}.issubset(item_cols)
+
+            preserved_task = db.query_one(
+                "SELECT title, completed_items, failed_items FROM harvest_queue WHERE id = ?;",
+                (task_id,),
+            )
+            assert preserved_task is not None
+            assert preserved_task["title"] == "Legacy Playlist"
+            assert preserved_task["completed_items"] == 1
+            assert preserved_task["failed_items"] == 0
+
+            preserved_item = db.query_one(
+                "SELECT title, error_message, local_path FROM harvest_items WHERE item_key = ?;",
+                ("yt:legacy1",),
+            )
+            assert preserved_item is not None
+            assert preserved_item["title"] == "Legacy Track"
+            assert preserved_item["error_message"] == ""
+            assert preserved_item["local_path"] == ""
+
+            # Verify writing to new columns succeeds
+            db.execute(
+                "UPDATE harvest_queue SET failed_items = ? WHERE id = ?;",
+                (2, task_id),
+            )
+            db.execute(
+                "UPDATE harvest_items SET error_message = ?, local_path = ? WHERE item_key = ?;",
+                ("socket timeout", "/tmp/staged.m4a", "yt:legacy1"),
+            )
+
+            # Rollback V6 -> V5 drops the new columns while preserving existing rows
+            assert v6_manager.rollback_to(MIGRATION_V5_VERSION) == 1
+            assert v6_manager.current_version() == MIGRATION_V5_VERSION
+
+            queue_cols_after = {
+                str(r["name"]) for r in db.query_all("PRAGMA table_info(harvest_queue);")
+            }
+            item_cols_after = {
+                str(r["name"]) for r in db.query_all("PRAGMA table_info(harvest_items);")
+            }
+            assert "failed_items" not in queue_cols_after
+            assert "error_message" not in item_cols_after
+            assert "local_path" not in item_cols_after
+
+            row_after = db.query_one(
+                "SELECT title, completed_items FROM harvest_queue WHERE id = ?;",
+                (task_id,),
+            )
+            assert row_after is not None
+            assert row_after["title"] == "Legacy Playlist"
+            assert row_after["completed_items"] == 1
+
+            item_after = db.query_one(
+                "SELECT title FROM harvest_items WHERE item_key = ?;",
+                ("yt:legacy1",),
+            )
+            assert item_after is not None and item_after["title"] == "Legacy Track"
+        finally:
+            db.close()

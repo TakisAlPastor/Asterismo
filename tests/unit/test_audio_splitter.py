@@ -492,3 +492,77 @@ def test_process_directory_cancellation_during_parallel_slicing_is_non_blocking(
     assert elapsed < 1.0
     assert (tmp_path / "a_fast.mp3").exists()
     assert not (tmp_path / "a_fast_split_000m-006m.mp3").exists()
+
+
+def test_process_directory_populates_source_map_for_split_and_unsplit_recursive(
+    tmp_path: Path,
+) -> None:
+    """Verify source_map maps every original audio path (split and unsplit) to resulting piece paths."""
+    mock_runner = MagicMock(spec=SilentProcessRunner)
+    mock_locator = MagicMock(spec=BinaryLocator)
+    mock_locator.locate.side_effect = lambda name: Path(f"/bin/{name}")
+
+    dir_a = tmp_path / "item_aaa"
+    dir_b = tmp_path / "item_bbb"
+    dir_c = tmp_path / "item_ccc"
+    for d in (dir_a, dir_b, dir_c):
+        d.mkdir()
+
+    long_track = dir_a / "long_mix.mp3"
+    short_track = dir_b / "short_song.wav"
+    unreadable_track = dir_c / "broken.m4a"
+    for f in (long_track, short_track, unreadable_track):
+        f.write_bytes(b"AUDIO")
+
+    service = AudioSplitterService(runner=mock_runner, locator=mock_locator)
+
+    # First check split_enabled=False maps each input to itself
+    disabled_summary = service.process_directory(
+        tmp_path, recursive=True, split_enabled=False
+    )
+    assert disabled_summary.source_map == {
+        long_track: (long_track,),
+        short_track: (short_track,),
+        unreadable_track: (unreadable_track,),
+    }
+
+    # Now run with split_enabled=True recursively
+    def _fake_run(cmd: list[str], **kwargs: object) -> ProcessResult:
+        exe = Path(cmd[0]).name
+        if "ffprobe" in exe:
+            target_name = Path(cmd[-1]).name
+            if target_name == "long_mix.mp3":
+                return ProcessResult(0, "750.0\n", "", tuple(cmd))
+            if target_name == "short_song.wav":
+                return ProcessResult(0, "180.0\n", "", tuple(cmd))
+            return ProcessResult(1, "", "corrupt", tuple(cmd))
+
+        # ffmpeg slice
+        Path(cmd[-1]).write_bytes(b"SLICE_BYTES")
+        return ProcessResult(0, "", "", tuple(cmd))
+
+    mock_runner.run.side_effect = _fake_run
+
+    summary = service.process_directory(
+        tmp_path,
+        recursive=True,
+        split_enabled=True,
+        threshold_seconds=720,
+        segment_seconds=360,
+        worker_count=2,
+    )
+
+    expected_pieces = (
+        dir_a / "long_mix_split_000m-006m.mp3",
+        dir_a / "long_mix_split_006m-012m30s.mp3",
+    )
+    assert summary.source_map == {
+        long_track: expected_pieces,
+        short_track: (short_track,),
+        unreadable_track: (unreadable_track,),
+    }
+    assert summary.resulting_files == (
+        *expected_pieces,
+        short_track,
+        unreadable_track,
+    )

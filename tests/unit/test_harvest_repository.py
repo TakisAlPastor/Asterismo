@@ -4,8 +4,10 @@ from __future__ import annotations
 import pytest
 
 from src.core.config.models import (
+    ConfigurationError,
     HarvestItemStatus,
     HarvestSourceType,
+    HarvestTask,
     HarvestTaskStatus,
 )
 from src.core.database.connection import DatabaseError, DatabaseManager
@@ -223,3 +225,136 @@ def test_harvest_repository_sql_injection_prevented(
 
     assert repo.get_task_by_id(task.id) is not None
     assert len(repo.list_items_for_task(task.id)) == 1
+
+
+def test_harvest_task_partial_status_and_failed_items_validation() -> None:
+    """Verify HarvestTaskStatus.PARTIAL and HarvestTask.failed_items bounds."""
+    task = HarvestTask(
+        id=1,
+        raw_url="https://example.com/list",
+        normalized_url="https://example.com/list",
+        source_type=HarvestSourceType.YTDLP_URL,
+        prefix_label="list",
+        status=HarvestTaskStatus.PARTIAL,
+        total_items=10,
+        completed_items=8,
+        failed_items=2,
+    )
+    assert task.status == HarvestTaskStatus.PARTIAL
+    assert task.status.value == "partial"
+    assert task.failed_items == 2
+
+    with pytest.raises(ConfigurationError, match="failed_items must be >= 0"):
+        HarvestTask(
+            id=2,
+            raw_url="https://example.com/list",
+            normalized_url="https://example.com/list",
+            source_type=HarvestSourceType.YTDLP_URL,
+            prefix_label="list",
+            failed_items=-1,
+        )
+
+
+def test_harvest_repository_resilience_lifecycle_and_reset(
+    memory_db: DatabaseManager,
+) -> None:
+    """Verify PARTIAL status, failed_items, mark_items_downloaded/failed/fingerprinted, and reset."""
+    repo = HarvestRepository(memory_db)
+
+    task = repo.enqueue_task(
+        raw_url="https://example.com/album",
+        normalized_url="https://example.com/album",
+        source_type=HarvestSourceType.YTDLP_URL,
+        prefix_label="album",
+        title="Album",
+    )
+    assert task.id is not None
+    assert task.failed_items == 0
+
+    repo.upsert_items_batch(
+        [
+            HarvestItemUpsertSpec(
+                task_id=task.id,
+                item_key="yt:track_ok",
+                title="Track OK",
+                source_url="https://example.com/ok",
+            ),
+            HarvestItemUpsertSpec(
+                task_id=task.id,
+                item_key="yt:track_fail",
+                title="Track Fail",
+                source_url="https://example.com/fail",
+            ),
+            HarvestItemUpsertSpec(
+                task_id=task.id,
+                item_key="yt:track_staged",
+                title="Track Staged",
+                source_url="https://example.com/staged",
+            ),
+        ]
+    )
+
+    # Mark downloaded with staged local_path
+    downloaded_count = repo.mark_items_downloaded(
+        {
+            "yt:track_ok": "/tmp/.staging_task_1/aaa/ok.m4a",
+            "yt:track_staged": "/tmp/.staging_task_1/ccc/staged.m4a",
+        }
+    )
+    assert downloaded_count == 2
+    assert repo.mark_items_downloaded({}) == 0
+
+    items_by_key = {it.item_key: it for it in repo.list_items_for_task(task.id)}
+    assert items_by_key["yt:track_ok"].status == HarvestItemStatus.DOWNLOADED
+    assert items_by_key["yt:track_ok"].local_path == "/tmp/.staging_task_1/aaa/ok.m4a"
+    assert items_by_key["yt:track_ok"].error_message == ""
+
+    # Mark failed keyed by item_key
+    failed_count = repo.mark_items_failed(
+        {"yt:track_fail": "HTTP Error 404: Not Found"}
+    )
+    assert failed_count == 1
+    assert repo.mark_items_failed({}) == 0
+
+    items_by_key = {it.item_key: it for it in repo.list_items_for_task(task.id)}
+    assert items_by_key["yt:track_fail"].status == HarvestItemStatus.FAILED
+    assert items_by_key["yt:track_fail"].error_message == "HTTP Error 404: Not Found"
+
+    # Mark fingerprinted clears error_message and local_path
+    repo.mark_items_failed({"yt:track_ok": "previous transient timeout"})
+    fp_count = repo.mark_items_fingerprinted(
+        ["yt:track_ok"], pklz_filename="album-1.pklz"
+    )
+    assert fp_count == 1
+    items_by_key = {it.item_key: it for it in repo.list_items_for_task(task.id)}
+    assert items_by_key["yt:track_ok"].status == HarvestItemStatus.FINGERPRINTED
+    assert items_by_key["yt:track_ok"].pklz_filename == "album-1.pklz"
+    assert items_by_key["yt:track_ok"].error_message == ""
+    assert items_by_key["yt:track_ok"].local_path == ""
+
+    # Update task progress with failed_items and PARTIAL status
+    repo.update_task_progress(task.id, completed_items=1, skipped_items=0, failed_items=1)
+    repo.update_task_status(
+        task.id, HarvestTaskStatus.PARTIAL, error_message="1 track failed"
+    )
+    partial_task = repo.get_task_by_id(task.id)
+    assert partial_task is not None
+    assert partial_task.status == HarvestTaskStatus.PARTIAL
+    assert partial_task.completed_items == 1
+    assert partial_task.failed_items == 1
+    assert partial_task.error_message == "1 track failed"
+    assert [t.id for t in repo.list_tasks(status=HarvestTaskStatus.PARTIAL)] == [task.id]
+
+    # Reset task to pending resets failed_items, task error_message, and FAILED items only
+    repo.reset_task_to_pending(task.id)
+    reset_task = repo.get_task_by_id(task.id)
+    assert reset_task is not None
+    assert reset_task.status == HarvestTaskStatus.PENDING
+    assert reset_task.failed_items == 0
+    assert reset_task.error_message == ""
+
+    items_after_reset = {it.item_key: it for it in repo.list_items_for_task(task.id)}
+    assert items_after_reset["yt:track_fail"].status == HarvestItemStatus.PENDING
+    assert items_after_reset["yt:track_fail"].error_message == ""
+    assert items_after_reset["yt:track_ok"].status == HarvestItemStatus.FINGERPRINTED
+    assert items_after_reset["yt:track_staged"].status == HarvestItemStatus.DOWNLOADED

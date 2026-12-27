@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import sqlite3
-from typing import Sequence
+from typing import Mapping, Sequence
 
 from src.core.config.models import (
     HarvestItemRecord,
@@ -62,11 +62,12 @@ class HarvestRepository:
             total_items,
             completed_items,
             skipped_items,
+            failed_items,
             error_message,
             created_at,
             updated_at
         )
-        VALUES (?, ?, ?, ?, ?, ?, 0, 0, 0, '', datetime('now'), datetime('now'));
+        VALUES (?, ?, ?, ?, ?, ?, 0, 0, 0, 0, '', datetime('now'), datetime('now'));
         """
         try:
             cursor = self._db.execute(
@@ -167,16 +168,47 @@ class HarvestRepository:
         task_id: int,
         completed_items: int,
         skipped_items: int,
+        failed_items: int = 0,
     ) -> None:
         """Update processed items progress counts."""
         sql = """
         UPDATE harvest_queue
         SET completed_items = ?,
             skipped_items = ?,
+            failed_items = ?,
             updated_at = datetime('now')
         WHERE id = ?;
         """
-        self._db.execute(sql, (completed_items, skipped_items, task_id))
+        self._db.execute(
+            sql, (completed_items, skipped_items, failed_items, task_id)
+        )
+
+    def reset_task_to_pending(self, task_id: int) -> None:
+        """Reset a task to PENDING, clearing failed counts/errors and resetting FAILED items."""
+        queue_sql = """
+        UPDATE harvest_queue
+        SET status = ?,
+            failed_items = 0,
+            error_message = '',
+            updated_at = datetime('now')
+        WHERE id = ?;
+        """
+        items_sql = """
+        UPDATE harvest_items
+        SET status = ?,
+            error_message = ''
+        WHERE task_id = ? AND status = ?;
+        """
+        with self._db.transaction() as conn:
+            conn.execute(queue_sql, (HarvestTaskStatus.PENDING.value, task_id))
+            conn.execute(
+                items_sql,
+                (
+                    HarvestItemStatus.PENDING.value,
+                    task_id,
+                    HarvestItemStatus.FAILED.value,
+                ),
+            )
 
     def delete_task(self, task_id: int) -> bool:
         """Delete task from queue. Automatically cascades to harvest_items.
@@ -276,6 +308,63 @@ class HarvestRepository:
             conn.executemany(sql, rows)
         return len(rows)
 
+    def mark_items_downloaded(
+        self,
+        item_paths: Mapping[str, str],
+    ) -> int:
+        """Batch-update items to DOWNLOADED status with their staged local paths."""
+        if not item_paths:
+            return 0
+
+        sql = """
+        UPDATE harvest_items
+        SET status = ?,
+            local_path = ?,
+            error_message = ''
+        WHERE item_key = ?;
+        """
+        count = 0
+        with self._db.transaction() as conn:
+            for item_key, local_path in item_paths.items():
+                cursor = conn.execute(
+                    sql,
+                    (
+                        HarvestItemStatus.DOWNLOADED.value,
+                        local_path,
+                        item_key,
+                    ),
+                )
+                count += cursor.rowcount
+        return count
+
+    def mark_items_failed(
+        self,
+        failures: Mapping[str, str],
+    ) -> int:
+        """Batch-update items to FAILED status with error messages keyed by item_key."""
+        if not failures:
+            return 0
+
+        sql = """
+        UPDATE harvest_items
+        SET status = ?,
+            error_message = ?
+        WHERE item_key = ?;
+        """
+        count = 0
+        with self._db.transaction() as conn:
+            for item_key, error_message in failures.items():
+                cursor = conn.execute(
+                    sql,
+                    (
+                        HarvestItemStatus.FAILED.value,
+                        error_message,
+                        item_key,
+                    ),
+                )
+                count += cursor.rowcount
+        return count
+
     def mark_items_fingerprinted(
         self,
         item_keys: Sequence[str],
@@ -290,6 +379,8 @@ class HarvestRepository:
         UPDATE harvest_items
         SET status = ?,
             pklz_filename = ?,
+            error_message = '',
+            local_path = '',
             fingerprinted_at = datetime('now')
         WHERE item_key = ?;
         """
@@ -359,6 +450,7 @@ class HarvestRepository:
             total_items=int(row["total_items"]),
             completed_items=int(row["completed_items"]),
             skipped_items=int(row["skipped_items"]),
+            failed_items=int(row["failed_items"]),
             error_message=str(row["error_message"]),
             created_at=str(row["created_at"]),
             updated_at=str(row["updated_at"]),
@@ -378,4 +470,6 @@ class HarvestRepository:
             pklz_filename=str(row["pklz_filename"]),
             fingerprinted_at=str(row["fingerprinted_at"]
                                  ) if row["fingerprinted_at"] else None,
+            error_message=str(row["error_message"]),
+            local_path=str(row["local_path"]),
         )

@@ -207,3 +207,51 @@ def test_harvester_worker_forwards_catalog_entry_added_in_queue_and_disk_modes(
     disk_worker.catalog_entry_added.connect(disk_entries.append)
     disk_worker.run()
     assert disk_entries == [entry_disk]
+
+
+def test_harvester_worker_forwards_retry_failed_only_task_ids_and_retry_banner(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    """HarvesterWorker dispatches retry_failed_only/task_ids to run_queue and emits retry_banner_changed."""
+    mock_service = MagicMock(spec=HarvesterService)
+    summary = HarvestRunSummary(
+        tasks_completed=1,
+        tasks_skipped=0,
+        tasks_failed=0,
+        tasks_partial=0,
+        pklz_files_created=(tmp_path / "retry-1.pklz",),
+        was_stopped=False,
+    )
+    captured_kwargs: dict[str, object] = {}
+
+    def _run_queue(**kwargs: object) -> HarvestRunSummary:
+        captured_kwargs.update(kwargs)
+        callbacks = kwargs["callbacks"]
+        assert isinstance(callbacks, HarvesterCallbacks)
+        assert callbacks.on_retry_banner is not None
+        callbacks.on_retry_banner("Retrying 2 timed-out track(s)...", True)
+        callbacks.on_retry_banner("", False)
+        return summary
+
+    mock_service.run_queue.side_effect = _run_queue
+
+    worker = HarvesterWorker(
+        service=mock_service,
+        mode="queue",
+        retry_failed_only=True,
+        task_ids=(7, 9),
+    )
+    banner_events: list[tuple[str, bool]] = []
+    completed: list[object] = []
+    worker.retry_banner_changed.connect(lambda msg, vis: banner_events.append((msg, vis)))
+    worker.queue_completed.connect(completed.append)
+
+    worker.run()
+
+    assert captured_kwargs["retry_failed_only"] is True
+    assert captured_kwargs["task_ids"] == (7, 9)
+    assert banner_events == [
+        ("Retrying 2 timed-out track(s)...", True),
+        ("", False),
+    ]
+    assert completed == [summary]

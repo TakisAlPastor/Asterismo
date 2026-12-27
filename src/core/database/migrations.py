@@ -18,6 +18,8 @@ from src.core.config.constants import (
     MIGRATION_V4_VERSION,
     MIGRATION_V5_NAME,
     MIGRATION_V5_VERSION,
+    MIGRATION_V6_NAME,
+    MIGRATION_V6_VERSION,
 )
 from src.core.database.connection import DatabaseError, DatabaseManager
 
@@ -202,8 +204,30 @@ MIGRATION_V5 = Migration(
     """,
 )
 
+# V6: Harvester resilience tracking (failed counts, per-item errors, staged paths)
+MIGRATION_V6 = Migration(
+    version=MIGRATION_V6_VERSION,
+    name=MIGRATION_V6_NAME,
+    up_sql="""
+    ALTER TABLE harvest_queue ADD COLUMN failed_items INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE harvest_items ADD COLUMN error_message TEXT NOT NULL DEFAULT '';
+    ALTER TABLE harvest_items ADD COLUMN local_path TEXT NOT NULL DEFAULT '';
+    """,
+    down_sql="""
+    ALTER TABLE harvest_items DROP COLUMN local_path;
+    ALTER TABLE harvest_items DROP COLUMN error_message;
+    ALTER TABLE harvest_queue DROP COLUMN failed_items;
+    """,
+)
+
 ALL_MIGRATIONS: tuple[Migration, ...] = (
-    MIGRATION_V1, MIGRATION_V2, MIGRATION_V3, MIGRATION_V4, MIGRATION_V5)
+    MIGRATION_V1,
+    MIGRATION_V2,
+    MIGRATION_V3,
+    MIGRATION_V4,
+    MIGRATION_V5,
+    MIGRATION_V6,
+)
 
 
 def _split_sql_statements(sql: str) -> list[str]:

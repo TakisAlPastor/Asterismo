@@ -85,7 +85,7 @@ def test_harvester_worker_qthread_end_to_end_pipeline(
         hv._settings_repo.save(settings)
 
         fake_adapter = FakeMockYtDlpAdapter([audio_1, audio_2])
-        hv._service._ytdlp_factory = lambda c, i: fake_adapter
+        hv._service._ytdlp_factory = lambda _c, _r, _l: fake_adapter
 
         added = hv._service.add_links(["https://www.youtube.com/playlist?list=PL_TEST_123"])
         assert len(added) == 1
@@ -122,3 +122,92 @@ def test_harvester_worker_qthread_end_to_end_pipeline(
         assert not list(settings.paths.archive_dir.glob(".staging_task_*"))
     finally:
         window.close()
+
+
+def test_harvester_partial_retry_preserves_prior_pklz_database_end_to_end(
+    tmp_path: Path,
+    shared_harvester_wavs: tuple[Path, Path],
+    require_ffmpeg_and_ffprobe: None,
+) -> None:
+    """Verify PARTIAL harvest compiles succeeded track and Retry Failed writes a second non-overwriting .pklz."""
+    from src.core.database.catalog_repository import CatalogRepository
+    from src.core.database.connection import DatabaseManager
+    from src.core.database.harvest_repository import HarvestRepository
+    from src.core.database.migrations import MigrationManager
+    from src.core.database.settings_repository import SettingsRepository
+    from src.core.fingerprinter.builder import FingerprintBuilderService
+    from src.core.harvester.audio_splitter import AudioSplitterService
+    from src.core.harvester.service import HarvesterService
+    from src.core.harvester.ytdlp_adapter import YtDlpError
+    from src.core.process.binary_locator import BinaryLocator
+    from src.core.process.runner import SilentProcessRunner
+    from src.core.config.models import AppSettings, WorkspacePaths
+
+    audio_1, audio_2 = shared_harvester_wavs
+    db = DatabaseManager(tmp_path / "state.db")
+    try:
+        MigrationManager(db).apply_all()
+        harvest_repo = HarvestRepository(db)
+        catalog_repo = CatalogRepository(db)
+        settings_repo = SettingsRepository(db, base_dir=tmp_path)
+        paths = WorkspacePaths.default(tmp_path)
+        paths.ensure_directories()
+        settings_repo.save(
+            AppSettings(
+                paths=paths,
+                max_concurrent_downloads=1,
+                download_request_delay_seconds=0.0,
+                split_long_audio=False,
+            )
+        )
+
+        fail_second = {"flag": True}
+
+        class _PartialFakeAdapter(FakeMockYtDlpAdapter):
+            def download_track(self, url, output_dir, **kwargs):
+                if "fake_001" in url and fail_second["flag"]:
+                    raise YtDlpError("HTTP Error 404: Not Found")
+                src = audio_1 if "fake_000" in url else audio_2
+                dest = output_dir / src.name
+                dest.write_bytes(src.read_bytes())
+                return dest
+
+        adapter = _PartialFakeAdapter([audio_1, audio_2])
+        runner = SilentProcessRunner()
+        locator = BinaryLocator(paths.bin_dir)
+        service = HarvesterService(
+            harvest_repo=harvest_repo,
+            catalog_repo=catalog_repo,
+            settings_repo=settings_repo,
+            splitter=AudioSplitterService(runner=runner, locator=locator),
+            builder=FingerprintBuilderService(
+                runner=runner, locator=locator, catalog_repo=catalog_repo
+            ),
+            ytdlp_factory=lambda _c, _r, _l: adapter,
+        )
+        task = service.add_links(["https://www.youtube.com/playlist?list=PL_PARTIAL_E2E"])[0]
+
+        summary1 = service.run_queue()
+        assert summary1.tasks_partial == 1
+        assert len(summary1.pklz_files_created) == 1
+        first_pklz = summary1.pklz_files_created[0]
+        assert first_pklz.is_file()
+        first_bytes = first_pklz.read_bytes()
+
+        # Retry failed: track 2 succeeds and writes a distinct .pklz without clobbering first_pklz
+        fail_second["flag"] = False
+        summary2 = service.run_queue(retry_failed_only=True)
+        assert summary2.tasks_completed == 1
+        assert len(summary2.pklz_files_created) == 1
+        second_pklz = summary2.pklz_files_created[0]
+        assert second_pklz != first_pklz
+        assert second_pklz.is_file()
+        assert first_pklz.read_bytes() == first_bytes
+
+        final_task = harvest_repo.get_task_by_id(task.id)
+        assert final_task is not None
+        assert final_task.status == HarvestTaskStatus.COMPLETED
+        assert final_task.completed_items == 2
+        assert final_task.failed_items == 0
+    finally:
+        db.close()
