@@ -433,8 +433,10 @@ def test_main_window_close_shuts_down_multi_worker_catalog_and_scanner_views_bou
     try:
         assert verify_started.wait(timeout=2.0)
         assert window.catalog_view is not None
-        item = window.catalog_view._tree_widget.topLevelItem(0)
-        window.catalog_view._tree_widget.setCurrentItem(item)
+        root_item = window.catalog_view._tree_widget.topLevelItem(0)
+        assert root_item is not None
+        archive_item = root_item.child(0) if root_item.childCount() > 0 else root_item
+        window.catalog_view._tree_widget.setCurrentItem(archive_item)
         qapp.processEvents()
         assert track_started.wait(timeout=2.0)
 

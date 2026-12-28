@@ -655,16 +655,23 @@ class CatalogService:
                 f"Inspection failed for {file_path.name}: {exc}") from exc
 
     def get_cached_database_track_names(
-        self, file_path: Path, allow_offline: bool = False
+        self,
+        file_path: Path,
+        allow_offline: bool = False,
+        skip_disk_check: bool = False,
     ) -> list[str] | None:
-        """Return cached track names from SQLite, optionally serving offline entries when absent on disk."""
+        """Return cached track names from SQLite, optionally avoiding disk syscalls for offline entries."""
+        if skip_disk_check:
+            cached = self._repo.get_track_cache(file_path, resolve_path=False)
+            return cached[1] if cached is not None else None
+
         resolved_path = file_path.resolve()
         if not resolved_path.is_file():
             if not allow_offline:
                 return None
-            cached = self._repo.get_track_cache(resolved_path)
+            cached = self._repo.get_track_cache(resolved_path, resolve_path=False)
             return cached[1] if cached is not None else None
-        cached = self._repo.get_track_cache(resolved_path)
+        cached = self._repo.get_track_cache(resolved_path, resolve_path=False)
         if cached is None:
             return None
         cached_size, cached_names = cached
