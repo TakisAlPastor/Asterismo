@@ -7,8 +7,8 @@ The Target `.pklz` Databases tree in Multi-Engine Scanner groups archives flatly
 ## What Changes
 
 - Introduce a shared, pure in-memory filesystem-mirrored library tree (`Linked Root -> Subfolders -> .pklz`, plus a `Standalone Files` bucket when standalone archives exist) derived from `library_sources` and `pklz_catalog` with natural ordering, deepest-source-wins deduplication, empty-root omission, and rolled-up folder metrics.
-- Upgrade Multi-Engine Scanner's Target `.pklz` Databases pane with recursive multi-level tri-state checkboxes, offline lock/exclusion, collapsed-by-default roots with session expand-state memory, a compact filter input with scoped `All`/`None`, and a lightweight context menu (`Check only this folder`, `Reveal in File Manager`).
-- Upgrade Database Catalog with a segmented `Tree | Flat` toggle (defaulting to `Tree`), real numeric/natural sorting, a `Location` column in `Flat` mode, clickable wrapping `Library Sources` scope-filter chips, and a dual right-hand Inspector (archive metadata with full SHA-256 copy, inline actions, and live clean-name track search; or folder/root summary with level-appropriate actions).
+- Upgrade Multi-Engine Scanner's Target `.pklz` Databases pane with recursive tri-state checkboxes, offline exclusion, collapsed-by-default roots with expand-state memory, single-click SVG disclosure chevrons, seamless theme-consistent selection without OS highlight bleed, a live filter with scoped `All`/`None`, and node context actions (`Check only this folder`, `Reveal in File Manager`).
+- Upgrade Database Catalog with a `Tree | Flat` toggle (defaulting to `Tree`), SVG disclosure chevrons and seamless tree selection, numeric/natural sorting, a `Flat` `Location` column, clickable wrapping `Library Sources` filter chips, and a dual right-hand Inspector (wrapped `Path` without clipping at `1120x740`, abbreviated `SHA-256` with full tooltip/copy, restrained destructive/ghost buttons, live clean-name track search, and folder summaries).
 
 ## Capabilities
 
@@ -29,6 +29,7 @@ The Target `.pklz` Databases tree in Multi-Engine Scanner groups archives flatly
 
 - **Main-thread I/O regressions**: Calling `Path.resolve()` or `is_file()` while building or filtering trees can freeze the UI on offline/UNC paths; mitigated via pure lexical path normalization.
 - **Tri-state checkbox edge cases**: Qt's `ItemIsAutoTristate` misbehaves with non-checkable offline children; mitigated with explicit recursive propagation.
+- **Qt QSS `QTreeWidget::branch` pitfalls**: Styling `QTreeWidget::branch` in QSS suppresses native disclosure arrows and bleeds OS `QPalette.Highlight` under semi-transparent selection fills; mitigated via custom `LibraryTreeWidget.drawBranches()` with opaque selection tokens and SVG chevrons.
 - **Existing UI test assumptions**: Several Scanner and Catalog unit tests traverse flat/2-level `QTreeWidget` items directly and must be updated alongside the new views.
 
 ## Impact

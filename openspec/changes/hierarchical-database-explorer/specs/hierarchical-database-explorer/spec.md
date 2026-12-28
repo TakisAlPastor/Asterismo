@@ -25,7 +25,7 @@ The system SHALL organize indexed `.pklz` archives into a pure in-memory folder 
 - **THEN** standalone archives SHALL group under a `Standalone Files` root placed after folder sources, Windows path matching SHALL match linked roots case-insensitively while POSIX matching SHALL remain case-sensitive, and zero filesystem existence or resolution calls SHALL occur.
 
 ### Requirement: Recursive Tri-State Scanner Selection and Scoped Filtering
-Multi-Engine Scanner SHALL present the Target `.pklz` Databases pane as a collapsible multi-level folder tree starting collapsed at roots with recursive tri-state checkboxes, offline archive locking, a live filter input preserving hidden selections, filter-scoped `All`/`None` actions, session expand-state memory, and lightweight node context actions.
+Multi-Engine Scanner SHALL present the Target `.pklz` Databases pane as a collapsible multi-level folder tree starting collapsed at roots with clickable disclosure chevrons, seamless theme-consistent selection across indentation, recursive tri-state checkboxes, offline locking, live filtering with scoped `All`/`None`, session expand-state memory, and node context actions.
 
 #### Scenario: Multi-level tri-state checkboxes exclude offline archives from armed selection
 - **GIVEN** a linked root `DB` containing subdirectory `watzatsong` with two online `.pklz` archives and one `[Offline]` archive
@@ -43,7 +43,7 @@ Multi-Engine Scanner SHALL present the Target `.pklz` Databases pane as a collap
 - **THEN** `Check only this folder` SHALL check all online archives inside `watzatsong` and uncheck all other archives across the tree, `Reveal in File Manager` SHALL open the existing target directory cross-platform without creating directories on disk and SHALL be omitted or disabled for offline items and `Standalone Files`, and destructive unlink or delete actions SHALL remain excluded from Scanner.
 
 ### Requirement: Database Catalog Dual Tree and Flat Navigation with Numeric Sorting
-Database Catalog SHALL provide a session-scoped `Tree | Flat` segmented toggle defaulting to `Tree`, rendering rolled-up folder metrics in `Tree` mode, a relative `Location` column in `Flat` mode, and true numeric and natural sorting across all columns in both modes.
+Database Catalog SHALL provide a session-scoped `Tree | Flat` segmented toggle defaulting to `Tree`, rendering explicit single-click disclosure chevrons on expandable folder/root nodes and continuous theme-consistent selection across indentation without OS highlight bleed in `Tree` mode, rolled-up folder metrics in `Tree` mode, a relative `Location` column in `Flat` mode, and true numeric and natural sorting across all columns in both modes.
 
 #### Scenario: Tree and Flat modes display distinct columns and true numeric sorting
 - **GIVEN** Database Catalog populated with `DB/watzatsong/batch-2.pklz` (20 tracks, 900 KB) and `DB/watzatsong/batch-10.pklz` (100 tracks, 2.0 MB)
@@ -56,14 +56,19 @@ Database Catalog SHALL provide a session-scoped `Tree | Flat` segmented toggle d
 - **THEN** the entry SHALL remain visible with an `[Offline]` indicator in amber text and selecting it SHALL still display its cached metadata and cached track list with an offline badge without disk I/O.
 
 ### Requirement: Database Catalog Dual Archive and Folder Inspector
-Database Catalog's right-hand Inspector SHALL adapt to the active tree selection: displaying compact metadata (including full SHA-256 with copy action), inline archive actions, and a live clean-name track filter with copy support when an archive is selected, or a folder/root summary with level-appropriate actions when a folder or source root is selected.
+Database Catalog's right-hand Inspector SHALL adapt to the active tree selection: displaying compact metadata (including full wrapped path without vertical clipping and an abbreviated SHA-256 digest with full-hash tooltip and one-click full copy action), inline archive actions, and a live clean-name track filter with copy support when an archive is selected, or a folder/root summary with level-appropriate actions when a folder or source root is selected.
 
 #### Scenario: Selecting a .pklz archive shows metadata header, inline actions, and live track search
 - **GIVEN** a `.pklz` archive selected in Database Catalog containing tracks stored with mixed Windows/POSIX paths (such as `C:\rips\Unknown 1986.mp3` and `/home/user/Demo.flac`)
 - **WHEN** the Inspector renders and the user filters tracks by `1986`, copies the SHA-256 digest, or copies a track name
-- **THEN** the Inspector SHALL display inline `Reveal` (enabled only when online and never creating directories on disk), `Copy to Built-in` (enabled only for online external archives), and `Remove` actions alongside full path, hashes, size, and full SHA-256 with a one-click copy action, and the track list SHALL filter in memory over clean bare filenames (preserving raw path in tooltip) with a copy-track-name action.
+- **THEN** the Inspector SHALL display inline `Reveal` (enabled only when online and never creating directories on disk), `Copy to Built-in` (enabled only for online external archives), and `Remove` actions alongside full path wrapped cleanly without vertical clipping at minimum window width (`1120x740`) across Windows and POSIX paths, hashes, size, and an abbreviated SHA-256 digest (first 8 and last 8 hex characters) exposing the full 64-character hash in its tooltip and copying the full 64-character digest on click, and the track list SHALL filter in memory over clean bare filenames (preserving raw path in tooltip) with a copy-track-name action.
 
 #### Scenario: Selecting a root source, subfolder, or Standalone Files displays aggregated summary and scoped actions
 - **GIVEN** Database Catalog in `Tree` mode with external root `DB` containing subfolder `watzatsong`, `Built-in Library`, and a virtual `Standalone Files` root
 - **WHEN** the user selects `DB`, then selects `watzatsong`, then selects `Built-in Library`, then selects `Standalone Files`
 - **THEN** the Inspector SHALL display aggregated database count, total tracks, total hashes, total size, and offline count (plus full path for filesystem-backed nodes), offering `Open`, `Sync` (running library sync), and `Unlink` on external root `DB`, `Open` and `Sync` (without `Unlink`) on `Built-in Library`, `Open` only on non-root subfolder `watzatsong`, and summary metrics only (without path, `Open`, `Sync`, or `Unlink`) on `Standalone Files`.
+
+#### Scenario: Minimum window size and cross-platform tree affordances
+- **GIVEN** Multi-Engine Scanner and Database Catalog rendered at minimum window size (`1120x740`) in Dark or Light theme on Windows, Linux, or macOS with nested folders and long archive/folder paths
+- **WHEN** the user browses collapsed/expanded folders, selects indented tree rows, and inspects an archive or folder in the Inspector
+- **THEN** expandable folder and root nodes SHALL display clickable disclosure chevrons (`▸`/`▾`) with continuous opaque row selection across the indented branch area (free of OS highlight color bleed), long Windows and POSIX paths in both Archive and Folder Inspectors SHALL wrap cleanly with zero vertical clipping, and Inspector inline destructive actions (`Remove`, `Unlink`) SHALL align in height with sibling inline buttons.
