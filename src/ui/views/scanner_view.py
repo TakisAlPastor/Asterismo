@@ -48,7 +48,6 @@ from PySide6.QtWidgets import (
     QStackedWidget,
     QTableWidget,
     QTableWidgetItem,
-    QTreeWidget,
     QTreeWidgetItem,
     QVBoxLayout,
     QWidget,
@@ -108,7 +107,7 @@ from src.core.process.env_utils import extract_crossplatform_filename
 from src.core.process.runner import SilentProcessRunner
 from src.ui import icons
 from src.ui import strings as ui_strings
-from src.ui.components import CollapsibleDrawer
+from src.ui.components import CollapsibleDrawer, LibraryTreeWidget
 from src.ui.theme import (
     DRAWER_CHEVRON_ICON_SIZE,
     LAYOUT_MARGIN_SMALL,
@@ -116,7 +115,6 @@ from src.ui.theme import (
     LAYOUT_SPACING_SMALL,
     LAYOUT_SPACING_STD,
     SLIM_PROGRESS_HEIGHT,
-    TREE_INDENTATION_PX,
     get_palette,
 )
 from src.ui.workers.candidate_worker import (
@@ -488,12 +486,10 @@ class ScannerView(QWidget):
         self._db_dropzone = self._build_database_empty_dropzone(db_widget, has_catalog)
         self._db_stack.addWidget(self._db_dropzone)
 
-        self._db_tree = QTreeWidget(db_widget)
+        self._db_tree = LibraryTreeWidget(db_widget, theme=self._theme)
         self._db_tree.setHeaderLabels(
             [ui_strings.SCANNER_DB_COL_NAME, ui_strings.SCANNER_DB_COL_TRACKS]
         )
-        self._db_tree.setIndentation(TREE_INDENTATION_PX)
-        self._db_tree.setUniformRowHeights(True)
         self._db_tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self._db_tree.customContextMenuRequested.connect(self._on_db_tree_context_menu)
         self._db_tree.header().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
@@ -850,6 +846,7 @@ class ScannerView(QWidget):
         self._btn_add_folder.setIcon(icons.get_icon("folder_plus", pal.text_primary, 13))
         self._cand_empty_icon.setPixmap(icons.get_svg_pixmap("upload", pal.text_muted, 28))
         self._sync_advanced_toggle_icon(self._advanced_drawer.is_expanded)
+        self._db_tree.apply_theme(theme)
         self._apply_candidate_filter(self._cand_filter_combo.text())
         self._render_database_tree()
 

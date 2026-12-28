@@ -4,13 +4,27 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Any
 
-from PySide6.QtCore import QAbstractListModel, QModelIndex, QObject, QPersistentModelIndex, Qt
-from PySide6.QtWidgets import QTreeWidgetItem
+from PySide6.QtCore import (
+    QAbstractListModel,
+    QEvent,
+    QModelIndex,
+    QObject,
+    QPersistentModelIndex,
+    QRect,
+    Qt,
+)
+from PySide6.QtGui import QColor, QMouseEvent, QPainter
+from PySide6.QtWidgets import QTreeWidget, QTreeWidgetItem, QWidget
 
+from src.core.config.models import ThemeMode
 from src.core.fingerprinter.library_tree import LibraryNodeKind, natural_sort_key
+from src.ui import icons
+from src.ui.theme import TREE_INDENTATION_PX, get_palette
 
 SORT_KEY_ROLE: int = int(Qt.ItemDataRole.UserRole) + 1
 SORT_GROUP_ROLE: int = int(Qt.ItemDataRole.UserRole) + 2
+
+_CHEVRON_ICON_SIZE_PX: int = 12
 
 _ROOT_GROUP_BUILTIN = 0
 _ROOT_GROUP_EXTERNAL = 1
@@ -92,6 +106,111 @@ class SortableTreeWidgetItem(QTreeWidgetItem):
                 pass
 
         return natural_sort_key(self.text(column)) < natural_sort_key(other.text(column))
+
+
+class LibraryTreeWidget(QTreeWidget):
+    """Theme-aware QTreeWidget with crisp HiDPI SVG disclosure chevrons and seamless branch selection."""
+
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        *,
+        theme: ThemeMode = ThemeMode.DARK,
+    ) -> None:
+        super().__init__(parent)
+        self._theme: ThemeMode = theme
+        self._hovered_index: QModelIndex = QModelIndex()
+        self.setIndentation(TREE_INDENTATION_PX)
+        self.setUniformRowHeights(True)
+        self.setMouseTracking(True)
+        self.viewport().setMouseTracking(True)
+
+    @property
+    def theme(self) -> ThemeMode:
+        """Return the currently synchronized theme mode."""
+        return self._theme
+
+    def apply_theme(self, theme: ThemeMode) -> None:
+        """Synchronize branch selection and chevron colors with the active theme."""
+        self._theme = theme
+        self.viewport().update()
+
+    def _row_update_rect(self, index: QModelIndex) -> QRect:
+        """Compute full-width viewport rectangle covering branch gutter and row cells."""
+        vrect = self.visualRect(index)
+        return QRect(0, vrect.top(), self.viewport().width(), vrect.height())
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802 - Qt override
+        super().mouseMoveEvent(event)
+        idx = self.indexAt(event.position().toPoint())
+        normalized = idx.siblingAtColumn(0) if idx.isValid() else QModelIndex()
+        if normalized != self._hovered_index:
+            old_idx = self._hovered_index
+            self._hovered_index = normalized
+            if old_idx.isValid():
+                self.viewport().update(self._row_update_rect(old_idx))
+            if normalized.isValid():
+                self.viewport().update(self._row_update_rect(normalized))
+
+    def leaveEvent(self, event: QEvent) -> None:  # noqa: N802 - Qt override
+        super().leaveEvent(event)
+        if self._hovered_index.isValid():
+            old_idx = self._hovered_index
+            self._hovered_index = QModelIndex()
+            self.viewport().update(self._row_update_rect(old_idx))
+
+    def drawBranches(  # noqa: N802 - Qt override
+        self,
+        painter: QPainter,
+        rect: QRect,
+        index: QModelIndex,
+    ) -> None:
+        """Paint seamless opaque branch selection and crisp SVG chevrons on expandable nodes."""
+        if rect.isEmpty() or rect.width() <= 0 or not index.isValid():
+            return
+
+        pal = get_palette(self._theme)
+        row_index = index.siblingAtColumn(0)
+        sel_model = self.selectionModel()
+        is_selected = sel_model is not None and sel_model.isSelected(row_index)
+        is_hovered = self._hovered_index.isValid() and row_index == self._hovered_index
+
+        painter.save()
+        if is_selected:
+            painter.fillRect(rect, QColor(pal.bg_selected))
+        elif is_hovered:
+            painter.fillRect(rect, QColor(pal.bg_surface_alt))
+
+        # Extend the subtle 1px bottom row separator seamlessly across the branch gutter.
+        painter.fillRect(
+            rect.left(),
+            rect.bottom(),
+            rect.width(),
+            1,
+            QColor(pal.border_subtle),
+        )
+
+        model = self.model()
+        if model is not None and model.hasChildren(row_index):
+            indent = max(self.indentation(), 1)
+            indicator_width = min(indent, rect.width())
+            indicator_x = rect.right() - indicator_width + 1
+            icon_name = "chevron_down" if self.isExpanded(row_index) else "chevron_right"
+            chevron_color = (
+                pal.text_primary if (is_hovered or is_selected) else pal.text_secondary
+            )
+            dpr = max(1.0, float(self.devicePixelRatioF()))
+            pixel_size = max(1, int(round(_CHEVRON_ICON_SIZE_PX * dpr)))
+            pixmap = icons.get_svg_pixmap(icon_name, chevron_color, pixel_size)
+            target_x = indicator_x + (indicator_width - _CHEVRON_ICON_SIZE_PX) // 2
+            target_y = rect.top() + (rect.height() - _CHEVRON_ICON_SIZE_PX) // 2
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+            painter.drawPixmap(
+                QRect(target_x, target_y, _CHEVRON_ICON_SIZE_PX, _CHEVRON_ICON_SIZE_PX),
+                pixmap,
+            )
+
+        painter.restore()
 
 
 class TrackListModel(QAbstractListModel):

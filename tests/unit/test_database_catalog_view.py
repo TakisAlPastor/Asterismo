@@ -26,7 +26,7 @@ from src.core.fingerprinter.catalog_service import CatalogService
 from src.ui import strings as ui_strings
 from src.ui.components.flow_layout import FlowLayout
 from src.ui.theme import SLIM_PROGRESS_HEIGHT
-from src.ui.views.database_catalog_view import DatabaseCatalogView
+from src.ui.views.database_catalog_view import DatabaseCatalogView, WrappedPathDisplay
 from tests.helpers.qt_helpers import wait_for_thread_completion
 
 _CATALOG_THREAD_ATTRS = ("_sync_thread", "_copy_thread", "_track_thread")
@@ -1144,6 +1144,8 @@ def test_catalog_view_dual_inspector_archive_folder_track_search_and_zero_io_off
 
         # Page 0: Empty when nothing selected
         assert view._inspector_stack.currentIndex() == 0
+        empty_labels = view._inspector_stack.widget(0).findChildren(QLabel)
+        assert any(lbl.text() == ui_strings.CATALOG_EMPTY_INSPECTOR for lbl in empty_labels)
 
         # Select offline archive f_ext with Path.resolve/is_file/stat forbidden -> zero-disk-I/O inspection!
         leaves = _iter_archive_items(view._tree_widget)
@@ -1161,7 +1163,11 @@ def test_catalog_view_dual_inspector_archive_folder_track_search_and_zero_io_off
 
         assert view._inspector_stack.currentIndex() == 1
         assert not view._offline_badge.isHidden()
-        assert view._details_sha256_label.text() == "f" * 64
+        assert view._details_sha256_label.text() == f"{'f' * 8}\u2026{'f' * 8}"
+        assert view._details_sha256_label.toolTip() == "f" * 64
+        assert view._details_path_label.text() == str(f_ext)
+        assert view._details_path_label.toolTip() == str(f_ext)
+        assert view._inspector_remove_btn.property("class") == "ghost-danger"
         assert view._inspector_reveal_btn.isEnabled() is False
         assert view._inspector_copy_builtin_btn.isEnabled() is False
         assert _visible_track_names(view) == ["Unknown 1986.mp3", "Demo.flac"]
@@ -1177,8 +1183,9 @@ def test_catalog_view_dual_inspector_archive_folder_track_search_and_zero_io_off
             visible=1, total=2
         )
 
-        # Copy SHA-256 button starts transient timer and request_cancel stops it
+        # Copy SHA-256 button copies full 64-char digest to clipboard and starts transient timer
         view._btn_copy_sha256.click()
+        assert QApplication.clipboard().text() == "f" * 64
         assert view._btn_copy_sha256.text() == ui_strings.CATALOG_INSPECTOR_BTN_COPIED
         assert view._sha_copy_timer.isActive() is True
 
@@ -1194,6 +1201,8 @@ def test_catalog_view_dual_inspector_archive_folder_track_search_and_zero_io_off
         assert not view._folder_open_btn.isHidden()
         assert not view._folder_sync_btn.isHidden()
         assert not view._folder_unlink_btn.isHidden()
+        assert view._folder_unlink_btn.property("class") == "ghost-danger"
+        assert view._folder_path_label.text() == str(db_root)
         assert view._folder_metric_offline.text() == "1"
 
         # Mutation gating disables Inspector mutation buttons
@@ -1239,4 +1248,26 @@ def test_catalog_view_dual_inspector_archive_folder_track_search_and_zero_io_off
         assert view._sha_copy_timer.isActive() is False
     finally:
         view.shutdown_worker(timeout_ms=2000)
+
+
+def test_wrapped_path_display_expands_height_without_clipping_windows_and_posix_paths(
+    qapp: QApplication,
+) -> None:
+    """WrappedPathDisplay wraps unbroken Windows and POSIX paths cleanly and grows vertically without clipping."""
+    widget = WrappedPathDisplay()
+    widget.show()
+    for sample_path in (
+        r"C:\Users\researcher\Archives\Lostwave\watzatsong\deeply_nested_unbroken_archive_batch_2026_01.pklz",
+        "/home/researcher/Documents/Archives/Lostwave/watzatsong/deeply_nested_unbroken_archive_batch_2026_01.pklz",
+    ):
+        widget.setText(sample_path)
+        assert widget.text() == sample_path
+        assert widget.toolTip() == sample_path
+        wide_h = widget.heightForWidth(700)
+        narrow_h = widget.heightForWidth(260)
+        assert narrow_h > wide_h
+        widget.resize(260, narrow_h)
+        qapp.processEvents()
+        assert widget.height() >= narrow_h
+    widget.close()
 

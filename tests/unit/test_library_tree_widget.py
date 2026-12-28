@@ -4,13 +4,16 @@ from __future__ import annotations
 from PySide6.QtCore import QSortFilterProxyModel, Qt
 from PySide6.QtWidgets import QApplication, QPushButton, QTreeWidget, QWidget
 
+from src.core.config.models import ThemeMode
 from src.core.fingerprinter.library_tree import LibraryNodeKind, natural_sort_key
 from src.ui.components.flow_layout import FlowLayout
 from src.ui.components.library_tree_widget import (
+    LibraryTreeWidget,
     SortableTreeWidgetItem,
     TrackListModel,
     sort_group_for_node,
 )
+from src.ui.theme import TREE_INDENTATION_PX
 
 
 def test_sortable_tree_item_numeric_and_natural_sorting_asc_and_desc(
@@ -203,3 +206,45 @@ def test_flow_layout_wraps_chips_when_width_is_constrained(qapp: QApplication) -
     y_positions = {btn.geometry().y() for btn in buttons}
     assert len(y_positions) >= 2
     assert all(btn.geometry().right() <= 260 for btn in buttons)
+
+
+def test_library_tree_widget_renders_branches_and_syncs_theme(
+    qapp: QApplication,
+) -> None:
+    """LibraryTreeWidget syncs theme, uses TREE_INDENTATION_PX, and paints expandable branches cleanly."""
+    _ = qapp
+    tree = LibraryTreeWidget(theme=ThemeMode.DARK)
+    assert tree.theme == ThemeMode.DARK
+    assert tree.indentation() == TREE_INDENTATION_PX
+    assert tree.uniformRowHeights() is True
+
+    tree.setColumnCount(2)
+    tree.setHeaderLabels(["Name", "Tracks"])
+
+    root = SortableTreeWidgetItem(["DB", "10"])
+    child_folder = SortableTreeWidgetItem(["watzatsong", "10"])
+    leaf = SortableTreeWidgetItem(["pack-1.pklz", "10"])
+    child_folder.addChild(leaf)
+    root.addChild(child_folder)
+    tree.addTopLevelItem(root)
+
+    tree.resize(360, 220)
+    tree.show()
+
+    # Collapsed root paint
+    pixmap_collapsed = tree.grab()
+    assert not pixmap_collapsed.isNull()
+
+    # Expanded nested branch with selected child paint in both Dark and Light themes
+    root.setExpanded(True)
+    child_folder.setExpanded(True)
+    tree.setCurrentItem(leaf)
+    pixmap_dark = tree.grab()
+    assert not pixmap_dark.isNull()
+
+    tree.apply_theme(ThemeMode.LIGHT)
+    assert tree.theme == ThemeMode.LIGHT
+    pixmap_light = tree.grab()
+    assert not pixmap_light.isNull()
+
+    tree.close()

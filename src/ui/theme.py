@@ -36,7 +36,7 @@ INPUT_BORDER_RADIUS: int = 6
 PILL_BORDER_RADIUS: int = 4
 PILL_PADDING_V: int = 2
 PILL_PADDING_H: int = 8
-TREE_INDENTATION_PX: int = 14
+TREE_INDENTATION_PX: int = 18
 
 FONT_SIZE_SMALL: int = 11
 FONT_SIZE_BODY: int = 13
@@ -57,6 +57,7 @@ class ColorPalette:
     bg_main: str
     bg_surface: str
     bg_surface_alt: str
+    bg_selected: str
     bg_sidebar: str
     border: str
     border_subtle: str
@@ -66,6 +67,7 @@ class ColorPalette:
     text_muted: str
     accent: str
     accent_hover: str
+    accent_pressed: str
     accent_subtle: str
     accent_text: str
     status_ok: str
@@ -77,12 +79,16 @@ class ColorPalette:
     status_broken: str
     status_broken_bg: str
     status_broken_text: str
+    danger_hover_bg: str
+    danger_hover_border: str
+    danger_pressed_bg: str
 
 
 DARK_PALETTE = ColorPalette(
     bg_main="#18181b",
     bg_surface="#1f1f23",
     bg_surface_alt="#27272a",
+    bg_selected="#232e45",
     bg_sidebar="#111113",
     border="#2e2e32",
     border_subtle="#242428",
@@ -92,6 +98,7 @@ DARK_PALETTE = ColorPalette(
     text_muted="#8e8e98",
     accent="#3b82f6",
     accent_hover="#2563eb",
+    accent_pressed="#1d4ed8",
     accent_subtle="rgba(59, 130, 246, 0.16)",
     accent_text="#ffffff",
     status_ok="#22c55e",
@@ -103,12 +110,16 @@ DARK_PALETTE = ColorPalette(
     status_broken="#ef4444",
     status_broken_bg="rgba(239, 68, 68, 0.16)",
     status_broken_text="#f87171",
+    danger_hover_bg="rgba(239, 68, 68, 0.14)",
+    danger_hover_border="rgba(239, 68, 68, 0.45)",
+    danger_pressed_bg="rgba(239, 68, 68, 0.24)",
 )
 
 LIGHT_PALETTE = ColorPalette(
     bg_main="#f4f4f5",
     bg_surface="#ffffff",
     bg_surface_alt="#eaeaf0",
+    bg_selected="#e8f0fe",
     bg_sidebar="#fafafa",
     border="#e4e4e7",
     border_subtle="#ececf0",
@@ -118,6 +129,7 @@ LIGHT_PALETTE = ColorPalette(
     text_muted="#63636e",
     accent="#2563eb",
     accent_hover="#1d4ed8",
+    accent_pressed="#1e40af",
     accent_subtle="rgba(37, 99, 235, 0.10)",
     accent_text="#ffffff",
     status_ok="#16a34a",
@@ -129,6 +141,9 @@ LIGHT_PALETTE = ColorPalette(
     status_broken="#dc2626",
     status_broken_bg="#fee2e2",
     status_broken_text="#b91c1c",
+    danger_hover_bg="#fef2f2",
+    danger_hover_border="#fca5a5",
+    danger_pressed_bg="#fee2e2",
 )
 
 
@@ -442,6 +457,17 @@ def build_stylesheet(theme: ThemeMode) -> str:
         color: {pal.text_primary};
     }}
 
+    QTextEdit[class="meta-path"] {{
+        background-color: transparent;
+        border: none;
+        padding: 0px;
+        font-family: {MONO_FONT_STACK};
+        font-size: 12px;
+        color: {pal.text_primary};
+        selection-background-color: {pal.accent};
+        selection-color: {pal.accent_text};
+    }}
+
     QLabel[class="inspector-metric-value"] {{
         font-family: {MONO_FONT_STACK};
         font-size: 15px;
@@ -537,6 +563,11 @@ def build_stylesheet(theme: ThemeMode) -> str:
         border-color: {pal.accent_hover};
     }}
 
+    QPushButton[class="primary"]:pressed {{
+        background-color: {pal.accent_pressed};
+        border-color: {pal.accent_pressed};
+    }}
+
     QPushButton[class="primary"]:disabled {{
         background-color: {pal.bg_surface_alt};
         color: {pal.text_muted};
@@ -544,15 +575,22 @@ def build_stylesheet(theme: ThemeMode) -> str:
     }}
 
     QPushButton[class="danger"] {{
-        background-color: {pal.status_broken_bg};
+        background-color: {pal.bg_surface};
         color: {pal.status_broken_text};
-        border: 1px solid {pal.status_broken};
+        border: 1px solid {pal.border};
         font-weight: 600;
     }}
 
     QPushButton[class="danger"]:hover {{
-        background-color: {pal.status_broken};
-        color: #ffffff;
+        background-color: {pal.danger_hover_bg};
+        border-color: {pal.danger_hover_border};
+        color: {pal.status_broken_text};
+    }}
+
+    QPushButton[class="danger"]:pressed {{
+        background-color: {pal.danger_pressed_bg};
+        border-color: {pal.danger_hover_border};
+        color: {pal.status_broken_text};
     }}
 
     QPushButton[class="danger"]:disabled {{
@@ -562,7 +600,7 @@ def build_stylesheet(theme: ThemeMode) -> str:
     }}
 
     QPushButton[class="ghost"] {{
-        background-color: {pal.bg_surface_alt};
+        background-color: transparent;
         border: 1px solid {pal.border};
         color: {pal.text_primary};
         padding: 4px 10px;
@@ -571,7 +609,7 @@ def build_stylesheet(theme: ThemeMode) -> str:
     }}
 
     QPushButton[class="ghost"]:hover {{
-        background-color: {pal.border};
+        background-color: {pal.bg_surface_alt};
         border-color: {pal.text_muted};
         color: {pal.text_primary};
     }}
@@ -587,6 +625,33 @@ def build_stylesheet(theme: ThemeMode) -> str:
     }}
 
     QPushButton[class="ghost"]:disabled {{
+        background-color: {pal.bg_surface_alt};
+        color: {pal.text_muted};
+        border-color: {pal.border_subtle};
+    }}
+
+    QPushButton[class="ghost-danger"] {{
+        background-color: transparent;
+        border: 1px solid {pal.border};
+        color: {pal.status_broken_text};
+        padding: 4px 10px;
+        font-size: 12px;
+        font-weight: 500;
+    }}
+
+    QPushButton[class="ghost-danger"]:hover {{
+        background-color: {pal.danger_hover_bg};
+        border-color: {pal.danger_hover_border};
+        color: {pal.status_broken_text};
+    }}
+
+    QPushButton[class="ghost-danger"]:pressed {{
+        background-color: {pal.danger_pressed_bg};
+        border-color: {pal.danger_hover_border};
+        color: {pal.status_broken_text};
+    }}
+
+    QPushButton[class="ghost-danger"]:disabled {{
         background-color: {pal.bg_surface_alt};
         color: {pal.text_muted};
         border-color: {pal.border_subtle};
@@ -697,6 +762,8 @@ def build_stylesheet(theme: ThemeMode) -> str:
         border: 1px solid {pal.border};
         border-radius: {CARD_BORDER_RADIUS}px;
         gridline-color: {pal.border_subtle};
+        selection-background-color: {pal.bg_selected};
+        selection-color: {pal.text_primary};
         outline: none;
     }}
 
@@ -713,20 +780,8 @@ def build_stylesheet(theme: ThemeMode) -> str:
     QTreeWidget::item:selected,
     QListWidget::item:selected,
     QListView::item:selected {{
-        background-color: {pal.accent_subtle};
+        background-color: {pal.bg_selected};
         color: {pal.text_primary};
-    }}
-
-    QTreeWidget::branch {{
-        background-color: transparent;
-    }}
-
-    QTreeWidget::branch:hover {{
-        background-color: {pal.bg_surface_alt};
-    }}
-
-    QTreeWidget::branch:selected {{
-        background-color: {pal.accent_subtle};
     }}
 
     QHeaderView::section {{

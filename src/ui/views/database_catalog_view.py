@@ -2,12 +2,15 @@
 from __future__ import annotations
 
 import logging
+import math
 from pathlib import Path
 import time
 from PySide6.QtCore import (
+    QEvent,
     QModelIndex,
     QPoint,
     QSignalBlocker,
+    QSize,
     QSortFilterProxyModel,
     Qt,
     QThread,
@@ -24,7 +27,10 @@ from PySide6.QtGui import (
     QDropEvent,
     QFont,
     QKeySequence,
+    QResizeEvent,
     QShortcut,
+    QShowEvent,
+    QTextOption,
 )
 from PySide6.QtWidgets import (
     QApplication,
@@ -43,7 +49,7 @@ from PySide6.QtWidgets import (
     QSizePolicy,
     QSplitter,
     QStackedWidget,
-    QTreeWidget,
+    QTextEdit,
     QTreeWidgetItem,
     QVBoxLayout,
     QWidget,
@@ -76,6 +82,7 @@ from src.ui import icons
 from src.ui import strings as ui_strings
 from src.ui.components.flow_layout import FlowLayout
 from src.ui.components.library_tree_widget import (
+    LibraryTreeWidget,
     SortableTreeWidgetItem,
     TrackListModel,
     sort_group_for_node,
@@ -86,7 +93,6 @@ from src.ui.theme import (
     LAYOUT_SPACING_SMALL,
     LAYOUT_SPACING_STD,
     SLIM_PROGRESS_HEIGHT,
-    TREE_INDENTATION_PX,
     get_palette,
 )
 from src.ui.workers.catalog_worker import (
@@ -107,11 +113,113 @@ logger = logging.getLogger(__name__)
 _CATALOG_NODE_META_ROLE: int = int(Qt.ItemDataRole.UserRole) + 3
 _TREE_ICON_SIZE_PX: int = 14
 _SHA_COPY_FEEDBACK_MS: int = 1500
+_SHA256_ABBREV_EDGE_CHARS: int = 8
 _VIEW_MODE_TREE: str = "tree"
 _VIEW_MODE_FLAT: str = "flat"
 _INSPECTOR_PAGE_EMPTY: int = 0
 _INSPECTOR_PAGE_ARCHIVE: int = 1
 _INSPECTOR_PAGE_FOLDER: int = 2
+
+
+def _abbreviate_sha256(digest: str) -> str:
+    """Abbreviate long hex digests as first8…last8 while preserving short values verbatim."""
+    cleaned = digest.strip()
+    if not cleaned:
+        return "-"
+    if len(cleaned) <= (_SHA256_ABBREV_EDGE_CHARS * 2 + 1):
+        return cleaned
+    return (
+        f"{cleaned[:_SHA256_ABBREV_EDGE_CHARS]}\u2026"
+        f"{cleaned[-_SHA256_ABBREV_EDGE_CHARS:]}"
+    )
+
+
+class WrappedPathDisplay(QTextEdit):
+    """Read-only frameless path display that wraps unbroken Windows/POSIX segments without clipping."""
+
+    _MIN_DOC_WIDTH_PX: int = 60
+    _FALLBACK_DOC_WIDTH_PX: int = 240
+    _MIN_LINE_HEIGHT_PX: int = 16
+    _HEIGHT_SAFETY_PX: int = 2
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setProperty("class", "meta-path")
+        self.setReadOnly(True)
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setWordWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
+        self.setTabChangesFocus(True)
+        self.document().setDocumentMargin(0)
+        self.setViewportMargins(0, 0, 0, 0)
+        policy = QSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        policy.setHeightForWidth(True)
+        self.setSizePolicy(policy)
+        self.setMinimumWidth(0)
+        self._sync_height()
+
+    def text(self) -> str:
+        """Return the full unwrapped path string."""
+        return self.toPlainText()
+
+    def setText(self, value: str) -> None:  # noqa: N802 - QLabel-compatible API
+        """Update displayed path, tooltip, and exact wrapped height."""
+        self.setPlainText(value)
+        self.setToolTip(value)
+        self._sync_height()
+
+    def _height_for_doc_width(self, width: int) -> int:
+        effective_width = max(width, self._MIN_DOC_WIDTH_PX)
+        doc = self.document()
+        doc.setDefaultFont(self.font())
+        prev_width = doc.textWidth()
+        doc.setTextWidth(float(effective_width))
+        doc_height = math.ceil(doc.size().height())
+        doc.setTextWidth(prev_width)
+        min_line_height = max(self.fontMetrics().lineSpacing(), self._MIN_LINE_HEIGHT_PX)
+        return max(min_line_height, doc_height) + self._HEIGHT_SAFETY_PX
+
+    def hasHeightForWidth(self) -> bool:  # noqa: N802 - Qt override
+        return True
+
+    def heightForWidth(self, width: int) -> int:  # noqa: N802 - Qt override
+        return self._height_for_doc_width(width)
+
+    def sizeHint(self) -> QSize:  # noqa: N802 - Qt override
+        width = self.viewport().width() or self.width() or self._FALLBACK_DOC_WIDTH_PX
+        return QSize(width, self._height_for_doc_width(width))
+
+    def minimumSizeHint(self) -> QSize:  # noqa: N802 - Qt override
+        min_line_height = max(self.fontMetrics().lineSpacing(), self._MIN_LINE_HEIGHT_PX)
+        return QSize(0, min_line_height + self._HEIGHT_SAFETY_PX)
+
+    def _sync_height(self) -> None:
+        width = self.viewport().width() if self.viewport().width() > 0 else self.width()
+        if width <= 0:
+            width = self._FALLBACK_DOC_WIDTH_PX
+        doc = self.document()
+        doc.setDefaultFont(self.font())
+        doc.setTextWidth(float(max(width, self._MIN_DOC_WIDTH_PX)))
+        doc_height = math.ceil(doc.size().height())
+        min_line_height = max(self.fontMetrics().lineSpacing(), self._MIN_LINE_HEIGHT_PX)
+        target_height = max(min_line_height, doc_height) + self._HEIGHT_SAFETY_PX
+        if self.minimumHeight() != target_height or self.maximumHeight() != target_height:
+            self.setFixedHeight(target_height)
+            self.updateGeometry()
+
+    def resizeEvent(self, event: QResizeEvent) -> None:  # noqa: N802 - Qt override
+        super().resizeEvent(event)
+        self._sync_height()
+
+    def showEvent(self, event: QShowEvent) -> None:  # noqa: N802 - Qt override
+        super().showEvent(event)
+        self._sync_height()
+
+    def changeEvent(self, event: QEvent) -> None:  # noqa: N802 - Qt override
+        super().changeEvent(event)
+        if event.type() in (QEvent.Type.FontChange, QEvent.Type.StyleChange):
+            self._sync_height()
 
 
 def _format_size(bytes_val: int) -> str:
@@ -284,10 +392,8 @@ class DatabaseCatalogView(QWidget):
         self._dropzone = self._build_empty_dropzone(left_widget)
         self._archive_stack.addWidget(self._dropzone)
 
-        self._tree_widget = QTreeWidget(left_widget)
+        self._tree_widget = LibraryTreeWidget(left_widget, theme=self._theme)
         self._tree_widget.setAlternatingRowColors(True)
-        self._tree_widget.setUniformRowHeights(True)
-        self._tree_widget.setIndentation(TREE_INDENTATION_PX)
         self._tree_widget.setSortingEnabled(True)
         self._tree_widget.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self._tree_widget.customContextMenuRequested.connect(self._on_tree_context_menu)
@@ -331,7 +437,7 @@ class DatabaseCatalogView(QWidget):
         layout.setContentsMargins(16, 16, 16, 16)
         layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
-        prompt = QLabel(ui_strings.CATALOG_EMPTY_TRACKS, page)
+        prompt = QLabel(ui_strings.CATALOG_EMPTY_INSPECTOR, page)
         prompt.setProperty("class", "muted")
         prompt.setWordWrap(True)
         prompt.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -385,34 +491,33 @@ class DatabaseCatalogView(QWidget):
         self._inspector_remove_btn = QPushButton(
             ui_strings.CATALOG_INSPECTOR_BTN_REMOVE, page
         )
-        self._inspector_remove_btn.setProperty("class", "danger")
+        self._inspector_remove_btn.setProperty("class", "ghost-danger")
         self._inspector_remove_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._inspector_remove_btn.clicked.connect(self._on_inspector_remove_archive)
         action_row.addWidget(self._inspector_remove_btn)
         action_row.addStretch(1)
         layout.addLayout(action_row)
 
-        # Compact metadata grid (flat separation, no nested cards)
+        # Compact metadata section (flat separation, no nested cards)
         divider_top = QFrame(page)
         divider_top.setProperty("class", "section-divider")
         layout.addWidget(divider_top)
+
+        path_block = QVBoxLayout()
+        path_block.setContentsMargins(0, 2, 0, 2)
+        path_block.setSpacing(2)
+        path_key = QLabel(ui_strings.CATALOG_INSPECTOR_META_PATH, page)
+        path_key.setProperty("class", "meta-key")
+        self._details_path_label = WrappedPathDisplay(page)
+        path_block.addWidget(path_key)
+        path_block.addWidget(self._details_path_label)
+        layout.addLayout(path_block)
 
         meta_grid = QGridLayout()
         meta_grid.setContentsMargins(0, 2, 0, 2)
         meta_grid.setHorizontalSpacing(10)
         meta_grid.setVerticalSpacing(4)
         meta_grid.setColumnStretch(1, 1)
-
-        path_key = QLabel(ui_strings.CATALOG_INSPECTOR_META_PATH, page)
-        path_key.setProperty("class", "meta-key")
-        self._details_path_label = QLabel("", page)
-        self._details_path_label.setProperty("class", "meta-value")
-        self._details_path_label.setWordWrap(True)
-        self._details_path_label.setTextInteractionFlags(
-            Qt.TextInteractionFlag.TextSelectableByMouse
-        )
-        meta_grid.addWidget(path_key, 0, 0, Qt.AlignmentFlag.AlignTop)
-        meta_grid.addWidget(self._details_path_label, 0, 1)
 
         sha_key = QLabel(ui_strings.CATALOG_INSPECTOR_META_SHA256, page)
         sha_key.setProperty("class", "meta-key")
@@ -421,11 +526,11 @@ class DatabaseCatalogView(QWidget):
         sha_row.setSpacing(LAYOUT_SPACING_SMALL)
         self._details_sha256_label = QLabel("", page)
         self._details_sha256_label.setProperty("class", "meta-value")
-        self._details_sha256_label.setWordWrap(True)
+        self._details_sha256_label.setWordWrap(False)
         self._details_sha256_label.setTextInteractionFlags(
             Qt.TextInteractionFlag.TextSelectableByMouse
         )
-        sha_row.addWidget(self._details_sha256_label, 1)
+        sha_row.addWidget(self._details_sha256_label, 0)
 
         self._btn_copy_sha256 = QPushButton(
             ui_strings.CATALOG_INSPECTOR_BTN_COPY_SHA256, page
@@ -433,10 +538,11 @@ class DatabaseCatalogView(QWidget):
         self._btn_copy_sha256.setProperty("class", "ghost")
         self._btn_copy_sha256.setCursor(Qt.CursorShape.PointingHandCursor)
         self._btn_copy_sha256.clicked.connect(self._on_copy_sha256_clicked)
-        sha_row.addWidget(self._btn_copy_sha256, 0, Qt.AlignmentFlag.AlignTop)
+        sha_row.addWidget(self._btn_copy_sha256, 0)
+        sha_row.addStretch(1)
 
-        meta_grid.addWidget(sha_key, 1, 0, Qt.AlignmentFlag.AlignTop)
-        meta_grid.addLayout(sha_row, 1, 1)
+        meta_grid.addWidget(sha_key, 0, 0, Qt.AlignmentFlag.AlignVCenter)
+        meta_grid.addLayout(sha_row, 0, 1)
 
         stats_key = QLabel(
             f"{ui_strings.CATALOG_INSPECTOR_META_HASHES} / {ui_strings.CATALOG_INSPECTOR_META_SIZE}",
@@ -445,8 +551,8 @@ class DatabaseCatalogView(QWidget):
         stats_key.setProperty("class", "meta-key")
         self._details_stats_label = QLabel("", page)
         self._details_stats_label.setProperty("class", "meta-value")
-        meta_grid.addWidget(stats_key, 2, 0)
-        meta_grid.addWidget(self._details_stats_label, 2, 1)
+        meta_grid.addWidget(stats_key, 1, 0)
+        meta_grid.addWidget(self._details_stats_label, 1, 1)
 
         layout.addLayout(meta_grid)
 
@@ -498,12 +604,7 @@ class DatabaseCatalogView(QWidget):
         self._folder_title_label.setWordWrap(True)
         layout.addWidget(self._folder_title_label)
 
-        self._folder_path_label = QLabel("", page)
-        self._folder_path_label.setProperty("class", "meta-value")
-        self._folder_path_label.setWordWrap(True)
-        self._folder_path_label.setTextInteractionFlags(
-            Qt.TextInteractionFlag.TextSelectableByMouse
-        )
+        self._folder_path_label = WrappedPathDisplay(page)
         layout.addWidget(self._folder_path_label)
 
         divider = QFrame(page)
@@ -550,7 +651,7 @@ class DatabaseCatalogView(QWidget):
         self._folder_unlink_btn = QPushButton(
             ui_strings.CATALOG_INSPECTOR_BTN_UNLINK, page
         )
-        self._folder_unlink_btn.setProperty("class", "danger")
+        self._folder_unlink_btn.setProperty("class", "ghost-danger")
         self._folder_unlink_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._folder_unlink_btn.clicked.connect(self._on_folder_unlink_clicked)
         action_row.addWidget(self._folder_unlink_btn)
@@ -762,6 +863,7 @@ class DatabaseCatalogView(QWidget):
         self._sync_btn.setIcon(icons.get_icon("refresh", pal.accent_text, 14))
         self._empty_icon_label.setPixmap(icons.get_svg_pixmap("upload", pal.text_muted, 28))
         self._btn_copy_sha256.setIcon(icons.get_icon("copy", pal.text_secondary, 13))
+        self._tree_widget.apply_theme(theme)
         self._rebuild_source_chips()
         self._apply_filter(self._search_input.text())
 
@@ -1321,7 +1423,9 @@ class DatabaseCatalogView(QWidget):
         self._details_title.setText(entry.file_name)
         self._details_title.setToolTip(entry.file_name)
         self._details_path_label.setText(str(file_path))
-        self._details_sha256_label.setText(entry.sha256_hash or "-")
+        full_sha = entry.sha256_hash or ""
+        self._details_sha256_label.setText(_abbreviate_sha256(full_sha))
+        self._details_sha256_label.setToolTip(full_sha)
         self._details_stats_label.setText(
             f"{entry.total_hashes:,} · {_format_size(entry.file_size_bytes)}"
         )
