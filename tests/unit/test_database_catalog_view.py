@@ -9,10 +9,12 @@ from unittest.mock import MagicMock, create_autospec, patch
 
 from PySide6.QtCore import QMimeData, QPointF, Qt, QUrl
 from PySide6.QtGui import QDropEvent
-from PySide6.QtWidgets import QApplication, QFrame, QLabel, QPushButton, QSizePolicy
+from PySide6.QtWidgets import QApplication, QFrame, QLabel, QPushButton, QSizePolicy, QTreeWidget, QTreeWidgetItem
 
 from src.core.config.models import (
     AppSettings,
+    LibrarySourceRecord,
+    LibrarySourceType,
     PklzCatalogEntry,
     WorkspacePaths,
 )
@@ -22,11 +24,39 @@ from src.core.database.settings_repository import SettingsRepository
 from src.core.fingerprinter.builder import FingerprintBuilderService, PklzInspectionStats
 from src.core.fingerprinter.catalog_service import CatalogService
 from src.ui import strings as ui_strings
+from src.ui.components.flow_layout import FlowLayout
 from src.ui.theme import SLIM_PROGRESS_HEIGHT
 from src.ui.views.database_catalog_view import DatabaseCatalogView
 from tests.helpers.qt_helpers import wait_for_thread_completion
 
 _CATALOG_THREAD_ATTRS = ("_sync_thread", "_copy_thread", "_track_thread")
+
+
+def _iter_archive_items(tree: QTreeWidget) -> list[QTreeWidgetItem]:
+    """Recursively collect all archive leaf items (those carrying a file path in UserRole)."""
+    leaves: list[QTreeWidgetItem] = []
+
+    def _walk(item: QTreeWidgetItem) -> None:
+        if item.data(0, Qt.ItemDataRole.UserRole):
+            leaves.append(item)
+        for idx in range(item.childCount()):
+            child = item.child(idx)
+            if child is not None:
+                _walk(child)
+
+    for idx in range(tree.topLevelItemCount()):
+        top = tree.topLevelItem(idx)
+        if top is not None:
+            _walk(top)
+    return leaves
+
+
+def _visible_track_names(view: DatabaseCatalogView) -> list[str]:
+    """Read visible track DisplayRole strings from the Inspector proxy model."""
+    return [
+        str(view._track_proxy.data(view._track_proxy.index(i, 0), Qt.ItemDataRole.DisplayRole))
+        for i in range(view._track_proxy.rowCount())
+    ]
 
 
 def _make_stub_builder() -> MagicMock:
@@ -84,12 +114,11 @@ def test_catalog_view_shows_actionable_empty_state_and_builtin_source_chip(
 
         builtin_chips = [
             frame
-            for frame in view.findChildren(QFrame)
+            for frame in view._source_strip.findChildren(QFrame)
             if any(
-                lbl.text() == ui_strings.CATALOG_SOURCE_BUILTIN
-                for lbl in frame.findChildren(QLabel)
+                btn.text() == ui_strings.CATALOG_SOURCE_BUILTIN
+                for btn in frame.findChildren(QPushButton, "source_chip_label_btn")
             )
-            and frame.parent() is view._source_strip
         ]
         assert len(builtin_chips) == 1
         assert builtin_chips[0].findChild(QPushButton, "unlink_source_btn") is None
@@ -251,8 +280,7 @@ def test_catalog_view_context_actions_remove_reveal_and_copy_to_builtin(
         assert (builtin_dir / "ext_db.pklz").is_file()
 
         removed_file = builtin_dir / "builtin_db.pklz"
-        for idx in range(view._tree_widget.topLevelItemCount()):
-            item = view._tree_widget.topLevelItem(idx)
+        for item in _iter_archive_items(view._tree_widget):
             if Path(item.data(0, Qt.ItemDataRole.UserRole)) == removed_file:
                 view._tree_widget.setCurrentItem(item)
                 break
@@ -260,8 +288,8 @@ def test_catalog_view_context_actions_remove_reveal_and_copy_to_builtin(
         view.remove_selected_entry()
         assert removed_file.is_file()
         remaining_paths = {
-            Path(view._tree_widget.topLevelItem(i).data(0, Qt.ItemDataRole.UserRole))
-            for i in range(view._tree_widget.topLevelItemCount())
+            Path(item.data(0, Qt.ItemDataRole.UserRole))
+            for item in _iter_archive_items(view._tree_widget)
         }
         assert removed_file not in remaining_paths
     finally:
@@ -287,13 +315,14 @@ def test_catalog_view_offline_tracks_from_cache_and_zero_is_file_in_filter(
         with patch.object(Path, "is_file", side_effect=AssertionError("is_file called in filter")):
             view._apply_filter("usb_drive")
 
-        assert view._tree_widget.topLevelItemCount() == 1
-        item = view._tree_widget.topLevelItem(0)
+        leaves = _iter_archive_items(view._tree_widget)
+        assert len(leaves) == 1
+        item = leaves[0]
         assert ui_strings.SCANNER_DB_OFFLINE_PREFIX in item.text(0)
 
         view._tree_widget.setCurrentItem(item)
         qapp.processEvents()
-        assert view._tracks_list.count() == 2
+        assert view._track_proxy.rowCount() == 2
         assert not view._offline_badge.isHidden()
     finally:
         view.shutdown_worker()
@@ -345,9 +374,9 @@ def test_catalog_view_bounded_shutdown_stops_active_track_worker(
 
     view = DatabaseCatalogView(catalog_service=mock_service, settings_repo=settings_repo)
     try:
-        item = view._tree_widget.topLevelItem(0)
-        assert item is not None
-        view._tree_widget.setCurrentItem(item)
+        leaves = _iter_archive_items(view._tree_widget)
+        assert len(leaves) == 1
+        view._tree_widget.setCurrentItem(leaves[0])
         qapp.processEvents()
         assert started.wait(timeout=2.0)
         assert view._track_thread is not None
@@ -431,16 +460,17 @@ def test_database_catalog_view_rapid_selection_latest_wins_and_cache_hit(
 
     view = DatabaseCatalogView(catalog_service=mock_service, settings_repo=settings_repo)
     try:
-        items_by_name = {}
-        for i in range(view._tree_widget.topLevelItemCount()):
-            it = view._tree_widget.topLevelItem(i)
-            items_by_name[Path(it.data(0, Qt.ItemDataRole.UserRole)).name] = it
+        wait_for_thread_completion(view, _CATALOG_THREAD_ATTRS)
+        items_by_name = {
+            Path(it.data(0, Qt.ItemDataRole.UserRole)).name: it
+            for it in _iter_archive_items(view._tree_widget)
+        }
 
         # 1. Cache hit renders immediately without spawning a thread
         view._tree_widget.setCurrentItem(items_by_name["db_cached.pklz"])
         qapp.processEvents()
         assert view._track_thread is None
-        assert [view._tracks_list.item(i).text() for i in range(view._tracks_list.count())] == [
+        assert _visible_track_names(view) == [
             "Cached Track 1",
             "Cached Track 2",
         ]
@@ -476,7 +506,7 @@ def test_database_catalog_view_rapid_selection_latest_wins_and_cache_hit(
         assert finished_c.is_set()
         assert db_b.resolve() not in loaded_paths
         assert loaded_paths == [db_a.resolve(), db_c.resolve()]
-        assert [view._tracks_list.item(i).text() for i in range(view._tracks_list.count())] == [
+        assert _visible_track_names(view) == [
             "Track C1",
             "Track C2",
         ]
@@ -546,13 +576,13 @@ def test_catalog_view_coalesces_live_entry_burst_and_flushes_on_completion(
 
             # Pump Qt events past the coalescing interval while the worker is paused mid-sync
             deadline = time.monotonic() + 0.35
-            while time.monotonic() < deadline and view._tree_widget.topLevelItemCount() < 3:
+            while time.monotonic() < deadline and len(_iter_archive_items(view._tree_widget)) < 3:
                 qapp.sendPostedEvents()
                 qapp.processEvents()
                 time.sleep(0.01)
 
             # First 3 entries arrived and refreshed mid-sync without waiting for completion
-            assert view._tree_widget.topLevelItemCount() >= 3
+            assert len(_iter_archive_items(view._tree_widget)) >= 3
             assert int(view._card_databases[1].text().replace(",", "")) >= 3
             assert len(emitted_entries) >= 3
             # Coalesced: fewer SQLite refreshes than individual entries emitted
@@ -563,7 +593,7 @@ def test_catalog_view_coalesces_live_entry_burst_and_flushes_on_completion(
 
             # Final authoritative flush happened immediately and cancelled any pending timer
             assert not view._live_refresh_timer.isActive()
-            assert view._tree_widget.topLevelItemCount() == 6
+            assert len(_iter_archive_items(view._tree_widget)) == 6
             assert view._card_databases[1].text() == "6"
             assert len(emitted_entries) == 6
 
@@ -610,7 +640,8 @@ def test_catalog_view_live_refresh_preserves_selection_filter_scroll_and_updates
         # Apply filter, select a middle row, and scroll down
         view._search_input.setText("euro_pack")
         qapp.processEvents()
-        selected_item = view._tree_widget.topLevelItem(12)
+        leaves = _iter_archive_items(view._tree_widget)
+        selected_item = leaves[12]
         assert selected_item is not None
         selected_path = selected_item.data(0, Qt.ItemDataRole.UserRole)
         view._tree_widget.setCurrentItem(selected_item)
@@ -894,3 +925,318 @@ def test_catalog_view_clean_missing_uses_centralized_string(
         assert any(expected in line for line in logs)
     finally:
         view.shutdown_worker(timeout_ms=2000)
+
+
+def test_catalog_view_tree_flat_toggle_numeric_sorting_delete_noop_and_availability_rerender(
+    qapp: QApplication,
+    memory_db: DatabaseManager,
+    tmp_path: Path,
+) -> None:
+    """Tree|Flat toggle renders distinct columns, numeric/natural sort, Delete no-op on folders, and full re-render on probe."""
+    service, settings_repo, _ = _build_catalog_stack(memory_db, tmp_path)
+    db_root = tmp_path / "DB"
+    sub_dir = db_root / "watzatsong"
+    sub_dir.mkdir(parents=True)
+    f2 = sub_dir / "batch-2.pklz"
+    f10 = sub_dir / "batch-10.pklz"
+    f2.write_bytes(b"A" * 900)
+    f10.write_bytes(b"B" * 2500)
+
+    service._repo.upsert_source(db_root, LibrarySourceType.FOLDER, is_builtin=False)
+    service._repo.upsert_entry(
+        file_path=f2,
+        prefix_label="wzs",
+        batch_index=2,
+        track_count=20,
+        total_hashes=200,
+        file_size_bytes=900_000,
+        sha256_hash="2" * 64,
+    )
+    service._repo.upsert_entry(
+        file_path=f10,
+        prefix_label="wzs",
+        batch_index=10,
+        track_count=100,
+        total_hashes=1000,
+        file_size_bytes=2_000_000,
+        sha256_hash="a" * 64,
+    )
+
+    view = DatabaseCatalogView(catalog_service=service, settings_repo=settings_repo)
+    try:
+        wait_for_thread_completion(view, _CATALOG_THREAD_ATTRS)
+
+        # Default Tree mode: 4 columns, collapsed root, rolled-up metrics
+        assert view._view_mode == "tree"
+        assert view._tree_widget.columnCount() == 4
+        assert view._tree_widget.topLevelItemCount() == 1
+        db_item = view._tree_widget.topLevelItem(0)
+        assert db_item.text(0) == "DB"
+        assert db_item.text(1) == "120"
+        assert db_item.isExpanded() is False
+
+        # Delete shortcut on folder node is a no-op
+        view._tree_widget.setCurrentItem(db_item)
+        view.remove_selected_entry()
+        assert len(service.list_catalog()) == 2
+
+        # Expand state preserved across refresh
+        db_item.setExpanded(True)
+        view.refresh_catalog(probe_availability=False)
+        assert view._tree_widget.topLevelItem(0).isExpanded() is True
+
+        # Switch to Flat mode: 5 columns with Location = "DB / watzatsong" and numeric/natural sort
+        view.set_view_mode("flat")
+        assert view._tree_widget.columnCount() == 5
+        assert view._tree_widget.topLevelItemCount() == 2
+
+        view._tree_widget.sortItems(2, Qt.SortOrder.AscendingOrder)  # Tracks
+        assert [view._tree_widget.topLevelItem(i).text(0) for i in range(2)] == [
+            "batch-2.pklz",
+            "batch-10.pklz",
+        ]
+        assert view._tree_widget.topLevelItem(0).text(1) == "DB / watzatsong"
+
+        view._tree_widget.sortItems(0, Qt.SortOrder.AscendingOrder)  # Natural Name
+        assert [view._tree_widget.topLevelItem(i).text(0) for i in range(2)] == [
+            "batch-2.pklz",
+            "batch-10.pklz",
+        ]
+
+        # Availability probe marking f10 offline triggers full re-render in Tree mode
+        view.set_view_mode("tree")
+        view._on_availability_probed({f2.resolve(): True, f10.resolve(): False})
+        assert view._card_offline[1].text() == "1"
+        leaves = _iter_archive_items(view._tree_widget)
+        off_leaf = next(it for it in leaves if "batch-10.pklz" in it.text(0))
+        assert ui_strings.SCANNER_DB_OFFLINE_PREFIX in off_leaf.text(0)
+    finally:
+        view.shutdown_worker(timeout_ms=2000)
+
+
+def test_catalog_view_flow_layout_source_chip_filtering_no_mkdir_and_lexical_builtin(
+    qapp: QApplication,
+    memory_db: DatabaseManager,
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """Source strip uses FlowLayout, chip labels toggle deepest-source-wins filtering, _open_directory never calls mkdir, and _can_copy_to_builtin is lexical."""
+    service, settings_repo, builtin_dir = _build_catalog_stack(memory_db, tmp_path)
+    parent_dir = tmp_path / "DB"
+    nested_dir = parent_dir / "watzatsong"
+    nested_dir.mkdir(parents=True)
+
+    f_builtin = builtin_dir / "builtin.pklz"
+    f_parent = parent_dir / "parent.pklz"
+    f_nested = nested_dir / "nested.pklz"
+    for f in (f_builtin, f_parent, f_nested):
+        f.write_bytes(b"PKLZ")
+
+    service.link_folder(parent_dir)
+    service.link_folder(nested_dir)
+    service.add_pklz_files([f_builtin])
+
+    view = DatabaseCatalogView(catalog_service=service, settings_repo=settings_repo)
+    try:
+        wait_for_thread_completion(view, _CATALOG_THREAD_ATTRS)
+        assert isinstance(view._chips_layout, FlowLayout)
+
+        # Click 'DB' chip -> deepest-source-wins keeps parent.pklz, excludes nested.pklz & builtin.pklz
+        label_btns = {
+            btn.text(): btn
+            for btn in view._source_strip.findChildren(QPushButton, "source_chip_label_btn")
+        }
+        assert {"Built-in Library", "DB", "watzatsong"} <= set(label_btns.keys())
+
+        label_btns["DB"].click()
+        assert [Path(it.data(0, Qt.ItemDataRole.UserRole)).name for it in _iter_archive_items(view._tree_widget)] == [
+            "parent.pklz"
+        ]
+
+        # Flat mode respects the same deepest-source-wins chip filter
+        view.set_view_mode("flat")
+        assert [view._tree_widget.topLevelItem(i).text(0) for i in range(view._tree_widget.topLevelItemCount())] == [
+            "parent.pklz"
+        ]
+
+        # Clicking 'DB' chip again clears filter
+        label_btns = {
+            btn.text(): btn
+            for btn in view._source_strip.findChildren(QPushButton, "source_chip_label_btn")
+        }
+        label_btns["DB"].click()
+        assert view._active_source_filter is None
+        assert view._tree_widget.topLevelItemCount() == 3
+
+        # Unlinking active filtered source clears filter cleanly
+        label_btns = {
+            btn.text(): btn
+            for btn in view._source_strip.findChildren(QPushButton, "source_chip_label_btn")
+        }
+        label_btns["watzatsong"].click()
+        assert view._active_source_filter == nested_dir.resolve()
+        view.unlink_folder(nested_dir.resolve())
+        assert view._active_source_filter is None
+
+        # _open_directory never calls Path.mkdir and _can_copy_to_builtin never calls Path.resolve
+        resolved_parent = f_parent.resolve()
+        resolved_builtin = f_builtin.resolve()
+        opened: list[str] = []
+        with monkeypatch.context() as mp:
+            mp.setattr(Path, "mkdir", lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("mkdir forbidden")))
+            mp.setattr(Path, "resolve", lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("resolve forbidden")))
+            mp.setattr(
+                "src.ui.views.database_catalog_view.QDesktopServices.openUrl",
+                lambda url: opened.append(url.toLocalFile()) or True,
+            )
+            view._open_directory(parent_dir)
+            can_copy_ext = view._can_copy_to_builtin(resolved_parent)
+            can_copy_bi = view._can_copy_to_builtin(resolved_builtin)
+
+        assert opened == [str(parent_dir)]
+        assert can_copy_ext is True
+        assert can_copy_bi is False
+    finally:
+        view.shutdown_worker(timeout_ms=2000)
+
+
+def test_catalog_view_dual_inspector_archive_folder_track_search_and_zero_io_offline(
+    qapp: QApplication,
+    memory_db: DatabaseManager,
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """3-page Dual Inspector supports archive metadata/SHA copy/clean track search/zero-IO offline, folder scoped actions, and mutation gating."""
+    service, settings_repo, builtin_dir = _build_catalog_stack(memory_db, tmp_path)
+    db_root = tmp_path / "DB"
+    sub_dir = db_root / "watzatsong"
+    sub_dir.mkdir(parents=True)
+
+    f_builtin = builtin_dir / "bi.pklz"
+    f_ext = sub_dir / "ext.pklz"
+    f_standalone = tmp_path / "alone.pklz"
+    for f in (f_builtin, f_ext, f_standalone):
+        f.write_bytes(b"PKLZDATA")
+
+    service._repo.upsert_source(db_root, LibrarySourceType.FOLDER, is_builtin=False)
+    e_bi = service._repo.upsert_entry(
+        file_path=f_builtin, prefix_label="bi", track_count=1, total_hashes=10, file_size_bytes=8, sha256_hash="1" * 64
+    )
+    e_ext = service._repo.upsert_entry(
+        file_path=f_ext, prefix_label="wzs", track_count=2, total_hashes=200, file_size_bytes=512, sha256_hash="f" * 64
+    )
+    e_alone = service._repo.upsert_entry(
+        file_path=f_standalone, prefix_label="alone", track_count=1, total_hashes=50, file_size_bytes=128, sha256_hash="9" * 64
+    )
+    service._repo.upsert_track_cache(
+        e_ext.id,
+        [r"C:\rips\Unknown 1986.mp3", "/home/user/Demo.flac"],
+    )
+    service._repo.upsert_track_cache(e_bi.id, ["Builtin Track.wav"])
+    service._repo.upsert_track_cache(e_alone.id, ["Standalone Track.mp3"])
+
+    # Make f_ext offline on disk
+    f_ext.unlink()
+
+    view = DatabaseCatalogView(catalog_service=service, settings_repo=settings_repo)
+    try:
+        wait_for_thread_completion(view, _CATALOG_THREAD_ATTRS)
+
+        # Page 0: Empty when nothing selected
+        assert view._inspector_stack.currentIndex() == 0
+
+        # Select offline archive f_ext with Path.resolve/is_file/stat forbidden -> zero-disk-I/O inspection!
+        leaves = _iter_archive_items(view._tree_widget)
+        ext_item = next(it for it in leaves if "ext.pklz" in it.text(0))
+
+        def _forbid(*_a, **_k):
+            raise AssertionError("Disk I/O forbidden during offline archive inspection")
+
+        with monkeypatch.context() as mp:
+            mp.setattr(Path, "resolve", _forbid)
+            mp.setattr(Path, "is_file", _forbid)
+            mp.setattr(Path, "stat", _forbid)
+            view._tree_widget.setCurrentItem(ext_item)
+            qapp.processEvents()
+
+        assert view._inspector_stack.currentIndex() == 1
+        assert not view._offline_badge.isHidden()
+        assert view._details_sha256_label.text() == "f" * 64
+        assert view._inspector_reveal_btn.isEnabled() is False
+        assert view._inspector_copy_builtin_btn.isEnabled() is False
+        assert _visible_track_names(view) == ["Unknown 1986.mp3", "Demo.flac"]
+        assert (
+            view._track_proxy.data(view._track_proxy.index(0, 0), Qt.ItemDataRole.ToolTipRole)
+            == r"C:\rips\Unknown 1986.mp3"
+        )
+
+        # Live track search filters by clean filename and updates counter
+        view._track_filter_input.setText("1986")
+        assert _visible_track_names(view) == ["Unknown 1986.mp3"]
+        assert view._tracks_count_label.text() == ui_strings.CATALOG_TRACKS_FILTERED_COUNT_FMT.format(
+            visible=1, total=2
+        )
+
+        # Copy SHA-256 button starts transient timer and request_cancel stops it
+        view._btn_copy_sha256.click()
+        assert view._btn_copy_sha256.text() == ui_strings.CATALOG_INSPECTOR_BTN_COPIED
+        assert view._sha_copy_timer.isActive() is True
+
+        # Page 2: Folder Inspector level-scoped buttons
+        # 1. External root DB: Open, Sync, Unlink all visible
+        db_root_item = next(
+            view._tree_widget.topLevelItem(i)
+            for i in range(view._tree_widget.topLevelItemCount())
+            if view._tree_widget.topLevelItem(i).text(0) == "DB"
+        )
+        view._tree_widget.setCurrentItem(db_root_item)
+        assert view._inspector_stack.currentIndex() == 2
+        assert not view._folder_open_btn.isHidden()
+        assert not view._folder_sync_btn.isHidden()
+        assert not view._folder_unlink_btn.isHidden()
+        assert view._folder_metric_offline.text() == "1"
+
+        # Mutation gating disables Inspector mutation buttons
+        view._set_mutation_controls_enabled(False)
+        assert view._folder_sync_btn.isEnabled() is False
+        assert view._folder_unlink_btn.isEnabled() is False
+        view._set_mutation_controls_enabled(True)
+        assert view._folder_sync_btn.isEnabled() is True
+        assert view._folder_unlink_btn.isEnabled() is True
+
+        # 2. Subfolder watzatsong: Open only (Sync & Unlink hidden)
+        wzs_item = db_root_item.child(0)
+        view._tree_widget.setCurrentItem(wzs_item)
+        assert not view._folder_open_btn.isHidden()
+        assert view._folder_sync_btn.isHidden()
+        assert view._folder_unlink_btn.isHidden()
+
+        # 3. Built-in Library root: Open + Sync (Unlink hidden)
+        bi_root_item = next(
+            view._tree_widget.topLevelItem(i)
+            for i in range(view._tree_widget.topLevelItemCount())
+            if view._tree_widget.topLevelItem(i).text(0) == ui_strings.CATALOG_SOURCE_BUILTIN
+        )
+        view._tree_widget.setCurrentItem(bi_root_item)
+        assert not view._folder_open_btn.isHidden()
+        assert not view._folder_sync_btn.isHidden()
+        assert view._folder_unlink_btn.isHidden()
+
+        # 4. Standalone Files root: metrics only (path, Open, Sync, Unlink all hidden)
+        standalone_item = next(
+            view._tree_widget.topLevelItem(i)
+            for i in range(view._tree_widget.topLevelItemCount())
+            if view._tree_widget.topLevelItem(i).text(0) == ui_strings.CATALOG_SOURCE_STANDALONE
+        )
+        view._tree_widget.setCurrentItem(standalone_item)
+        assert view._folder_path_label.isHidden()
+        assert view._folder_open_btn.isHidden()
+        assert view._folder_sync_btn.isHidden()
+        assert view._folder_unlink_btn.isHidden()
+
+        # Shutdown stops transient SHA copy timer
+        view.request_cancel()
+        assert view._sha_copy_timer.isActive() is False
+    finally:
+        view.shutdown_worker(timeout_ms=2000)
+

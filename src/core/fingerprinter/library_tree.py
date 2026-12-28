@@ -323,3 +323,20 @@ def format_relative_location(
     if not rel_dir_parts:
         return matched.display_name
     return _LOCATION_SEPARATOR.join((matched.display_name, *rel_dir_parts))
+
+
+def find_enclosing_source_path(
+    file_path: Path,
+    sources: Sequence[LibrarySourceRecord],
+    *,
+    case_insensitive: bool | None = None,
+) -> Path | None:
+    """Return the deepest enclosing FOLDER source path for file_path purely lexically, or None."""
+    prepared_sources = _prepare_folder_sources(
+        sources,
+        builtin_label=_DEFAULT_BUILTIN_LABEL,
+        case_insensitive=case_insensitive,
+    )
+    norm_entry = _normalize_lexical(file_path, case_insensitive=case_insensitive)
+    matched = _match_deepest_source(norm_entry, prepared_sources)
+    return matched.record.source_path if matched is not None else None
