@@ -1,10 +1,10 @@
-# Spec Delta
+# hierarchical-database-explorer Specification
 
 ## Purpose
 
 Provides a shared, filesystem-mirrored `.pklz` library hierarchy across Multi-Engine Scanner and Database Catalog, with deterministic ordering, recursive tri-state selection, dual Tree/Flat catalog browsing, and archive/folder inspection.
 
-## ADDED Requirements
+## Requirements
 
 ### Requirement: Filesystem-Mirrored Library Hierarchy and Deterministic Ordering
 The system SHALL organize indexed `.pklz` archives into a pure in-memory folder hierarchy mirroring linked root sources and nested subdirectories without virtual prefix-group nodes, placing standalone linked files under a `Standalone Files` root only when present, omitting empty roots, resolving overlapping linked folders by deepest enclosing root, sorting naturally with folders before files, and normalizing paths lexically without filesystem I/O.

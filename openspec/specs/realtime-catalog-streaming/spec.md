@@ -43,9 +43,9 @@ Catalog and Scanner views MUST coalesce incremental catalog updates through a fi
 - **THEN** any pending coalescing timer SHALL be stopped immediately and an authoritative refresh SHALL run once so no stale rows remain and no trailing duplicate reload fires afterward.
 
 #### Scenario: Live refreshes preserve user selection, filters, scroll position, and checkbox states
-- **GIVEN** an active live refresh in Database Catalog (with an active search filter, selected row, and scroll offset) and in Scanner (with some existing databases unchecked by the user and a scroll offset) on Windows, Linux, or macOS
+- **GIVEN** an active live refresh in Database Catalog (with an active search filter, active source-chip filter, chosen `Tree` or `Flat` view mode, expanded/collapsed branches, selected row, and scroll offset) and in Scanner (with an active database filter, expanded/collapsed branches, some existing databases unchecked by the user, and a scroll offset) on Windows, Linux, or macOS
 - **WHEN** newly indexed `.pklz` entries stream in during file linking, folder linking, or Sync All
-- **THEN** Database Catalog SHALL preserve the search filter, active row selection, and vertical scroll position while updating metric cards from a single catalog query, and Scanner SHALL preserve existing user checkbox states and scroll position while auto-checking newly added or linked databases (without re-checking previously unchecked databases during Sync All).
+- **THEN** Database Catalog SHALL preserve the search filter, active source-chip filter, `Tree | Flat` mode, branch expand/collapse state, active selection, and vertical scroll position while updating metric cards from a single catalog query, and Scanner SHALL preserve the active database filter, branch expand/collapse state, existing user checkbox states, and scroll position while auto-checking newly added or linked databases (without re-checking previously unchecked databases during Sync All).
 
 #### Scenario: Re-indexed offline archive updates availability immediately without blocking UI
 - **GIVEN** a catalog entry previously marked offline in view availability cache whose `.pklz` file is now reachable on disk

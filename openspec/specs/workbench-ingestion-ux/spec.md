@@ -7,7 +7,7 @@ Defines the Operate-mode desktop workbench UX for adding audio candidates, manag
 ## Requirements
 
 ### Requirement: Scanner Explicit Queue, Actionable Empty States, and Smart Drag-and-Drop
-The Multi-Engine Scanner view SHALL provide direct file/folder ingestion controls, keyboard shortcuts, actionable empty dropzones for both Candidates and Target Databases, smart drag-and-drop routing, context actions, and native Save As report export without depending on an internal `input` folder.
+The Multi-Engine Scanner view SHALL provide direct file/folder ingestion controls, keyboard shortcuts, actionable empty dropzones for both Candidates and Target Databases, smart drag-and-drop routing, database tree filtering and node context actions, candidate context actions, and native Save As report export without depending on an internal `input` folder.
 
 #### Scenario: Empty Scanner teaches ingestion with actionable dropzones
 - **GIVEN** a Multi-Engine Scanner view with zero candidates and zero `.pklz` databases registered
@@ -34,18 +34,23 @@ The Multi-Engine Scanner view SHALL provide direct file/folder ingestion control
 - **WHEN** the user presses `Ctrl+O` or `Ctrl+Shift+O` while focused in Media Harvester, Database Catalog, or Settings
 - **THEN** Scanner's file/folder dialogs SHALL NOT open outside the Scanner view.
 
+#### Scenario: Scanner database pane provides live filtering and lightweight node context actions
+- **GIVEN** a Multi-Engine Scanner view with multiple linked folders and `.pklz` databases
+- **WHEN** the user filters the Target Databases tree by folder or filename, or opens the context menu on a folder or `.pklz` item
+- **THEN** filtering SHALL narrow visible branches in memory without disk I/O while preserving hidden checkbox states, and the context menu SHALL expose `Check only this folder` on folder nodes and `Reveal in File Manager` on folder and archive nodes.
+
 ### Requirement: Database Catalog Source Strip and Row Context Actions
-The Database Catalog view SHALL replace its single archive folder textbox with an inline Library Sources strip, direct `+ Add .pklz...` and `+ Link Folder...` controls, `Sync All`, drag-and-drop support, and row-level actions including metadata-only removal and async copy-to-library.
+The Database Catalog view SHALL replace its single archive folder textbox with an inline Library Sources strip supporting clickable source-chip filtering and multi-row wrapping, direct `+ Add .pklz...` and `+ Link Folder...` controls, `Sync All`, drag-and-drop support, and both context-menu and Inspector inline actions for metadata-only removal, revealing on disk, and async copy-to-library.
 
 #### Scenario: Library Sources strip displays built-in and linked external folders
-- **GIVEN** a Database Catalog with the built-in library and one linked external `.pklz` folder
-- **WHEN** `DatabaseCatalogView` renders
-- **THEN** the inline sources strip SHALL show a non-removable `Built-in Library` chip (with an open-folder action) and a removable chip for the linked external folder, and unlinking that chip SHALL remove the source and update both Catalog and Scanner trees.
+- **GIVEN** a Database Catalog with the built-in library and linked external `.pklz` folders at or above minimum window width (`1120x740`) on Windows, Linux, or macOS
+- **WHEN** `DatabaseCatalogView` renders and the user clicks a source chip, clicks it again, or unlinks an external chip
+- **THEN** the inline sources strip SHALL show a non-removable `Built-in Library` chip (with an open-folder action) and removable chips for linked external folders that wrap cleanly without horizontal overflow, clicking a chip SHALL toggle scope filtering to that source in both `Tree` and `Flat` modes, and unlinking an external chip SHALL remove the source, clear any active filter on it, and update both Catalog and Scanner trees.
 
 #### Scenario: Row context menu supports Remove, Reveal, and Copy to Built-in Library
 - **GIVEN** an external linked `.pklz` entry selected in `DatabaseCatalogView`
-- **WHEN** the user opens the row context menu or presses `Delete`
-- **THEN** `Remove from Catalog` (and `Delete`) SHALL remove only the catalog record without deleting the file on disk, `Reveal in File Manager` SHALL open the enclosing directory cross-platform, and `Copy to Built-in Library` SHALL be enabled only for external entries and execute asynchronously off the Qt main thread.
+- **WHEN** the user opens the row context menu, triggers the corresponding Inspector header button, or presses `Delete`
+- **THEN** `Remove from Catalog` (and `Delete`) SHALL remove only the catalog record without deleting the file on disk, `Reveal in File Manager` SHALL open the enclosing directory cross-platform, and `Copy to Built-in Library` SHALL be enabled only for online external entries and execute asynchronously off the Qt main thread.
 
 ### Requirement: Simplified Storage Settings and Design System Parity
 The Settings view SHALL remove the `Input Audio` directory field, present storage locations with both `Browse...` and `Open` buttons, render inline save, persisted credential, and webhook verification feedback pills in an aligned Operate-mode layout, and route all new and touched UI copy, icons, and styles through centralized strings, vector icons, and Light/Dark theme tokens.
