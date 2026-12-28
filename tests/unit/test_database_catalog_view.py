@@ -1081,19 +1081,19 @@ def test_catalog_view_flow_layout_source_chip_filtering_no_mkdir_and_lexical_bui
         # _open_directory never calls Path.mkdir and _can_copy_to_builtin never calls Path.resolve
         resolved_parent = f_parent.resolve()
         resolved_builtin = f_builtin.resolve()
-        opened: list[str] = []
+        opened: list[Path] = []
         with monkeypatch.context() as mp:
             mp.setattr(Path, "mkdir", lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("mkdir forbidden")))
             mp.setattr(Path, "resolve", lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("resolve forbidden")))
             mp.setattr(
                 "src.ui.views.database_catalog_view.QDesktopServices.openUrl",
-                lambda url: opened.append(url.toLocalFile()) or True,
+                lambda url: opened.append(Path(url.toLocalFile())) or True,
             )
             view._open_directory(parent_dir)
             can_copy_ext = view._can_copy_to_builtin(resolved_parent)
             can_copy_bi = view._can_copy_to_builtin(resolved_builtin)
 
-        assert opened == [str(parent_dir)]
+        assert opened == [parent_dir]
         assert can_copy_ext is True
         assert can_copy_bi is False
     finally:

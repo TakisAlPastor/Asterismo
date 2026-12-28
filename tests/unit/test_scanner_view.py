@@ -1705,15 +1705,15 @@ def test_scanner_view_db_context_menu_check_only_folder_and_reveal_safety(
         assert set(view.get_selected_database_paths()) == {p_wzs_1}
 
         # Trigger Reveal -> calls QDesktopServices.openUrl without Path.mkdir
-        opened_urls: list[str] = []
+        opened_urls: list[Path] = []
         with monkeypatch.context() as mp:
             mp.setattr(Path, "mkdir", lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("mkdir forbidden")))
             mp.setattr(
                 "src.ui.views.scanner_view.QDesktopServices.openUrl",
-                lambda url: opened_urls.append(url.toLocalFile()) or True,
+                lambda url: opened_urls.append(Path(url.toLocalFile())) or True,
             )
             actions[ui_strings.SCANNER_DB_CTX_REVEAL].trigger()
-        assert opened_urls == [str(db_root / "watzatsong")]
+        assert opened_urls == [db_root / "watzatsong"]
 
         # 2. Standalone Files root: Check only this folder ONLY (no Reveal)
         standalone_menu = view._build_db_context_menu(standalone_item)

@@ -112,7 +112,8 @@ def _normalize_lexical(
         cmp_parts = tuple(part.casefold() for part in pure.parts)
         key = str(pure).casefold()
     else:
-        norm_str = posixpath.normpath(raw)
+        posix_raw = path.as_posix() if isinstance(path, PurePath) else raw
+        norm_str = posixpath.normpath(posix_raw)
         pure = PurePosixPath(norm_str)
         cmp_parts = pure.parts
         key = str(pure)

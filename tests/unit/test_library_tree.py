@@ -1,7 +1,7 @@
 """Unit tests for the pure in-memory library tree builder."""
 from __future__ import annotations
 
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import pytest
 
 from src.core.config.models import (
@@ -393,5 +393,44 @@ def test_library_tree_performs_zero_filesystem_syscalls(monkeypatch: pytest.Monk
     assert len(roots) == 1
     assert roots[0].offline_count == 1
     assert location == "DB / watzatsong"
+
+
+def test_build_library_tree_posix_mode_normalizes_windows_path_separators() -> None:
+    """POSIX mode (case_insensitive=False) handles WindowsPath instances created from POSIX literals."""
+    db_root = PureWindowsPath("/media/DB")
+    entry_path = db_root / "watzatsong" / "pack-1.pklz"
+    sources = [LibrarySourceRecord(source_path=db_root, source_type=LibrarySourceType.FOLDER)]  # type: ignore[arg-type]
+    entry = PklzCatalogEntry(
+        file_path=entry_path,  # type: ignore[arg-type]
+        file_name="pack-1.pklz",
+        prefix_label="pack",
+        batch_index=1,
+        track_count=10,
+        total_hashes=1000,
+        file_size_bytes=4096,
+        sha256_hash="abc123",
+    )
+
+    roots = build_library_tree([entry], sources, {}, case_insensitive=False)
+    assert [r.name for r in roots] == ["DB"]
+    assert [c.name for c in roots[0].children] == ["watzatsong"]
+    assert [c.name for c in roots[0].children[0].children] == ["pack-1.pklz"]
+    assert format_relative_location(entry, sources, case_insensitive=False) == "DB / watzatsong"
+
+    root_only = PureWindowsPath("/")
+    root_sources = [LibrarySourceRecord(source_path=root_only, source_type=LibrarySourceType.FOLDER)]  # type: ignore[arg-type]
+    top_entry = PklzCatalogEntry(
+        file_path=root_only / "top.pklz",  # type: ignore[arg-type]
+        file_name="top.pklz",
+        prefix_label="pack",
+        batch_index=1,
+        track_count=1,
+        total_hashes=10,
+        file_size_bytes=100,
+        sha256_hash="def456",
+    )
+    posix_roots = build_library_tree([top_entry], root_sources, {}, case_insensitive=False)
+    assert [r.name for r in posix_roots] == ["/"]
+
 
 
