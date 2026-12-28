@@ -21,6 +21,10 @@
           "type": "toml",
           "path": "uv.lock",
           "jsonpath": "$.package[?(@.name=='asterismo')].version"
+        },
+        {
+          "type": "generic",
+          "path": "src/core/config/constants.py"
         }
       ]
     }
