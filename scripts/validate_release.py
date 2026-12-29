@@ -8,6 +8,7 @@ match [project].version in pyproject.toml, and flag pre-releases accurately.
 from __future__ import annotations
 
 import argparse
+import ast
 from dataclasses import dataclass
 import os
 from pathlib import Path
@@ -16,6 +17,8 @@ import sys
 import tomllib
 
 DEFAULT_PYPROJECT_PATH = Path("pyproject.toml")
+DEFAULT_CONSTANTS_PATH = Path("src/core/config/constants.py")
+APP_VERSION_CONSTANT_NAME = "APP_VERSION"
 TAG_REF_PREFIX = "refs/tags/"
 SHORT_SHA_LENGTH = 7
 
@@ -66,6 +69,55 @@ def load_pyproject_version(pyproject_path: Path = DEFAULT_PYPROJECT_PATH) -> str
     return version.strip()
 
 
+def load_app_version(constants_path: Path = DEFAULT_CONSTANTS_PATH) -> str:
+    """Read and return APP_VERSION from the constants module using stdlib AST."""
+    if not constants_path.is_file():
+        raise ReleaseValidationError(f"constants module not found at: {constants_path}")
+
+    source = constants_path.read_text(encoding="utf-8")
+    try:
+        tree = ast.parse(source, filename=str(constants_path))
+    except SyntaxError as exc:
+        raise ReleaseValidationError(
+            f"Invalid Python syntax in {constants_path}: {exc.msg}"
+        ) from exc
+
+    for node in tree.body:
+        matched = False
+        value_node: ast.expr | None = None
+        if (
+            isinstance(node, ast.AnnAssign)
+            and isinstance(node.target, ast.Name)
+            and node.target.id == APP_VERSION_CONSTANT_NAME
+        ):
+            matched = True
+            value_node = node.value
+        elif isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name) and target.id == APP_VERSION_CONSTANT_NAME:
+                    matched = True
+                    value_node = node.value
+                    break
+
+        if not matched:
+            continue
+
+        if (
+            isinstance(value_node, ast.Constant)
+            and isinstance(value_node.value, str)
+            and value_node.value.strip()
+        ):
+            return value_node.value.strip()
+
+        raise ReleaseValidationError(
+            f"{APP_VERSION_CONSTANT_NAME} in {constants_path} must be a non-empty string literal"
+        )
+
+    raise ReleaseValidationError(
+        f"Missing {APP_VERSION_CONSTANT_NAME} assignment in {constants_path}"
+    )
+
+
 def accepted_pyproject_versions(core: str, prerelease: str | None) -> set[str]:
     """Return the set of pyproject.toml version strings accepted for a SemVer tag."""
     if prerelease is None:
@@ -84,14 +136,23 @@ def validate_release_ref(
     github_ref_name: str,
     github_sha: str,
     pyproject_path: Path = DEFAULT_PYPROJECT_PATH,
+    constants_path: Path = DEFAULT_CONSTANTS_PATH,
 ) -> ReleaseMetadata:
-    """Validate git ref metadata against pyproject.toml and resolve release version.
+    """Validate git ref metadata against pyproject.toml and APP_VERSION.
 
-    For tag pushes (`refs/tags/v*`), enforces strict SemVer and version parity with
-    pyproject.toml. For non-tag runs (e.g. `workflow_dispatch`), resolves a `dev-<sha>`
-    version after verifying pyproject.toml is readable.
+    Enforces exact version parity between pyproject.toml [project].version and
+    APP_VERSION in constants.py on both tag pushes and non-tag runs. For tag pushes
+    (`refs/tags/v*`), also enforces strict SemVer and tag parity. For non-tag runs
+    (e.g. `workflow_dispatch`), resolves a `dev-<sha>` version.
     """
     pyproject_version = load_pyproject_version(pyproject_path)
+    app_version = load_app_version(constants_path)
+
+    if app_version != pyproject_version:
+        raise ReleaseValidationError(
+            f"{APP_VERSION_CONSTANT_NAME} ({app_version!r}) in {constants_path} does not match "
+            f"pyproject.toml [project].version ({pyproject_version!r})."
+        )
 
     if not github_ref.startswith(TAG_REF_PREFIX):
         cleaned_sha = github_sha.strip()
@@ -152,6 +213,12 @@ def _build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_PYPROJECT_PATH,
         help="Path to pyproject.toml (default: pyproject.toml).",
     )
+    parser.add_argument(
+        "--constants",
+        type=Path,
+        default=DEFAULT_CONSTANTS_PATH,
+        help="Path to constants.py defining APP_VERSION (default: src/core/config/constants.py).",
+    )
     return parser
 
 
@@ -168,6 +235,7 @@ def main(argv: list[str] | None = None) -> int:
             github_ref_name=github_ref_name,
             github_sha=github_sha,
             pyproject_path=args.pyproject,
+            constants_path=args.constants,
         )
     except ReleaseValidationError as exc:
         print(f"Release validation failed: {exc}", file=sys.stderr)
