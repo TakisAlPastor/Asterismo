@@ -2,7 +2,7 @@
 
 **Asterismo** is a desktop audio research application for Windows and Linux. It combines media harvesting, `.pklz` acoustic fingerprint database management, and multi-engine lostwave identification into a single desktop app.
 
-<img width="1920" height="1080" alt="image" src="https://github.com/user-attachments/assets/60b906f9-7028-4675-95e3-a581b8207129" />
+<img width="1920" height="1080" alt="image" src="https://github.com/user-attachments/assets/3efca1a4-5668-4e36-8a1e-df710e26d141" />
 
 ## Features
 
