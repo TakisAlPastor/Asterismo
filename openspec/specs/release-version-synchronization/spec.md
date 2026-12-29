@@ -1,10 +1,10 @@
-# Spec Delta
+# release-version-synchronization Specification
 
 ## Purpose
 
 Ensures the desktop application's displayed version (`APP_VERSION` in `src/core/config/constants.py`) stays automatically synchronized with `pyproject.toml` across every `release-please` release and prevents silent version drift through release-time and automated test validation.
 
-## ADDED Requirements
+## Requirements
 
 ### Requirement: Automated Release Version Synchronization
 The repository SHALL keep `APP_VERSION` in `src/core/config/constants.py` synchronized with `[project].version` in `pyproject.toml` on every automated release managed by `release-please`, without requiring runtime filesystem reads or PyInstaller packaging changes across Windows, Linux, and macOS.
