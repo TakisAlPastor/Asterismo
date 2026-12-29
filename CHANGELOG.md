@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.3.0](https://github.com/TakisAlPastor/Asterismo/compare/v0.2.1...v0.3.0) (2026-12-29)
+
+
+### Features
+
+* **harvester:** add resilient downloads, deferred retries, and partial harvest recovery ([#28](https://github.com/TakisAlPastor/Asterismo/issues/28)) ([b2da383](https://github.com/TakisAlPastor/Asterismo/commit/b2da38351541b63974d8b07e60a11ad63aed98c6))
+* **harvester:** add YouTube channel discovery, offline EJS/JS runtime support, and live progress UI ([#29](https://github.com/TakisAlPastor/Asterismo/issues/29)) ([1733ca2](https://github.com/TakisAlPastor/Asterismo/commit/1733ca2ed90c1b5553aa49c23f6046caaee3dd19))
+* **notifications:** consolidate Discord scan alerts into per-candidate hybrid summaries ([#26](https://github.com/TakisAlPastor/Asterismo/issues/26)) ([748c7a7](https://github.com/TakisAlPastor/Asterismo/commit/748c7a72b690804dd3d12dd7b195247fb394522f))
+* **ui:** add hierarchical database explorer for Scanner and Database Catalog ([#30](https://github.com/TakisAlPastor/Asterismo/issues/30)) ([325f157](https://github.com/TakisAlPastor/Asterismo/commit/325f1572fc42ec7b12ee39abf5f2c382ae7a95da))
+
+
+### Bug Fixes
+
+* **release:** sync APP_VERSION with pyproject.toml on automated releases ([#31](https://github.com/TakisAlPastor/Asterismo/issues/31)) ([dfc526e](https://github.com/TakisAlPastor/Asterismo/commit/dfc526e4837f38456cf46573150ea9c4041b1f31))
+
 ## [0.2.1](https://github.com/TakisAlPastor/Asterismo/compare/v0.2.0...v0.2.1) (2026-12-26)
 
 
