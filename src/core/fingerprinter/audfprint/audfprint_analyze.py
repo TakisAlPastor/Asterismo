@@ -12,8 +12,6 @@ from __future__ import division, print_function
 import os
 import numpy as np
 
-import scipy.signal
-
 # For reading/writing hashes to file
 import struct
 
@@ -31,6 +29,27 @@ import stft
 PRECOMPEXT = '.afpt'
 # A different precomputed fingerprint is just the peaks
 PRECOMPPKEXT = '.afpk'
+
+
+def apply_first_order_hpf(sgram, pole):
+    """Apply 1st-order IIR high-pass filter (b=[1, -1], a=[1, -pole]) along axis=1.
+
+    Uses Direct Form II Transposed in sgram's floating dtype to preserve float32
+    precision without scipy.signal.
+    """
+    x_t = np.ascontiguousarray(sgram.T)
+    n_cols, n_rows = x_t.shape
+    y_t = np.empty((n_cols, n_rows), dtype=x_t.dtype)
+    if n_cols == 0:
+        return y_t.T
+    pole_typed = x_t.dtype.type(pole)
+    z = np.zeros(n_rows, dtype=x_t.dtype)
+    for col in range(n_cols):
+        xi = x_t[col]
+        yi = xi + z
+        y_t[col] = yi
+        z = -xi + pole_typed * yi
+    return y_t.T
 
 
 def locmax(vec, indices=False):
@@ -293,9 +312,9 @@ class Analyzer(object):
             print("find_peaks: Warning: input signal is identically zero.")
         # High-pass filter onset emphasis in float32 along time axis;
         # [:-1, :] discards top bin (nyquist) of sgram so bins fit in 8 bits
-        hpf_b = np.array([1.0, -1.0], dtype=np.float32)
-        hpf_a = np.array([1.0, -(HPF_POLE ** (1 / OVERSAMP))], dtype=np.float32)
-        sgram = scipy.signal.lfilter(hpf_b, hpf_a, sgram[:-1, :], axis=1)
+        sgram = apply_first_order_hpf(
+            sgram[:-1, :], HPF_POLE ** (1 / OVERSAMP)
+        )
         # Prune to keep only local maxima in spectrum that appear above an online,
         # decaying threshold
         peaks = self._decaying_threshold_fwd_prune(sgram, a_dec)
