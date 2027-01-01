@@ -24,7 +24,7 @@ Download the latest version for your operating system from the [Releases page](h
   1. Download `Asterismo-<version>-x86_64.AppImage`.
   2. Right-click the file → **Properties** → enable **Allow executing file as program** (or run `chmod +x Asterismo-*.AppImage`).
   3. Double-click the file to launch Asterismo.
-- **Portable archive (`.tar.gz`)**: If AppImages are not supported on your system, download `Asterismo-<version>-linux-x86_64.tar.gz`, extract it, and run the `Asterismo` executable inside.
+- **Portable archive (`.tar.xz`)**: If AppImages are not supported on your system, download `Asterismo-<version>-linux-x86_64.tar.xz`, extract it, and run the `Asterismo` executable inside.
 
 ## External Binaries & Setup
 

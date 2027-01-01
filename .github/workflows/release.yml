@@ -88,16 +88,41 @@ jobs:
           if (-not $ejsAssets) {
             throw "Missing expected bundled yt_dlp_ejs solver JS assets under dist\Asterismo\_internal\yt_dlp_ejs"
           }
-          $forbiddenFiles = @(
+          $requiredQtPlugins = @("qwindows.dll", "qsvg.dll", "qsvgicon.dll")
+          foreach ($plugin in $requiredQtPlugins) {
+            $found = Get-ChildItem -Path "dist\Asterismo\_internal\PySide6" -Recurse -Filter $plugin -File -ErrorAction SilentlyContinue
+            if (-not $found) {
+              throw "Missing expected Qt6 plugin in Windows bundle: $plugin"
+            }
+          }
+          $forbiddenPaths = @(
+            "dist\Asterismo\_internal\scipy",
             "dist\Asterismo\_internal\bin\ffmpeg.exe",
             "dist\Asterismo\_internal\bin\ffprobe.exe",
             "dist\Asterismo\_internal\bin\fpcalc.exe",
             "dist\Asterismo\_internal\bin\deno.exe",
             "dist\Asterismo\_internal\THIRD_PARTY_LICENSES.txt"
           )
-          foreach ($file in $forbiddenFiles) {
-            if (Test-Path $file) {
-              throw "Unexpected bundled file present in lean release: $file"
+          foreach ($path in $forbiddenPaths) {
+            if (Test-Path $path) {
+              throw "Unexpected bundled file or directory present in lean release: $path"
+            }
+          }
+          $prunedQtPatterns = @(
+            "Qt6Qml*.dll",
+            "Qt6Quick*.dll",
+            "Qt6Pdf*.dll",
+            "Qt6VirtualKeyboard*.dll",
+            "Qt6Network*.dll",
+            "Qt6WebEngine*.dll",
+            "Qt6EglFS*.dll",
+            "Qt6Lottie*.dll"
+          )
+          foreach ($pattern in $prunedQtPatterns) {
+            $leaked = Get-ChildItem -Path "dist\Asterismo\_internal" -Recurse -Filter $pattern -File -ErrorAction SilentlyContinue
+            if ($leaked) {
+              $names = ($leaked | ForEach-Object { $_.FullName }) -join ", "
+              throw "Unexpected pruned Qt6 DLL present in Windows bundle ($pattern): $names"
             }
           }
 
@@ -105,9 +130,20 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          New-Item -ItemType Directory -Force -Path release-assets | Out-Null
-          $zipPath = "release-assets\Asterismo-$env:RELEASE_VERSION-windows-x64-portable.zip"
-          Compress-Archive -Path "dist\Asterismo" -DestinationPath $zipPath -Force
+          $releaseDir = (New-Item -ItemType Directory -Force -Path "release-assets").FullName
+          $zipPath = Join-Path $releaseDir "Asterismo-$env:RELEASE_VERSION-windows-x64-portable.zip"
+          if (Test-Path $zipPath) {
+            Remove-Item -Force $zipPath
+          }
+          Push-Location dist
+          try {
+            & 7z a -tzip -mx=9 "$zipPath" ".\Asterismo"
+            if ($LASTEXITCODE -ne 0) {
+              throw "7z failed with exit code $LASTEXITCODE"
+            }
+          } finally {
+            Pop-Location
+          }
 
       - name: Upload Windows release artifact
         uses: actions/upload-artifact@v4
@@ -117,7 +153,7 @@ jobs:
           if-no-files-found: error
 
   build-linux:
-    name: Build Linux (x86_64 tar.gz & AppImage)
+    name: Build Linux (x86_64 tar.xz & AppImage)
     runs-on: ubuntu-22.04
     needs: [validate]
     env:
@@ -133,13 +169,16 @@ jobs:
           enable-cache: true
           python-version: "3.12"
 
-      - name: Install headless Qt XCB and OpenGL system libraries
+      - name: Install headless Qt XCB, Wayland, and OpenGL system libraries
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             libegl1 \
             libgl1 \
+            libwayland-client0 \
+            libwayland-cursor0 \
             libxkbcommon0 \
+            libxkbcommon-x11-0 \
             libdbus-1-3 \
             libxcb-cursor0 \
             libxcb-icccm4 \
@@ -169,12 +208,41 @@ jobs:
             ! test -e "dist/Asterismo/_internal/bin/${bin_file}"
           done
           ! test -e "dist/Asterismo/_internal/THIRD_PARTY_LICENSES.txt"
+          ! test -e "dist/Asterismo/_internal/scipy"
+          for pattern in "libQt6Qml*" "libQt6Quick*" "libQt6Pdf*" "libQt6VirtualKeyboard*" "libQt6Network*" "libQt6WebEngine*" "libQt6EglFS*" "libQt6Lottie*"; do
+            leaked="$(find dist/Asterismo/_internal -name "${pattern}" 2>/dev/null || true)"
+            if [[ -n "${leaked}" ]]; then
+              echo "Unexpected pruned Qt6 library present (${pattern}): ${leaked}" >&2
+              exit 1
+            fi
+          done
+          ldd_targets=(
+            "dist/Asterismo/_internal/PySide6/QtCore.abi3.so"
+            "dist/Asterismo/_internal/PySide6/QtGui.abi3.so"
+            "dist/Asterismo/_internal/PySide6/QtWidgets.abi3.so"
+            "dist/Asterismo/_internal/PySide6/QtSvg.abi3.so"
+            "dist/Asterismo/_internal/PySide6/Qt/plugins/platforms/libqxcb.so"
+            "dist/Asterismo/_internal/PySide6/Qt/plugins/platforms/libqwayland.so"
+            "dist/Asterismo/_internal/PySide6/Qt/plugins/platforms/libqoffscreen.so"
+            "dist/Asterismo/_internal/PySide6/Qt/plugins/imageformats/libqsvg.so"
+            "dist/Asterismo/_internal/PySide6/Qt/plugins/iconengines/libqsvgicon.so"
+            "dist/Asterismo/_internal/PySide6/Qt/plugins/wayland-graphics-integration-client/libqt-plugin-wayland-egl.so"
+          )
+          for target in "${ldd_targets[@]}"; do
+            test -f "${target}"
+            ldd_output="$(LD_LIBRARY_PATH="dist/Asterismo/_internal:dist/Asterismo/_internal/PySide6:dist/Asterismo/_internal/PySide6/Qt/lib:dist/Asterismo/_internal/shiboken6" ldd "${target}")"
+            if echo "${ldd_output}" | grep -q "not found"; then
+              echo "Unresolved shared library dependency in ${target}:" >&2
+              echo "${ldd_output}" | grep "not found" >&2
+              exit 1
+            fi
+          done
 
-      - name: Package Linux portable tar.gz
+      - name: Package Linux portable tar.xz
         run: |
           set -euo pipefail
           mkdir -p release-assets
-          tar -C dist -czf "release-assets/Asterismo-${RELEASE_VERSION}-linux-x86_64.tar.gz" Asterismo
+          tar -C dist -I "xz -T0 -6" -cf "release-assets/Asterismo-${RELEASE_VERSION}-linux-x86_64.tar.xz" Asterismo
 
       - name: Build Linux AppImage
         env:
@@ -193,14 +261,14 @@ jobs:
           curl -fsSL -o appimagetool-x86_64.AppImage \
             https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
           chmod +x appimagetool-x86_64.AppImage
-          ./appimagetool-x86_64.AppImage AppDir "release-assets/Asterismo-${RELEASE_VERSION}-x86_64.AppImage"
+          ./appimagetool-x86_64.AppImage --comp zstd AppDir "release-assets/Asterismo-${RELEASE_VERSION}-x86_64.AppImage"
           chmod +x "release-assets/Asterismo-${RELEASE_VERSION}-x86_64.AppImage"
 
-      - name: Upload Linux tar.gz artifact
+      - name: Upload Linux tar.xz artifact
         uses: actions/upload-artifact@v4
         with:
           name: release-linux-x86_64-tarball
-          path: release-assets/*.tar.gz
+          path: release-assets/*.tar.xz
           if-no-files-found: error
 
       - name: Upload Linux AppImage artifact
