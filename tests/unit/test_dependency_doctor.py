@@ -18,6 +18,7 @@ from src.core.config.constants import (
     DEP_KEY_JS_RUNTIME,
     DEP_KEY_PYTHON,
     NUMPY_CORE_LEGACY_PREFIX,
+    REQUIRED_PYTHON_PACKAGES,
 )
 from src.core.config.models import DependencyState
 from src.core.database.candidate_repository import CandidateRepository
@@ -66,6 +67,29 @@ class TestDependencyDoctorService:
 
         assert status.state == DependencyState.MISSING
         assert "Missing required python packages" in status.details
+
+    def test_check_python_packages_excludes_scipy_and_passes_without_scipy(self) -> None:
+        import importlib.util
+
+        assert "scipy" not in REQUIRED_PYTHON_PACKAGES
+
+        doctor = DependencyDoctorService(
+            binary_locator=BinaryLocator(),
+            process_runner=SilentProcessRunner(),
+        )
+        real_find_spec = importlib.util.find_spec
+
+        def _find_spec_without_scipy(name: str, package: str | None = None):
+            if name == "scipy" or name.startswith("scipy."):
+                return None
+            return real_find_spec(name, package)
+
+        with patch("importlib.util.find_spec", side_effect=_find_spec_without_scipy):
+            status = doctor.check_python_packages()
+
+        assert status.name == DEP_KEY_PYTHON
+        assert status.state == DependencyState.OK
+        assert status.is_ok is True
 
     def test_check_audfprint_real_environment(self) -> None:
         doctor = DependencyDoctorService(

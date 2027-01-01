@@ -8,8 +8,8 @@
 
 ## 2. Lean Dependencies & Doctor Verification (TDD)
 
-- [ ] 2.1 Write or update failing TDD test in `tests/unit/test_dependency_doctor.py` asserting `REQUIRED_PYTHON_PACKAGES` excludes `"scipy"` and `DependencyDoctorService.check_python_packages()` passes without `scipy`; then remove `"scipy"` from `REQUIRED_PYTHON_PACKAGES` in `src/core/config/constants.py` and verify via `uv run pytest tests/unit/test_dependency_doctor.py`.
-- [ ] 2.2 Update `pyproject.toml` to replace `"PySide6>=6.8.0"` with `"PySide6-Essentials>=6.8.0"` and remove `"scipy>=1.14.0"`, regenerate universal `uv.lock` (`uv lock`) and resync (`uv sync --frozen --group dev`), and verify `scipy`, `PySide6-Addons`, `PySide6-WebEngine`, and `PySide6-Pdf` are absent while `PySide6.{QtCore,QtGui,QtWidgets,QtSvg}` import cleanly and `uv run pytest tests/unit/test_vendored_audfprint.py tests/unit/test_dependency_doctor.py` passes.
+- [x] 2.1 Write or update failing TDD test in `tests/unit/test_dependency_doctor.py` asserting `REQUIRED_PYTHON_PACKAGES` excludes `"scipy"` and `DependencyDoctorService.check_python_packages()` passes without `scipy`; then remove `"scipy"` from `REQUIRED_PYTHON_PACKAGES` in `src/core/config/constants.py` and verify via `uv run pytest tests/unit/test_dependency_doctor.py`.
+- [x] 2.2 Update `pyproject.toml` to replace `"PySide6>=6.8.0"` with `"PySide6-Essentials>=6.8.0"` and remove `"scipy>=1.14.0"`, regenerate universal `uv.lock` (`uv lock`) and resync (`uv sync --frozen --group dev`), and verify `scipy`, `PySide6-Addons`, `PySide6-WebEngine`, and `PySide6-Pdf` are absent while `PySide6.{QtCore,QtGui,QtWidgets,QtSvg}` import cleanly and `uv run pytest tests/unit/test_vendored_audfprint.py tests/unit/test_dependency_doctor.py` passes.
 
 ## 3. PyInstaller Spec Pruning & Linux Stripping
 
