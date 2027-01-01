@@ -1,6 +1,7 @@
 """Behavioral tests for asterismo.spec datas/binaries collection, Qt6 TOC pruning, and stripping."""
 from __future__ import annotations
 
+import ast
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -198,6 +199,7 @@ def test_spec_excludes_scipy_and_unused_pyside6_sets_platform_strip_and_bundles_
         "httpx",
         "shazamio",
         "sqlite3",
+        "wave",
         "src.core.process.js_runtime",
         "src.core.process.binary_provisioner",
         "src.core.process.env_utils",
@@ -431,3 +433,64 @@ def test_spec_filters_windows_qt6_toc_without_qt_segment(
         assert dest in collected_data_dests, f"Required Windows translation {dest!r} was pruned"
     for dest, _, _ in drop_datas:
         assert dest not in collected_data_dests, f"Unused Windows translation {dest!r} was not pruned"
+
+
+def _collect_unconditional_top_level_imports(py_files: list[Path]) -> set[str]:
+    """Return top-level module names imported unconditionally at module scope."""
+    modules: set[str] = set()
+    for py_file in py_files:
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), str(py_file))
+        for stmt in tree.body:
+            if isinstance(stmt, ast.Import):
+                for alias in stmt.names:
+                    modules.add(alias.name.split(".")[0])
+            elif isinstance(stmt, ast.ImportFrom) and stmt.level == 0 and stmt.module:
+                modules.add(stmt.module.split(".")[0])
+    return modules
+
+
+def _collect_all_static_imports(py_files: list[Path]) -> set[str]:
+    """Return all top-level module names imported anywhere in the given Python files."""
+    modules: set[str] = set()
+    for py_file in py_files:
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), str(py_file))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    modules.add(alias.name.split(".")[0])
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                modules.add(node.module.split(".")[0])
+    return modules
+
+
+def test_spec_declares_hidden_imports_for_vendored_audfprint_exclusive_imports(
+    tmp_path: Path,
+) -> None:
+    """Every unconditional vendored audfprint import absent from src/ must be in hidden_imports."""
+    repo_root = Path("asterismo.spec").resolve().parent
+    audfprint_dir = repo_root / "src" / "core" / "fingerprinter" / "audfprint"
+    audfprint_files = sorted(audfprint_dir.glob("*.py"))
+    assert audfprint_files, "Expected vendored audfprint .py files in repository"
+
+    vendored_siblings = {p.stem for p in audfprint_files}
+    audfprint_imports = _collect_unconditional_top_level_imports(audfprint_files)
+
+    non_audfprint_src_files = [
+        p
+        for p in (repo_root / "src").rglob("*.py")
+        if audfprint_dir not in p.parents
+    ]
+    src_imports = _collect_all_static_imports(non_audfprint_src_files)
+
+    spec_root = _populate_spec_fixture(tmp_path)
+    captured = _execute_spec_with_stubs(spec_root)
+    hidden_roots = {
+        mod.split(".")[0] for mod in captured["analysis_kwargs"]["hiddenimports"]
+    }
+
+    ignored = {"__future__", "src"} | set(sys.builtin_module_names) | vendored_siblings | src_imports
+    missing_hidden = sorted(audfprint_imports - ignored - hidden_roots)
+    assert not missing_hidden, (
+        "Vendored audfprint imports not statically imported by src/ must be declared in "
+        f"asterismo.spec hidden_imports (PyInstaller does not scan datas): {missing_hidden}"
+    )

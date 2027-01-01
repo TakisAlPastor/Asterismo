@@ -83,12 +83,17 @@ hidden_imports = [
     "yt_dlp_ejs",
     "yt_dlp_ejs.yt.solver",
     "curl_cffi",
-    # Standard library essentials
+    # Standard library essentials (including modules imported only by vendored audfprint datas)
     "sqlite3",
     "dataclasses",
     "asyncio",
     "csv",
     "json",
+    "glob",
+    "gzip",
+    "heapq",
+    "struct",
+    "wave",
     # Asterismo internal packages
     "src.core.config.constants",
     "src.core.config.models",
