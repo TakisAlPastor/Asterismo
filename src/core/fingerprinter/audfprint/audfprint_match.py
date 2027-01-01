@@ -13,7 +13,6 @@ import json
 
 import psutil
 import numpy as np
-import scipy.signal
 
 # Don't sweat failure to import graphics support.
 try:
@@ -438,9 +437,9 @@ class Matcher(object):
         # spectrogram enhancement
         if self.illustrate_hpf:
             HPF_POLE = 0.98
-            sgram = np.array([scipy.signal.lfilter([1, -1],
-                                                   [1, -HPF_POLE], s_row)
-                              for s_row in sgram])[:-1, ]
+            sgram = audfprint_analyze.apply_first_order_hpf(
+                sgram, HPF_POLE
+            )[:-1, :]
         sgram = sgram - np.max(sgram)
         librosa.display.specshow(sgram, sr=sr, hop_length=analyzer.n_hop,
                                  y_axis='linear', x_axis='time',

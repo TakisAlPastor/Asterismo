@@ -19,7 +19,6 @@ import struct
 import sys
 
 import numpy as np
-import scipy.io
 
 if sys.version_info[0] >= 3:
     # Python 3 specific definitions
@@ -425,6 +424,13 @@ class HashTable(object):
               'targetsr' : float
                 target sampling rate from Matlab file (must be 11025)
         """
+        try:
+            import scipy.io
+        except ImportError as exc:
+            raise RuntimeError(
+                "Loading legacy MATLAB .mat hash tables requires optional 'scipy', "
+                "which is not bundled in Asterismo."
+            ) from exc
         mht = scipy.io.loadmat(name)
         params = {}
         params['mat_version'] = mht['HT_params'][0][0][-1][0][0]

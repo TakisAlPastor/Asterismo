@@ -209,7 +209,6 @@ BIN_NAME_WINGET: str = "winget"
 REQUIRED_PYTHON_PACKAGES: tuple[str, ...] = (
     "PySide6",
     "numpy",
-    "scipy",
     "joblib",
     "httpx",
     "yt_dlp",

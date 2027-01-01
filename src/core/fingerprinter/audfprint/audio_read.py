@@ -25,10 +25,9 @@ import subprocess
 import sys
 import threading
 import time
+import wave
 
 import numpy as np
-# For wavread fallback.
-import scipy.io.wavfile as wav
 
 
 try:
@@ -39,7 +38,7 @@ except ImportError:
 
 
 # If ffmpeg is unavailable, you can set HAVE_FFMPEG to False which will cause
-# soundfile reads to go via scipy.io.wavfile.  However, this means that only
+# soundfile reads to go via stdlib wave.  However, this means that only
 # *.wav files are supported *and* they must already be resampled to the
 # system sampling rate (e.g. 11025 Hz).
 
@@ -92,11 +91,36 @@ except ImportError:
 
 
 def wavread(filename):
-    """Read in audio data from a wav file.  Return d, sr."""
-    # Read in wav file.
-    samplerate, wave_data = wav.read(filename)
-    # Normalize short ints to floats in range [-1..1). (NumPy 2.0 compatible)
-    data = np.asarray(wave_data, dtype=np.float64) / 32768.0
+    """Read in PCM audio data from a wav file using stdlib wave.  Return d, sr."""
+    path = os.fspath(filename) if isinstance(filename, os.PathLike) else filename
+    try:
+        with wave.open(path, "rb") as wf:
+            samplerate = wf.getframerate()
+            n_channels = wf.getnchannels()
+            sampwidth = wf.getsampwidth()
+            n_frames = wf.getnframes()
+            raw = wf.readframes(n_frames)
+    except (wave.Error, EOFError) as exc:
+        raise ValueError("Error reading WAV file %r: %s" % (filename, exc)) from exc
+
+    if sampwidth == 1:
+        # 8-bit PCM WAV is unsigned [0..255], centered at 128.
+        data = (np.frombuffer(raw, dtype=np.uint8).astype(np.float64) - 128.0) / 128.0
+    elif sampwidth == 2:
+        data = np.frombuffer(raw, dtype="<i2").astype(np.float64) / 32768.0
+    elif sampwidth == 3:
+        # Pad LSB byte with 0 into little-endian int32 so bit 23 sign-extends cleanly.
+        raw_bytes = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 3)
+        padded = np.zeros((raw_bytes.shape[0], 4), dtype=np.uint8)
+        padded[:, 1:] = raw_bytes
+        data = padded.view("<i4").reshape(-1).astype(np.float64) / float(1 << 31)
+    elif sampwidth == 4:
+        data = np.frombuffer(raw, dtype="<i4").astype(np.float64) / float(1 << 31)
+    else:
+        raise ValueError("Unsupported WAV sample width: %d bytes" % sampwidth)
+
+    if n_channels > 1:
+        data = data.reshape((-1, n_channels))
     return data, samplerate
 
 

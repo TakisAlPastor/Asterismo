@@ -28,7 +28,7 @@ Unlike fragmented community workflows that require juggling separate tools (such
 
 ## Operating Context
 
-- **Runtime & Distribution**: Desktop application built with Python 3.12 and PySide6 (Qt 6), distributed for Windows x64 (portable `.zip`), Linux x86_64 (AppImage and portable `.tar.gz`), and designed for macOS compatibility. (Recorded under `## Platform` as `web` only because the `impeccable` schema's non-web values trigger mobile iOS/Android playbooks; all target surfaces are desktop PySide6 views.)
+- **Runtime & Distribution**: Desktop application built with Python 3.12 and PySide6 (Qt 6), distributed for Windows x64 (portable `.zip`), Linux x86_64 (AppImage and portable `.tar.xz`), and designed for macOS compatibility. (Recorded under `## Platform` as `web` only because the `impeccable` schema's non-web values trigger mobile iOS/Android playbooks; all target surfaces are desktop PySide6 views.)
 - **External CLI Tools**: Relies on `ffmpeg` (with automatic fallback when `librubberband` is unavailable), `ffprobe`, and `fpcalc` (Chromaprint), discovered system-first or provisioned locally into `bin/` via Dependency Doctor.
 - **Usage Rituals**: Long-running background harvests and scans (sometimes overnight or across large archives), iterative database curation, reviewing candidate matches and confidence scores, and sharing exported Markdown/CSV/JSON reports or Discord webhook alerts in Discord servers and Reddit communities.
 - **Data & Privacy**: Local-first SQLite state (`.state/asterismo_state.db` in WAL mode) and local API key storage (`.secrets.json`, gitignored). No user accounts, cloud sync, or telemetry.

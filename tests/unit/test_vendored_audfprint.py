@@ -756,13 +756,32 @@ def _make_synthetic_multiharmonic_audio(
     return signal.astype(np.float32)
 
 
+def _reference_first_order_hpf_float64(
+    sgram: np.ndarray,
+    pole: float,
+) -> np.ndarray:
+    """Independent pure-Python float64 Direct Form II Transposed 1st-order IIR reference.
+
+    Implements y[t] = x[t] - x[t-1] + pole * y[t-1] (b=[1, -1], a=[1, -pole]) along axis=1.
+    """
+    n_rows, n_cols = sgram.shape
+    out = np.empty((n_rows, n_cols), dtype=np.float64)
+    p = float(pole)
+    for r in range(n_rows):
+        z = 0.0
+        for c in range(n_cols):
+            x_val = float(sgram[r, c])
+            y_val = x_val + z
+            z = -x_val + p * y_val
+            out[r, c] = y_val
+    return out
+
+
 def _reference_float64_dedup_hashes(
     audfprint_analyze: object,
     signal_f32: np.ndarray,
 ) -> np.ndarray:
     """Reference float64 landmark extraction matching the original audfprint pipeline."""
-    import scipy.signal
-
     analyzer = audfprint_analyze.Analyzer()
     d = np.asarray(signal_f32, dtype=np.float64)
     n_fft = analyzer.n_fft
@@ -783,15 +802,9 @@ def _reference_float64_dedup_hashes(
     if sgrammax > 0.0:
         sgram = np.log(np.maximum(sgram, sgrammax / 1e6))
         sgram = sgram - np.mean(sgram)
-    sgram = np.array(
-        [
-            scipy.signal.lfilter(
-                [1, -1],
-                [1, -audfprint_analyze.HPF_POLE ** (1 / audfprint_analyze.OVERSAMP)],
-                s_row,
-            )
-            for s_row in sgram
-        ]
+    sgram = _reference_first_order_hpf_float64(
+        sgram,
+        audfprint_analyze.HPF_POLE ** (1 / audfprint_analyze.OVERSAMP),
     )[:-1, :]
     peaks = analyzer._decaying_threshold_fwd_prune(sgram, a_dec)
     peaks = analyzer._decaying_threshold_bwd_prune_peaks(sgram, peaks, a_dec)
@@ -818,9 +831,9 @@ class TestCompactSinglePrecisionStftAndPeaks:
 
     def test_stft_preserves_float32_complex64_and_float64_complex128_chunked(self) -> None:
         ensure_audfprint_importable()
-        import scipy.fft
         import stft
 
+        assert not hasattr(stft, "scipy")
         assert stft._DEFAULT_STFT_CHUNK_FRAMES == 2048
 
         # ~2188 frames at hop=256 so chunking (> 2048 frames) is exercised
@@ -831,26 +844,26 @@ class TestCompactSinglePrecisionStftAndPeaks:
         win_f32 = np.hanning(n_fft + 2)[1:-1].astype(np.float32)
 
         rfft_calls: list[tuple[tuple[int, ...], np.dtype]] = []
-        real_rfft = scipy.fft.rfft
+        real_rfft = np.fft.rfft
 
         def spy_rfft(x, *args, **kwargs):
             arr = np.asarray(x)
             rfft_calls.append((arr.shape, arr.dtype))
             return real_rfft(x, *args, **kwargs)
 
-        with patch.object(stft.scipy.fft, "rfft", side_effect=spy_rfft):
+        with patch.object(stft.np.fft, "rfft", side_effect=spy_rfft):
             out_f32 = stft.stft(sig_f32, n_fft=n_fft, hop_length=hop, window=win_f32)
 
-        # Verify chunked single-precision execution
+        # Verify chunked single-precision execution via numpy.fft.rfft
         assert len(rfft_calls) == 2
         assert all(shape[0] <= stft._DEFAULT_STFT_CHUNK_FRAMES for shape, _ in rfft_calls)
         assert all(dtype == np.float32 for _, dtype in rfft_calls)
         assert out_f32.dtype == np.complex64
 
-        # Bit-exact parity with unchunked single-precision scipy.fft.rfft
+        # Bit-exact parity with unchunked single-precision numpy.fft.rfft
         padded_f32 = np.pad(sig_f32, n_fft // 2, mode="reflect")
         frames_f32 = stft.frame(padded_f32, len(win_f32), hop)
-        expected_f32 = real_rfft(frames_f32 * win_f32, n_fft).transpose()
+        expected_f32 = real_rfft(frames_f32 * win_f32, n=n_fft).transpose()
         assert expected_f32.dtype == np.complex64
         assert out_f32.shape == expected_f32.shape
         assert np.array_equal(out_f32, expected_f32)
@@ -866,8 +879,31 @@ class TestCompactSinglePrecisionStftAndPeaks:
         padded_f64 = np.pad(sig_f64, n_fft // 2, mode="reflect")
         win_f64 = stft.periodic_hann(n_fft).astype(np.float64)
         frames_f64 = stft.frame(padded_f64, n_fft, hop)
-        expected_f64 = real_rfft(frames_f64 * win_f64, n_fft).transpose()
+        expected_f64 = real_rfft(frames_f64 * win_f64, n=n_fft).transpose()
         assert np.array_equal(out_f64, expected_f64)
+
+    def test_stft_imports_and_computes_without_scipy(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import importlib.util
+
+        ensure_audfprint_importable()
+        import stft as existing_stft
+
+        monkeypatch.setitem(sys.modules, "scipy", None)
+        monkeypatch.setitem(sys.modules, "scipy.fft", None)
+
+        spec = importlib.util.spec_from_file_location("_stft_no_scipy", existing_stft.__file__)
+        assert spec is not None and spec.loader is not None
+        isolated_stft = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(isolated_stft)
+
+        sig_f32 = np.linspace(-0.5, 0.5, 4096, dtype=np.float32)
+        spec_out = isolated_stft.stft(sig_f32, n_fft=512, hop_length=256)
+        mag_out = isolated_stft.stft_magnitude(sig_f32, n_fft=512, hop_length=256)
+        assert spec_out.dtype == np.complex64
+        assert mag_out.dtype == np.float32
+        assert np.array_equal(mag_out, np.abs(spec_out))
 
     def test_stft_magnitude_returns_float32_bit_exact_with_abs_stft(self) -> None:
         ensure_audfprint_importable()
@@ -892,25 +928,72 @@ class TestCompactSinglePrecisionStftAndPeaks:
         assert mag_f64.dtype == np.float64
         assert np.array_equal(mag_f64, expected_f64)
 
-    def test_find_peaks_uses_float32_spectrogram_vectorized_lfilter_and_bool_peaks(self) -> None:
+    def test_apply_first_order_hpf_matches_float64_reference_preserves_float32_and_handles_empty(
+        self,
+    ) -> None:
         _, audfprint_analyze, _, _, _ = _import_audfprint_modules()
-        import scipy.signal
+        rng = np.random.default_rng(2025)
+        sgram_f32 = rng.standard_normal((32, 64)).astype(np.float32)
+
+        # Passing an np.float64 scalar pole must NOT silently upcast float32 output to float64
+        pole_f64 = np.float64(audfprint_analyze.HPF_POLE)
+        out_f32 = audfprint_analyze.apply_first_order_hpf(sgram_f32, pole_f64)
+        expected_f64 = _reference_first_order_hpf_float64(sgram_f32, float(pole_f64))
+
+        assert out_f32.dtype == np.float32
+        assert out_f32.shape == sgram_f32.shape
+        assert np.allclose(out_f32, expected_f64, rtol=1e-5, atol=1e-5)
+
+        # float64 input preserves float64 precision
+        sgram_f64 = sgram_f32.astype(np.float64)
+        out_f64 = audfprint_analyze.apply_first_order_hpf(sgram_f64, pole_f64)
+        assert out_f64.dtype == np.float64
+        assert np.allclose(out_f64, expected_f64, rtol=1e-12, atol=1e-12)
+
+        # Empty time axis (n_cols == 0) returns cleanly without index errors
+        empty_f32 = np.empty((16, 0), dtype=np.float32)
+        out_empty = audfprint_analyze.apply_first_order_hpf(empty_f32, pole_f64)
+        assert out_empty.shape == (16, 0)
+        assert out_empty.dtype == np.float32
+
+    def test_analyze_and_match_modules_import_without_scipy_signal(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import importlib.util
+
+        _, existing_analyze, existing_match, _, _ = _import_audfprint_modules()
+        assert not hasattr(existing_analyze, "scipy")
+        assert not hasattr(existing_match, "scipy")
+
+        monkeypatch.setitem(sys.modules, "scipy", None)
+        monkeypatch.setitem(sys.modules, "scipy.signal", None)
+
+        for mod_name, file_path in (
+            ("_audfprint_analyze_no_scipy", existing_analyze.__file__),
+            ("_audfprint_match_no_scipy", existing_match.__file__),
+        ):
+            spec = importlib.util.spec_from_file_location(mod_name, file_path)
+            assert spec is not None and spec.loader is not None
+            isolated_mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(isolated_mod)
+            assert not hasattr(isolated_mod, "scipy")
+
+    def test_find_peaks_uses_float32_spectrogram_pure_numpy_hpf_and_bool_peaks(self) -> None:
+        _, audfprint_analyze, _, _, _ = _import_audfprint_modules()
 
         analyzer = audfprint_analyze.Analyzer()
         sig_f32 = _make_synthetic_multiharmonic_audio(duration_s=4.0, sr=11025)
 
-        lfilter_calls: list[dict[str, object]] = []
-        real_lfilter = scipy.signal.lfilter
+        hpf_calls: list[dict[str, object]] = []
+        real_hpf = audfprint_analyze.apply_first_order_hpf
 
-        def spy_lfilter(b, a, x, axis=-1, zi=None):
-            res = real_lfilter(b, a, x, axis=axis, zi=zi)
-            lfilter_calls.append(
+        def spy_hpf(sgram, pole):
+            res = real_hpf(sgram, pole)
+            hpf_calls.append(
                 {
-                    "b_dtype": np.asarray(b).dtype,
-                    "a_dtype": np.asarray(a).dtype,
-                    "x_dtype": np.asarray(x).dtype,
-                    "x_shape": np.asarray(x).shape,
-                    "axis": axis,
+                    "x_dtype": np.asarray(sgram).dtype,
+                    "x_shape": np.asarray(sgram).shape,
+                    "pole": pole,
                     "out_dtype": np.asarray(res).dtype,
                     "out_shape": np.asarray(res).shape,
                 }
@@ -935,19 +1018,16 @@ class TestCompactSinglePrecisionStftAndPeaks:
             return pruned
 
         with (
-            patch.object(audfprint_analyze.scipy.signal, "lfilter", side_effect=spy_lfilter),
+            patch.object(audfprint_analyze, "apply_first_order_hpf", side_effect=spy_hpf),
             patch.object(analyzer, "_decaying_threshold_fwd_prune", side_effect=spy_fwd),
             patch.object(analyzer, "_decaying_threshold_bwd_prune_peaks", side_effect=spy_bwd),
         ):
             pklist = analyzer.find_peaks(sig_f32, 11025)
 
         assert len(pklist) > 0
-        # Single vectorized lfilter call along axis=1 in float32 (Nyquist already sliced)
-        assert len(lfilter_calls) == 1
-        call = lfilter_calls[0]
-        assert call["axis"] == 1
-        assert call["b_dtype"] == np.float32
-        assert call["a_dtype"] == np.float32
+        # Single pure-NumPy HPF call along axis=1 in float32 (Nyquist already sliced)
+        assert len(hpf_calls) == 1
+        call = hpf_calls[0]
         assert call["x_dtype"] == np.float32
         assert call["out_dtype"] == np.float32
         assert call["x_shape"][0] == analyzer.n_fft // 2
@@ -1544,6 +1624,215 @@ class TestAudfprintHashBundleExtractAndAssemble:
         assert not out_pklz.exists()
         assert len(opened_bundle_handles) >= 1
         assert all(fh.closed for fh in opened_bundle_handles)
+
+
+class TestStdlibWavReadAndMatlabFallback:
+    """Verify stdlib wave wavread() PCM support, PathLike handling, and load_matlab() fallback."""
+
+    @staticmethod
+    def _write_pcm_wav(
+        path: Path,
+        *,
+        sample_rate: int,
+        channels: int,
+        sampwidth: int,
+        raw_frames: bytes,
+    ) -> Path:
+        import wave
+
+        with wave.open(str(path), "wb") as wf:
+            wf.setnchannels(channels)
+            wf.setsampwidth(sampwidth)
+            wf.setframerate(sample_rate)
+            wf.writeframes(raw_frames)
+        return path
+
+    def test_wavread_supports_8_16_24_32_bit_pcm_mono_stereo_str_and_path(
+        self, tmp_path: Path
+    ) -> None:
+        _, _, _, audio_read, _ = _import_audfprint_modules()
+
+        # 8-bit unsigned PCM mono (centered at 128)
+        raw_8 = bytes([0, 64, 128, 255])
+        wav_8 = self._write_pcm_wav(
+            tmp_path / "pcm8_mono.wav",
+            sample_rate=11025,
+            channels=1,
+            sampwidth=1,
+            raw_frames=raw_8,
+        )
+        data_8, sr_8 = audio_read.wavread(wav_8)
+        assert sr_8 == 11025
+        assert data_8.shape == (4,)
+        assert np.allclose(data_8, np.array([-1.0, -0.5, 0.0, 127.0 / 128.0]))
+
+        # 16-bit signed PCM mono (str input) and stereo (Path input)
+        samples_16_mono = np.array([-32768, -16384, 0, 16384, 32767], dtype="<i2")
+        wav_16_mono = self._write_pcm_wav(
+            tmp_path / "pcm16_mono.wav",
+            sample_rate=11025,
+            channels=1,
+            sampwidth=2,
+            raw_frames=samples_16_mono.tobytes(),
+        )
+        data_16m, sr_16m = audio_read.wavread(str(wav_16_mono))
+        assert sr_16m == 11025
+        assert data_16m.shape == (5,)
+        assert np.allclose(data_16m, samples_16_mono.astype(np.float64) / 32768.0)
+
+        samples_16_stereo = np.array(
+            [[-32768, 32767], [0, -16384], [16384, 8192]], dtype="<i2"
+        )
+        wav_16_stereo = self._write_pcm_wav(
+            tmp_path / "pcm16_stereo.wav",
+            sample_rate=22050,
+            channels=2,
+            sampwidth=2,
+            raw_frames=samples_16_stereo.tobytes(),
+        )
+        data_16s, sr_16s = audio_read.wavread(wav_16_stereo)
+        assert sr_16s == 22050
+        assert data_16s.shape == (3, 2)
+        assert np.allclose(data_16s, samples_16_stereo.astype(np.float64) / 32768.0)
+
+        # 24-bit signed PCM mono & stereo with negative-sample sign extension
+        vals_24 = [-8388608, -1, 0, 1, 8388607, -4194304]
+        raw_24 = b"".join(int(v).to_bytes(3, byteorder="little", signed=True) for v in vals_24)
+        wav_24_mono = self._write_pcm_wav(
+            tmp_path / "pcm24_mono.wav",
+            sample_rate=44100,
+            channels=1,
+            sampwidth=3,
+            raw_frames=raw_24,
+        )
+        data_24m, sr_24m = audio_read.wavread(wav_24_mono)
+        assert sr_24m == 44100
+        assert data_24m.shape == (6,)
+        expected_24 = np.array(vals_24, dtype=np.float64) / float(1 << 23)
+        assert np.allclose(data_24m, expected_24, rtol=1e-12, atol=1e-12)
+        assert data_24m[0] == pytest.approx(-1.0)
+        assert data_24m[1] < 0.0
+
+        wav_24_stereo = self._write_pcm_wav(
+            tmp_path / "pcm24_stereo.wav",
+            sample_rate=44100,
+            channels=2,
+            sampwidth=3,
+            raw_frames=raw_24,
+        )
+        data_24s, sr_24s = audio_read.wavread(str(wav_24_stereo))
+        assert sr_24s == 44100
+        assert data_24s.shape == (3, 2)
+        assert np.allclose(data_24s, expected_24.reshape(3, 2), rtol=1e-12, atol=1e-12)
+
+        # 32-bit signed PCM mono & stereo
+        samples_32 = np.array([-2147483648, -1073741824, 0, 2147483647], dtype="<i4")
+        wav_32 = self._write_pcm_wav(
+            tmp_path / "pcm32_stereo.wav",
+            sample_rate=48000,
+            channels=2,
+            sampwidth=4,
+            raw_frames=samples_32.tobytes(),
+        )
+        data_32, sr_32 = audio_read.wavread(wav_32)
+        assert sr_32 == 48000
+        assert data_32.shape == (2, 2)
+        assert np.allclose(
+            data_32,
+            samples_32.reshape(2, 2).astype(np.float64) / float(1 << 31),
+            rtol=1e-12,
+            atol=1e-12,
+        )
+
+    def test_wavread_raises_value_error_on_invalid_non_pcm_and_unsupported_width(
+        self, tmp_path: Path
+    ) -> None:
+        import wave
+
+        _, _, _, audio_read, _ = _import_audfprint_modules()
+
+        corrupt = tmp_path / "corrupt.wav"
+        corrupt.write_bytes(b"NOT_A_WAV_FILE")
+        with pytest.raises(ValueError):
+            audio_read.wavread(corrupt)
+
+        # IEEE float WAV (format tag 3, non-PCM) rejected by stdlib wave
+        float_wav = tmp_path / "ieee_float.wav"
+        fmt_chunk = struct.pack("<HHIIHH", 3, 1, 11025, 11025 * 4, 4, 32)
+        data_chunk = struct.pack("<4sI", b"data", 4) + struct.pack("<f", 0.25)
+        body = b"WAVE" + struct.pack("<4sI", b"fmt ", len(fmt_chunk)) + fmt_chunk + data_chunk
+        float_wav.write_bytes(struct.pack("<4sI", b"RIFF", len(body)) + body)
+        with pytest.raises(ValueError):
+            audio_read.wavread(float_wav)
+
+        # Unsupported sample width (e.g. 5 bytes) raises ValueError
+        valid_wav = self._write_pcm_wav(
+            tmp_path / "valid.wav",
+            sample_rate=11025,
+            channels=1,
+            sampwidth=2,
+            raw_frames=np.zeros(4, dtype="<i2").tobytes(),
+        )
+        fake_wf = MagicMock()
+        fake_wf.__enter__.return_value = fake_wf
+        fake_wf.__exit__.return_value = False
+        fake_wf.getframerate.return_value = 11025
+        fake_wf.getnchannels.return_value = 1
+        fake_wf.getsampwidth.return_value = 5
+        fake_wf.getnframes.return_value = 4
+        fake_wf.readframes.return_value = b"\x00" * 20
+        with patch.object(wave, "open", return_value=fake_wf):
+            with pytest.raises(ValueError, match="sample width"):
+                audio_read.wavread(valid_wav)
+
+    def test_audio_read_hash_table_and_audio_helpers_import_without_scipy(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import importlib.util
+
+        from tests.helpers import audio_helpers
+
+        _, _, _, existing_audio_read, existing_hash_table = _import_audfprint_modules()
+
+        monkeypatch.setitem(sys.modules, "scipy", None)
+        monkeypatch.setitem(sys.modules, "scipy.io", None)
+        monkeypatch.setitem(sys.modules, "scipy.io.wavfile", None)
+
+        loaded_mods = {}
+        for mod_name, file_path in (
+            ("_audio_read_no_scipy", existing_audio_read.__file__),
+            ("_hash_table_no_scipy", existing_hash_table.__file__),
+            ("_audio_helpers_no_scipy", audio_helpers.__file__),
+        ):
+            spec = importlib.util.spec_from_file_location(mod_name, file_path)
+            assert spec is not None and spec.loader is not None
+            isolated_mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(isolated_mod)
+            loaded_mods[mod_name] = isolated_mod
+
+        # Round-trip synthetic mono & stereo WAVs without scipy
+        mono_path = loaded_mods["_audio_helpers_no_scipy"].create_synthetic_wav(
+            tmp_path / "synth_mono.wav", duration_sec=0.5, sr=11025, channels=1
+        )
+        stereo_path = loaded_mods["_audio_helpers_no_scipy"].create_synthetic_wav(
+            tmp_path / "synth_stereo.wav", duration_sec=0.5, sr=11025, channels=2
+        )
+        mono_data, mono_sr = loaded_mods["_audio_read_no_scipy"].wavread(mono_path)
+        stereo_data, stereo_sr = loaded_mods["_audio_read_no_scipy"].wavread(stereo_path)
+        assert mono_sr == 11025 and mono_data.ndim == 1 and len(mono_data) == int(0.5 * 11025)
+        assert stereo_sr == 11025 and stereo_data.shape == (int(0.5 * 11025), 2)
+
+    def test_hash_table_load_matlab_raises_clear_runtime_error_without_scipy(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _, _, _, _, hash_table = _import_audfprint_modules()
+        ht = hash_table.HashTable(hashbits=8, depth=4, maxtime=1024)
+
+        monkeypatch.setitem(sys.modules, "scipy", None)
+        monkeypatch.setitem(sys.modules, "scipy.io", None)
+
+        with pytest.raises(RuntimeError, match="scipy"):
+            ht.load_matlab(str(tmp_path / "legacy.mat"))
 
 
 

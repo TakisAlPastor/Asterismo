@@ -15,7 +15,7 @@ body:
       options:
         - Windows (x64 portable .zip)
         - Linux (x86_64 AppImage)
-        - Linux (x86_64 portable .tar.gz)
+        - Linux (x86_64 portable .tar.xz)
         - Running from source (Windows)
         - Running from source (Linux)
         - Running from source (macOS)

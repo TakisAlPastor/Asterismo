@@ -14,7 +14,7 @@ Please include as much of the following as possible:
 
 - A clear description of the vulnerability and its potential impact.
 - Steps to reproduce or a minimal proof of concept.
-- The Asterismo version, operating system, and distribution format (portable `.zip`, AppImage, `.tar.gz`, or source).
+- The Asterismo version, operating system, and distribution format (portable `.zip`, AppImage, `.tar.xz`, or source).
 
 ### Areas of Particular Interest
 

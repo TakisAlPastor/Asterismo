@@ -1,10 +1,10 @@
 """Shared synthetic audio generation helpers for fast, deterministic tests."""
 from __future__ import annotations
 
+import wave
 from pathlib import Path
 
 import numpy as np
-import scipy.io.wavfile
 
 
 def create_synthetic_wav(
@@ -41,5 +41,9 @@ def create_synthetic_wav(
         raise ValueError(f"Unsupported channel count: {channels}")
 
     path.parent.mkdir(parents=True, exist_ok=True)
-    scipy.io.wavfile.write(str(path), sr, data)
+    with wave.open(str(path), "wb") as wf:
+        wf.setnchannels(channels)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(np.ascontiguousarray(data, dtype="<i2").tobytes())
     return path

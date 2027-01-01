@@ -7,7 +7,6 @@ https://github.com/tensorflow/models/blob/master/research/audioset/mel_features.
 from __future__ import division
 
 import numpy as np
-import scipy.fft
 
 # Bounded frame chunk size for single-precision rfft to avoid peak RAM spikes.
 _DEFAULT_STFT_CHUNK_FRAMES = 2048
@@ -107,11 +106,11 @@ def stft(signal, n_fft, hop_length=None, window=None):
     num_frames = frames.shape[0]
     complex_dtype = np.complex64 if work_dtype == np.float32 else np.complex128
     out = np.empty((num_frames, n_fft // 2 + 1), dtype=complex_dtype)
-    # Chunk single-precision rfft to avoid NumPy 2.x float64 upcast peak RAM spikes.
+    # Chunk single-precision rfft to keep peak RAM bounded.
     for start in range(0, num_frames, _DEFAULT_STFT_CHUNK_FRAMES):
         end = min(start + _DEFAULT_STFT_CHUNK_FRAMES, num_frames)
         windowed_chunk = frames[start:end] * window
-        out[start:end] = scipy.fft.rfft(windowed_chunk, n_fft, overwrite_x=True)
+        out[start:end] = np.fft.rfft(windowed_chunk, n=n_fft)
     return out.transpose()
 
 
@@ -139,6 +138,6 @@ def stft_magnitude(signal, n_fft, hop_length=None, window=None):
         end = min(start + _DEFAULT_STFT_CHUNK_FRAMES, num_frames)
         windowed_chunk = frames[start:end] * window
         out[:, start:end] = np.abs(
-            scipy.fft.rfft(windowed_chunk, n_fft, overwrite_x=True)
+            np.fft.rfft(windowed_chunk, n=n_fft)
         ).T
     return out
