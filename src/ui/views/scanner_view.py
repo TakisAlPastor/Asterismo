@@ -136,6 +136,7 @@ from src.ui.workers.matcher_worker import (
 
 logger = logging.getLogger(__name__)
 
+_CAND_MISSING_ROLE: int = int(Qt.ItemDataRole.UserRole) + 1
 _DB_NODE_META_ROLE: int = int(Qt.ItemDataRole.UserRole) + 3
 _DB_TREE_ICON_SIZE_PX: int = 14
 
@@ -210,6 +211,7 @@ class ScannerView(QWidget):
         self._catalog_sources: list[LibrarySourceRecord] = []
         self._db_tree_roots: tuple[LibraryTreeNode, ...] = ()
         self._db_availability_cache: dict[Path, bool] = {}
+        self._user_cand_check_states: dict[int, bool] = {}
         self._user_db_check_states: dict[Path, bool] = {}
         self._expanded_node_keys: set[str] = set()
         self._db_filter_text: str = ""
@@ -392,6 +394,7 @@ class ScannerView(QWidget):
         header.setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
         header.setSectionResizeMode(6, QHeaderView.ResizeMode.ResizeToContents)
         self._cand_table.itemSelectionChanged.connect(self._on_candidate_selected)
+        self._cand_table.itemChanged.connect(self._on_cand_table_item_changed)
         self._cand_stack.addWidget(self._cand_table)
 
         left_layout.addWidget(self._cand_stack, 1)
@@ -1345,20 +1348,60 @@ class ScannerView(QWidget):
             self.log_requested.emit(f"[-] Removed {deleted} candidate(s) from queue.")
             self.refresh_candidates_from_db()
 
+    @Slot(QTableWidgetItem)
+    def _on_cand_table_item_changed(self, item: QTableWidgetItem) -> None:
+        """Record user checkbox changes for non-MISSING candidates in O(1)."""
+        if item.column() != 0:
+            return
+        cand_id = item.data(Qt.ItemDataRole.UserRole)
+        if cand_id is None or bool(item.data(_CAND_MISSING_ROLE)):
+            return
+        self._user_cand_check_states[int(cand_id)] = (
+            item.checkState() == Qt.CheckState.Checked
+        )
+
+    def _capture_cand_check_states(self) -> None:
+        """Snapshot visible non-MISSING candidate checkbox states before table rebuilds."""
+        for row in range(self._cand_table.rowCount()):
+            cb_item = self._cand_table.item(row, 0)
+            if cb_item is None or bool(cb_item.data(_CAND_MISSING_ROLE)):
+                continue
+            cand_id = cb_item.data(Qt.ItemDataRole.UserRole)
+            if cand_id is not None:
+                self._user_cand_check_states[int(cand_id)] = (
+                    cb_item.checkState() == Qt.CheckState.Checked
+                )
+
     @Slot()
     def refresh_candidates_from_db(self) -> None:
         """Reload candidates and single-query match counts directly from SQLite."""
+        self._capture_cand_check_states()
         self._candidates = self._candidate_repo.list_candidates()
         raw_counts = self._candidate_repo.get_match_counts_by_candidate()
         self._match_counts = dict(raw_counts) if isinstance(raw_counts, dict) else {}
         self._cand_stack.setCurrentIndex(1 if self._candidates else 0)
-        self._apply_candidate_filter(self._cand_filter_combo.text(), reload_matches=True)
+        self._apply_candidate_filter(
+            self._cand_filter_combo.text(),
+            reload_matches=True,
+            capture_checks=False,
+        )
+        valid_ids = {int(c.id) for c in self._candidates if c.id is not None}
+        for stale_id in list(self._user_cand_check_states):
+            if stale_id not in valid_ids:
+                del self._user_cand_check_states[stale_id]
 
     @Slot(str)
     def _apply_candidate_filter(
-        self, filter_text: str = "", *, reload_matches: bool = False
+        self,
+        filter_text: str = "",
+        *,
+        reload_matches: bool = False,
+        capture_checks: bool = True,
     ) -> None:
-        """Filter candidate table in memory while preserving selection and scroll position."""
+        """Filter candidate table in memory while preserving selection, scroll, and check states."""
+        if capture_checks:
+            self._capture_cand_check_states()
+
         query = filter_text.strip().lower()
         pal = get_palette(self._theme)
 
@@ -1394,16 +1437,22 @@ class ScannerView(QWidget):
                 if cand.id is not None:
                     id_to_row[int(cand.id)] = row
 
+                is_missing = cand.status == ScanCandidateStatus.MISSING
                 cb_item = QTableWidgetItem()
                 cb_item.setFlags(
                     Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled
                 )
-                cb_item.setCheckState(
-                    Qt.CheckState.Checked
-                    if cand.status != ScanCandidateStatus.MISSING
-                    else Qt.CheckState.Unchecked
-                )
                 cb_item.setData(Qt.ItemDataRole.UserRole, cand.id)
+                cb_item.setData(_CAND_MISSING_ROLE, is_missing)
+                if is_missing:
+                    cb_item.setCheckState(Qt.CheckState.Unchecked)
+                elif cand.id is not None:
+                    checked = self._user_cand_check_states.setdefault(int(cand.id), True)
+                    cb_item.setCheckState(
+                        Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
+                    )
+                else:
+                    cb_item.setCheckState(Qt.CheckState.Checked)
                 self._cand_table.setItem(row, 0, cb_item)
 
                 status_item = QTableWidgetItem(cand.status.value.upper())

@@ -2073,3 +2073,195 @@ def test_scanner_view_text_filter_preserves_selection_without_queries_and_clears
         assert view._matches_title.text() == ui_strings.SCANNER_SECTION_MATCHES
     finally:
         view.shutdown_worker(timeout_ms=2000)
+
+
+def test_scanner_view_preserves_candidate_check_states_across_refresh_filter_theme_missing_and_deletion(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    """User checkbox states persist across refresh, filter, theme, MISSING round-trips, new ingestion, and deletion pruning."""
+    cand_repo, cat_repo, matcher_service, reconciler, settings_repo = _create_mock_repos(tmp_path)
+    c1 = ScanCandidateRecord(
+        id=1,
+        file_path=tmp_path / "alpha.mp3",
+        file_name="alpha.mp3",
+        relative_path="alpha.mp3",
+        file_size_bytes=512,
+        status=ScanCandidateStatus.PENDING,
+    )
+    c2 = ScanCandidateRecord(
+        id=2,
+        file_path=tmp_path / "beta.mp3",
+        file_name="beta.mp3",
+        relative_path="beta.mp3",
+        file_size_bytes=512,
+        status=ScanCandidateStatus.SCANNED,
+    )
+    c3 = ScanCandidateRecord(
+        id=3,
+        file_path=tmp_path / "gamma.mp3",
+        file_name="gamma.mp3",
+        relative_path="gamma.mp3",
+        file_size_bytes=512,
+        status=ScanCandidateStatus.PENDING,
+    )
+    cand_repo.list_candidates.return_value = [c1, c2, c3]
+    cat_repo.list_entries.return_value = []
+
+    view = ScannerView(
+        candidate_repo=cand_repo,
+        catalog_repo=cat_repo,
+        matcher_service=matcher_service,
+        reconciler=reconciler,
+        settings_repo=settings_repo,
+    )
+    try:
+        wait_for_thread_completion(view, ("_cand_thread",), timeout_ms=3000)
+        qapp.sendPostedEvents()
+        qapp.processEvents()
+
+        # User unchecks alpha.mp3 (id=1)
+        view._cand_table.item(0, 0).setCheckState(Qt.CheckState.Unchecked)
+        assert [c.id for c in view.get_selected_candidates()] == [2, 3]
+
+        # 1. Database refresh preserves unchecked state
+        view.refresh_candidates_from_db()
+        assert view._cand_table.item(0, 0).checkState() == Qt.CheckState.Unchecked
+        assert [c.id for c in view.get_selected_candidates()] == [2, 3]
+
+        # 2. Text filter round-trip preserves unchecked state
+        view._cand_filter_combo.setText("beta")
+        assert [c.id for c in view.get_selected_candidates()] == [2]
+        view._cand_filter_combo.setText("")
+        assert view._cand_table.item(0, 0).checkState() == Qt.CheckState.Unchecked
+        assert [c.id for c in view.get_selected_candidates()] == [2, 3]
+
+        # 3. Theme switch preserves unchecked state
+        view.apply_theme(ThemeMode.LIGHT)
+        assert view._cand_table.item(0, 0).checkState() == Qt.CheckState.Unchecked
+        assert [c.id for c in view.get_selected_candidates()] == [2, 3]
+
+        # 4. Temporary MISSING status round-trip: renders Unchecked while MISSING,
+        #    restores prior user preference (c1=Unchecked, c2=Checked) when returning
+        c1_missing = ScanCandidateRecord(
+            id=1,
+            file_path=c1.file_path,
+            file_name=c1.file_name,
+            relative_path=c1.relative_path,
+            file_size_bytes=512,
+            status=ScanCandidateStatus.MISSING,
+        )
+        c2_missing = ScanCandidateRecord(
+            id=2,
+            file_path=c2.file_path,
+            file_name=c2.file_name,
+            relative_path=c2.relative_path,
+            file_size_bytes=512,
+            status=ScanCandidateStatus.MISSING,
+        )
+        cand_repo.list_candidates.return_value = [c1_missing, c2_missing, c3]
+        view.refresh_candidates_from_db()
+        assert view._cand_table.item(0, 0).checkState() == Qt.CheckState.Unchecked
+        assert view._cand_table.item(1, 0).checkState() == Qt.CheckState.Unchecked
+        assert [c.id for c in view.get_selected_candidates()] == [3]
+
+        cand_repo.list_candidates.return_value = [c1, c2, c3]
+        view.refresh_candidates_from_db()
+        assert view._cand_table.item(0, 0).checkState() == Qt.CheckState.Unchecked
+        assert view._cand_table.item(1, 0).checkState() == Qt.CheckState.Checked
+        assert [c.id for c in view.get_selected_candidates()] == [2, 3]
+
+        # 5. Newly ingested non-MISSING candidate defaults to Checked
+        c4 = ScanCandidateRecord(
+            id=4,
+            file_path=tmp_path / "delta.mp3",
+            file_name="delta.mp3",
+            relative_path="delta.mp3",
+            file_size_bytes=512,
+            status=ScanCandidateStatus.PENDING,
+        )
+        cand_repo.list_candidates.return_value = [c1, c2, c3, c4]
+        view.refresh_candidates_from_db()
+        assert [c.id for c in view.get_selected_candidates()] == [2, 3, 4]
+
+        # 6. Deleted candidate is pruned from _user_cand_check_states
+        cand_repo.list_candidates.return_value = [c1, c2, c4]
+        view.refresh_candidates_from_db()
+        assert 3 not in view._user_cand_check_states
+        assert view._user_cand_check_states == {1: False, 2: True, 4: True}
+    finally:
+        view.shutdown_worker(timeout_ms=2000)
+
+
+def test_scanner_view_bulk_select_helpers_preserve_hidden_preferences_and_scope_scan_targets_to_visible(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    """Bulk select helpers sync visible rows while preserving hidden preferences; get_selected_candidates stays visible-scoped."""
+    cand_repo, cat_repo, matcher_service, reconciler, settings_repo = _create_mock_repos(tmp_path)
+    c1 = ScanCandidateRecord(
+        id=1,
+        file_path=tmp_path / "alpha.mp3",
+        file_name="alpha.mp3",
+        relative_path="alpha.mp3",
+        file_size_bytes=512,
+        status=ScanCandidateStatus.PENDING,
+    )
+    c2 = ScanCandidateRecord(
+        id=2,
+        file_path=tmp_path / "beta.mp3",
+        file_name="beta.mp3",
+        relative_path="beta.mp3",
+        file_size_bytes=512,
+        status=ScanCandidateStatus.SCANNED,
+    )
+    c3 = ScanCandidateRecord(
+        id=3,
+        file_path=tmp_path / "gamma.mp3",
+        file_name="gamma.mp3",
+        relative_path="gamma.mp3",
+        file_size_bytes=512,
+        status=ScanCandidateStatus.PENDING,
+    )
+    cand_repo.list_candidates.return_value = [c1, c2, c3]
+    cat_repo.list_entries.return_value = []
+
+    view = ScannerView(
+        candidate_repo=cand_repo,
+        catalog_repo=cat_repo,
+        matcher_service=matcher_service,
+        reconciler=reconciler,
+        settings_repo=settings_repo,
+    )
+    try:
+        wait_for_thread_completion(view, ("_cand_thread",), timeout_ms=3000)
+        qapp.sendPostedEvents()
+        qapp.processEvents()
+
+        # 1. Scan target collection stays scoped to visible checked rows when filtered
+        view._cand_filter_combo.setText("alpha")
+        assert [c.id for c in view.get_selected_candidates()] == [1]
+        view._cand_filter_combo.setText("")
+        assert [c.id for c in view.get_selected_candidates()] == [1, 2, 3]
+
+        # 2. _select_unscanned_candidates() syncs visible rows while preserving hidden preferences
+        view._cand_table.item(2, 0).setCheckState(Qt.CheckState.Unchecked)  # gamma.mp3 -> False
+        assert [c.id for c in view.get_selected_candidates()] == [1, 2]
+
+        view._cand_filter_combo.setText("beta")
+        view._select_unscanned_candidates()
+        assert view.get_selected_candidates() == []
+
+        view._cand_filter_combo.setText("")
+        assert [c.id for c in view.get_selected_candidates()] == [1]
+        assert view._cand_table.item(1, 0).checkState() == Qt.CheckState.Unchecked
+        assert view._cand_table.item(2, 0).checkState() == Qt.CheckState.Unchecked
+
+        # 3. _select_all_candidates() syncs visible rows while preserving hidden unchecked preference
+        view._cand_filter_combo.setText("beta")
+        view._select_all_candidates()
+        assert [c.id for c in view.get_selected_candidates()] == [2]
+
+        view._cand_filter_combo.setText("")
+        assert [c.id for c in view.get_selected_candidates()] == [1, 2]
+        assert view._cand_table.item(2, 0).checkState() == Qt.CheckState.Unchecked
+    finally:
+        view.shutdown_worker(timeout_ms=2000)
