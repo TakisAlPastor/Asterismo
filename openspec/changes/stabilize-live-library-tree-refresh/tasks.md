@@ -16,8 +16,8 @@
 
 ## 4. Cross-View Integration & Full Regression Verification
 
-- [ ] 4.1 Add a cross-view behavioral integration test in `tests/unit/test_window_lifecycle.py` wiring `DatabaseCatalogView` and `ScannerView` with a live background `CatalogSyncWorker` linking a multi-folder `.pklz` directory while hovering and expanding branches mid-sync, verifying zero crashes, in-place live tree growth in both views, and live Folder Inspector metric updates; verify with `.venv/bin/pytest tests/unit/test_window_lifecycle.py`.
-- [ ] 4.2 Run the full test suite (`.venv/bin/pytest`) across the workspace and verify all unit and integration tests pass with zero regressions.
+- [x] 4.1 Add a cross-view behavioral integration test in `tests/unit/test_window_lifecycle.py` wiring `DatabaseCatalogView` and `ScannerView` with a live background `CatalogSyncWorker` linking a multi-folder `.pklz` directory while hovering and expanding branches mid-sync, verifying zero crashes, in-place live tree growth in both views, and live Folder Inspector metric updates; verify with `.venv/bin/pytest tests/unit/test_window_lifecycle.py`.
+- [x] 4.2 Run the full test suite (`.venv/bin/pytest`) across the workspace and verify all unit and integration tests pass with zero regressions.
 
 ## Workflow follow-up
 

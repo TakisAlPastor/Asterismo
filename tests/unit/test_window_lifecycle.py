@@ -683,3 +683,226 @@ def test_main_window_on_settings_saved_propagates_theme_to_harvester_view(
         mock_apply_theme.assert_called_once_with(ThemeMode.LIGHT)
     finally:
         window.close()
+
+
+def _find_tree_item_by_prefix(tree, prefix: str):
+    """Recursively locate the first QTreeWidgetItem whose column 0 text starts with prefix."""
+    def _walk(item):
+        if item.text(0).startswith(prefix):
+            return item
+        for idx in range(item.childCount()):
+            found = _walk(item.child(idx))
+            if found is not None:
+                return found
+        return None
+
+    for idx in range(tree.topLevelItemCount()):
+        found = _walk(tree.topLevelItem(idx))
+        if found is not None:
+            return found
+    return None
+
+
+def test_main_window_live_multi_folder_sync_grows_both_trees_in_place_with_hover_and_live_inspector(
+    qapp: QApplication,
+    memory_db,
+    tmp_path: Path,
+) -> None:
+    """Live background CatalogSyncWorker linking a multi-folder directory grows both views in place without crashes while hovering/expanding and updates Folder Inspector live."""
+    from PySide6.QtCore import QEvent, QPointF, Qt
+    from PySide6.QtGui import QMouseEvent
+
+    from src.core.fingerprinter.builder import FingerprintBuilderService, PklzInspectionStats
+    from tests.helpers.qt_helpers import wait_for_thread_completion
+
+    settings_repo = SettingsRepository(memory_db, base_dir=tmp_path)
+    settings_repo.save(AppSettings(paths=WorkspacePaths.default(tmp_path)))
+    cat_repo = CatalogRepository(memory_db)
+    secrets_store = create_autospec(SecretsStore, instance=True)
+    secrets_store.load.return_value = SecretCredentials()
+
+    ext_root = tmp_path / "LiveLibrary"
+    (ext_root / "alpha").mkdir(parents=True)
+    (ext_root / "beta").mkdir(parents=True)
+    f_a1 = ext_root / "alpha" / "a1.pklz"
+    f_a2 = ext_root / "alpha" / "a2.pklz"
+    f_b1 = ext_root / "beta" / "b1.pklz"
+    f_b2 = ext_root / "beta" / "b2.pklz"
+    for f_path, payload in (
+        (f_a1, b"PKLZ-A1"),
+        (f_a2, b"PKLZ-A2"),
+        (f_b1, b"PKLZ-B1"),
+        (f_b2, b"PKLZ-B2"),
+    ):
+        f_path.write_bytes(payload)
+
+    tracks_by_name = {
+        "a1.pklz": 3,
+        "a2.pklz": 5,
+        "b1.pklz": 4,
+        "b2.pklz": 6,
+    }
+    mid_sync_reached = threading.Event()
+    release_remaining = threading.Event()
+
+    mock_builder = create_autospec(FingerprintBuilderService, instance=True)
+
+    def _gated_inspect(path: Path, compute_sha256: bool = True) -> PklzInspectionStats:
+        if path.name == "a2.pklz":
+            mid_sync_reached.set()
+            release_remaining.wait(timeout=5.0)
+        count = tracks_by_name[path.name]
+        return PklzInspectionStats(
+            file_path=path,
+            file_size_bytes=path.stat().st_size,
+            track_count=count,
+            total_hashes=count * 100,
+            stored_hashes=count * 100,
+            dropped_hashes=0,
+            dropped_percent=0.0,
+            sample_rate=11025,
+            hashbits=20,
+            bucketsize=100,
+            maxtime=16384,
+            sha256_hash=f"sha-{path.stem}" if compute_sha256 else "",
+        )
+
+    mock_builder.inspect_pklz.side_effect = _gated_inspect
+    catalog_service = CatalogService(catalog_repo=cat_repo, builder=mock_builder)
+
+    candidate_repo = create_autospec(CandidateRepository, instance=True)
+    candidate_repo.list_candidates.return_value = []
+    candidate_repo.get_match_counts_by_candidate.return_value = {}
+    matcher_service = create_autospec(LocalMatcherService, instance=True)
+    reconciler = create_autospec(CandidateReconciler, instance=True)
+
+    real_scanner_view = ScannerView(
+        candidate_repo=candidate_repo,
+        catalog_repo=cat_repo,
+        matcher_service=matcher_service,
+        reconciler=reconciler,
+        settings_repo=settings_repo,
+        catalog_service=catalog_service,
+    )
+    window = MainWindow(
+        base_dir=tmp_path,
+        settings_repo=settings_repo,
+        secrets_store=secrets_store,
+        doctor_service=create_autospec(DependencyDoctorService, instance=True),
+        process_runner=create_autospec(SilentProcessRunner, instance=True),
+        catalog_service=catalog_service,
+        scanner_view=real_scanner_view,
+    )
+    try:
+        catalog_view = window.catalog_view
+        assert catalog_view is not None
+        wait_for_thread_completion(catalog_view, ("_sync_thread", "_track_thread"), timeout_ms=3000)
+        wait_for_thread_completion(real_scanner_view, ("_catalog_thread", "_cand_thread"), timeout_ms=3000)
+
+        # Start live background CatalogSyncWorker linking the multi-folder directory
+        with patch(
+            "src.ui.views.database_catalog_view.QFileDialog.getExistingDirectory",
+            return_value=str(ext_root),
+        ):
+            catalog_view.on_link_folder()
+
+        assert mid_sync_reached.wait(timeout=3.0)
+
+        # Wait for the coalesced 175 ms live refresh to render the first archive in BOTH views
+        assert _wait_until(
+            qapp,
+            lambda: (
+                _find_tree_item_by_prefix(catalog_view._tree_widget, "LiveLibrary") is not None
+                and _find_tree_item_by_prefix(catalog_view._tree_widget, "a1.pklz") is not None
+                and _find_tree_item_by_prefix(real_scanner_view._db_tree, "LiveLibrary") is not None
+                and _find_tree_item_by_prefix(real_scanner_view._db_tree, "a1.pklz") is not None
+            ),
+            timeout_s=3.0,
+        )
+
+        cat_root = _find_tree_item_by_prefix(catalog_view._tree_widget, "LiveLibrary")
+        cat_alpha = _find_tree_item_by_prefix(catalog_view._tree_widget, "alpha")
+        scan_root = _find_tree_item_by_prefix(real_scanner_view._db_tree, "LiveLibrary")
+        scan_alpha = _find_tree_item_by_prefix(real_scanner_view._db_tree, "alpha")
+        assert all(x is not None for x in (cat_root, cat_alpha, scan_root, scan_alpha))
+
+        # Expand branches and select root in Catalog Folder Inspector mid-sync
+        cat_root.setExpanded(True)
+        cat_alpha.setExpanded(True)
+        catalog_view._tree_widget.setCurrentItem(cat_root)
+        scan_root.setExpanded(True)
+        scan_alpha.setExpanded(True)
+        qapp.processEvents()
+
+        assert catalog_view._inspector_stack.currentIndex() == 2
+        assert catalog_view._folder_metric_dbs.text() == "1"
+        assert catalog_view._folder_metric_tracks.text() == "3"
+
+        def _hover_item(tree, item) -> None:
+            rect = tree.visualItemRect(item)
+            pos = QPointF(rect.center()) if not rect.isEmpty() else QPointF(8.0, 8.0)
+            ev = QMouseEvent(
+                QEvent.Type.MouseMove,
+                pos,
+                pos,
+                Qt.MouseButton.NoButton,
+                Qt.MouseButton.NoButton,
+                Qt.KeyboardModifier.NoModifier,
+            )
+            tree.mouseMoveEvent(ev)
+
+        _hover_item(catalog_view._tree_widget, cat_alpha)
+        _hover_item(real_scanner_view._db_tree, scan_alpha)
+
+        with (
+            patch.object(
+                catalog_view._tree_widget, "clear", wraps=catalog_view._tree_widget.clear
+            ) as spy_cat_clear,
+            patch.object(
+                real_scanner_view._db_tree, "clear", wraps=real_scanner_view._db_tree.clear
+            ) as spy_scan_clear,
+        ):
+            release_remaining.set()
+
+            # Interleave hover and leave events while remaining files stream in
+            assert _wait_until(
+                qapp,
+                lambda: (
+                    _hover_item(catalog_view._tree_widget, cat_root) is None
+                    and _hover_item(real_scanner_view._db_tree, scan_root) is None
+                    and catalog_view._sync_thread is None
+                    and _find_tree_item_by_prefix(catalog_view._tree_widget, "b2.pklz") is not None
+                    and _find_tree_item_by_prefix(real_scanner_view._db_tree, "b2.pklz") is not None
+                ),
+                timeout_s=4.0,
+            )
+            catalog_view._tree_widget.leaveEvent(QEvent(QEvent.Type.Leave))
+            real_scanner_view._db_tree.leaveEvent(QEvent(QEvent.Type.Leave))
+            qapp.processEvents()
+
+            spy_cat_clear.assert_not_called()
+            spy_scan_clear.assert_not_called()
+
+        # In-place identity and expand state preserved across both views
+        assert _find_tree_item_by_prefix(catalog_view._tree_widget, "LiveLibrary") is cat_root
+        assert _find_tree_item_by_prefix(catalog_view._tree_widget, "alpha") is cat_alpha
+        assert _find_tree_item_by_prefix(real_scanner_view._db_tree, "LiveLibrary") is scan_root
+        assert _find_tree_item_by_prefix(real_scanner_view._db_tree, "alpha") is scan_alpha
+        assert cat_root.isExpanded() is True
+        assert cat_alpha.isExpanded() is True
+        assert scan_root.isExpanded() is True
+        assert scan_alpha.isExpanded() is True
+
+        # Both folders and all four archives exist in both views
+        for name in ("alpha", "beta", "a1.pklz", "a2.pklz", "b1.pklz", "b2.pklz"):
+            assert _find_tree_item_by_prefix(catalog_view._tree_widget, name) is not None
+            assert _find_tree_item_by_prefix(real_scanner_view._db_tree, name) is not None
+
+        # Folder Inspector updated live in place with rolled-up totals (4 DBs, 18 tracks)
+        assert catalog_view._inspector_stack.currentIndex() == 2
+        assert catalog_view._tree_widget.currentItem() is cat_root
+        assert catalog_view._folder_metric_dbs.text() == "4"
+        assert catalog_view._folder_metric_tracks.text() == "18"
+    finally:
+        release_remaining.set()
+        window.close()
