@@ -108,6 +108,7 @@ from src.core.process.runner import SilentProcessRunner
 from src.ui import icons
 from src.ui import strings as ui_strings
 from src.ui.components import CollapsibleDrawer, LibraryTreeWidget
+from src.ui.components.tree_reconciler import reconcile_tree_nodes
 from src.ui.theme import (
     DRAWER_CHEVRON_ICON_SIZE,
     LAYOUT_MARGIN_SMALL,
@@ -1554,13 +1555,43 @@ class ScannerView(QWidget):
             return icons.get_icon("folder_standalone", pal.text_secondary, _DB_TREE_ICON_SIZE_PX)
         return icons.get_icon("folder", pal.text_secondary, _DB_TREE_ICON_SIZE_PX)
 
-    def _build_db_tree_item(
+    def _apply_folder_availability_style(
         self,
+        item: QTreeWidgetItem,
+        *,
+        online_count: int,
+        offline_count: int,
+    ) -> None:
+        """Update folder checkability flags and columns 0/1 foreground styling."""
+        # Explicitly avoid ItemIsAutoTristate: offline leaves are non-checkable and excluded.
+        base_flags = item.flags() & ~Qt.ItemFlag.ItemIsAutoTristate
+        if online_count <= 0:
+            item.setFlags(base_flags & ~Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(0, Qt.CheckState.Unchecked)
+            if offline_count > 0:
+                pal = get_palette(self._theme)
+                amber = QColor(pal.status_missing_text)
+                item.setForeground(0, amber)
+                item.setForeground(1, amber)
+            else:
+                item.setData(0, Qt.ItemDataRole.ForegroundRole, None)
+                item.setData(1, Qt.ItemDataRole.ForegroundRole, None)
+        else:
+            item.setFlags(
+                base_flags
+                | Qt.ItemFlag.ItemIsUserCheckable
+                | Qt.ItemFlag.ItemIsEnabled
+            )
+            item.setData(0, Qt.ItemDataRole.ForegroundRole, None)
+            item.setData(1, Qt.ItemDataRole.ForegroundRole, None)
+
+    def _update_db_tree_item(
+        self,
+        item: QTreeWidgetItem,
         node: LibraryTreeNode,
         *,
         mono_font: QFont,
-        filter_active: bool,
-    ) -> QTreeWidgetItem:
+    ) -> None:
         pal = get_palette(self._theme)
         if node.kind is LibraryNodeKind.ARCHIVE and node.entry is not None:
             entry = node.entry
@@ -1569,7 +1600,8 @@ class ScannerView(QWidget):
                 if node.is_available
                 else f"{ui_strings.SCANNER_DB_OFFLINE_PREFIX} {node.name}"
             )
-            item = QTreeWidgetItem([display_name, f"{node.track_count:,}"])
+            item.setText(0, display_name)
+            item.setText(1, f"{node.track_count:,}")
             item.setIcon(0, self._icon_for_library_node(node))
             item.setData(0, Qt.ItemDataRole.UserRole, str(entry.file_path))
             item.setData(0, _DB_NODE_META_ROLE, node)
@@ -1579,10 +1611,11 @@ class ScannerView(QWidget):
             item.setFont(1, mono_font)
 
             if not node.is_available:
+                amber = QColor(pal.status_missing_text)
                 item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsUserCheckable)
                 item.setCheckState(0, Qt.CheckState.Unchecked)
-                item.setForeground(0, QColor(pal.status_missing_text))
-                item.setForeground(1, QColor(pal.status_missing_text))
+                item.setForeground(0, amber)
+                item.setForeground(1, amber)
                 item.setToolTip(
                     0, f"{ui_strings.SCANNER_DB_OFFLINE_PREFIX} {entry.file_path}"
                 )
@@ -1592,18 +1625,21 @@ class ScannerView(QWidget):
                     | Qt.ItemFlag.ItemIsUserCheckable
                     | Qt.ItemFlag.ItemIsEnabled
                 )
+                item.setData(0, Qt.ItemDataRole.ForegroundRole, None)
+                item.setData(1, Qt.ItemDataRole.ForegroundRole, None)
                 item.setToolTip(0, str(entry.file_path))
                 checked = self._user_db_check_states.get(entry.file_path, True)
                 item.setCheckState(
                     0,
                     Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked,
                 )
-            return item
+            return
 
         folder_label = ui_strings.SCANNER_DB_FOLDER_COUNT_FMT.format(
             name=node.name, count=node.db_count
         )
-        item = QTreeWidgetItem([folder_label, f"{node.online_track_count:,}"])
+        item.setText(0, folder_label)
+        item.setText(1, f"{node.online_track_count:,}")
         item.setIcon(0, self._icon_for_library_node(node))
         item.setData(0, _DB_NODE_META_ROLE, node)
         item.setToolTip(0, str(node.path) if node.path is not None else node.name)
@@ -1611,31 +1647,20 @@ class ScannerView(QWidget):
             1, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
         )
         item.setFont(1, mono_font)
+        self._apply_folder_availability_style(
+            item,
+            online_count=max(0, node.db_count - node.offline_count),
+            offline_count=node.offline_count,
+        )
 
-        # Explicitly avoid ItemIsAutoTristate: offline leaves are non-checkable and excluded.
-        base_flags = item.flags() & ~Qt.ItemFlag.ItemIsAutoTristate
-        for child_node in node.children:
-            child_item = self._build_db_tree_item(
-                child_node, mono_font=mono_font, filter_active=filter_active
-            )
-            item.addChild(child_item)
-
-        online_total, online_checked = self._count_online_descendants(item)
-        if online_total == 0:
-            item.setFlags(base_flags & ~Qt.ItemFlag.ItemIsUserCheckable)
-            item.setCheckState(0, Qt.CheckState.Unchecked)
-            if node.offline_count > 0:
-                item.setForeground(0, QColor(pal.status_missing_text))
-                item.setForeground(1, QColor(pal.status_missing_text))
-        else:
-            item.setFlags(
-                base_flags
-                | Qt.ItemFlag.ItemIsUserCheckable
-                | Qt.ItemFlag.ItemIsEnabled
-            )
-            item.setCheckState(
-                0, self._tristate_from_counts(online_total, online_checked)
-            )
+    def _create_db_tree_item(
+        self,
+        node: LibraryTreeNode,
+        *,
+        mono_font: QFont,
+    ) -> QTreeWidgetItem:
+        item = QTreeWidgetItem(["", ""])
+        self._update_db_tree_item(item, node, mono_font=mono_font)
         return item
 
     @staticmethod
@@ -1667,7 +1692,7 @@ class ScannerView(QWidget):
         return online_total, online_checked
 
     def _recompute_subtree_tristates(self, item: QTreeWidgetItem) -> tuple[int, int]:
-        """Recompute tri-states bottom-up for item and its folder descendants."""
+        """Recompute tri-states, checkability flags, and offline foreground bottom-up."""
         node = item.data(0, _DB_NODE_META_ROLE)
         if isinstance(node, LibraryTreeNode) and node.kind is LibraryNodeKind.ARCHIVE:
             if not node.is_available or item.isHidden():
@@ -1684,12 +1709,16 @@ class ScannerView(QWidget):
             online_total += sub_total
             online_checked += sub_checked
 
+        offline_count = node.offline_count if isinstance(node, LibraryTreeNode) else 0
+        self._apply_folder_availability_style(
+            item,
+            online_count=online_total,
+            offline_count=offline_count,
+        )
         if online_total > 0:
             item.setCheckState(
                 0, self._tristate_from_counts(online_total, online_checked)
             )
-        else:
-            item.setCheckState(0, Qt.CheckState.Unchecked)
         return online_total, online_checked
 
     def _recompute_ancestors(self, parent: QTreeWidgetItem | None) -> None:
@@ -1719,25 +1748,37 @@ class ScannerView(QWidget):
                 self._set_visible_online_descendants(child, checked)
 
     def _apply_expand_state_recursive(
-        self, item: QTreeWidgetItem, *, filter_active: bool
+        self,
+        item: QTreeWidgetItem,
+        *,
+        filter_active: bool,
+        expand_all_matches: bool = True,
+        auto_expand_keys: set[str] | None = None,
     ) -> None:
         node = item.data(0, _DB_NODE_META_ROLE)
         if isinstance(node, LibraryTreeNode) and node.kind is not LibraryNodeKind.ARCHIVE:
             if filter_active:
-                item.setExpanded(not item.isHidden())
+                if not item.isHidden() and (
+                    expand_all_matches
+                    or (auto_expand_keys is not None and node.node_key in auto_expand_keys)
+                ):
+                    item.setExpanded(True)
             else:
                 item.setExpanded(node.node_key in self._expanded_node_keys)
             for idx in range(item.childCount()):
                 child = item.child(idx)
                 if child is not None:
                     self._apply_expand_state_recursive(
-                        child, filter_active=filter_active
+                        child,
+                        filter_active=filter_active,
+                        expand_all_matches=expand_all_matches,
+                        auto_expand_keys=auto_expand_keys,
                     )
 
     def _render_database_tree(
         self, auto_check_paths: set[Path] | None = None
     ) -> None:
-        """Populate _db_tree strictly from in-memory catalog entries, sources, and availability cache."""
+        """Reconcile _db_tree in place from in-memory catalog entries, sources, and availability cache."""
         auto_check = auto_check_paths or set()
         for entry in self._catalog_entries:
             is_available = self._db_availability_cache.get(entry.file_path, True)
@@ -1760,22 +1801,39 @@ class ScannerView(QWidget):
         prev_scroll = vbar.value() if vbar is not None else 0
         mono_font = self._mono_metric_font()
         filter_active = bool(self._db_filter_text)
+        created_keys: set[str] = set()
+
+        def _on_item_created(item: QTreeWidgetItem, node: LibraryTreeNode) -> None:
+            if node.kind is not LibraryNodeKind.ARCHIVE:
+                created_keys.add(node.node_key)
+                if not filter_active:
+                    item.setExpanded(node.node_key in self._expanded_node_keys)
 
         with QSignalBlocker(self._db_tree):
-            self._db_tree.clear()
-            for root_node in self._db_tree_roots:
-                root_item = self._build_db_tree_item(
-                    root_node, mono_font=mono_font, filter_active=filter_active
-                )
-                self._db_tree.addTopLevelItem(root_item)
+            reconcile_tree_nodes(
+                self._db_tree,
+                self._db_tree_roots,
+                meta_role=_DB_NODE_META_ROLE,
+                create_item=lambda node: self._create_db_tree_item(
+                    node, mono_font=mono_font
+                ),
+                update_item=lambda item, node: self._update_db_tree_item(
+                    item, node, mono_font=mono_font
+                ),
+                on_item_created=_on_item_created,
+                preserve_order=True,
+            )
 
             if filter_active:
-                self._apply_db_tree_filter_locked()
+                self._apply_db_tree_filter_locked(
+                    expand_all_matches=False,
+                    newly_created_keys=created_keys,
+                )
             else:
                 for idx in range(self._db_tree.topLevelItemCount()):
                     top = self._db_tree.topLevelItem(idx)
                     if top is not None:
-                        self._apply_expand_state_recursive(top, filter_active=False)
+                        self._recompute_subtree_tristates(top)
 
             if vbar is not None:
                 vbar.setValue(min(prev_scroll, vbar.maximum()))
@@ -1787,19 +1845,42 @@ class ScannerView(QWidget):
         """Filter Target Databases tree in memory while preserving hidden checks and expand memory."""
         self._db_filter_text = text.strip().casefold()
         with QSignalBlocker(self._db_tree):
-            self._apply_db_tree_filter_locked()
+            self._apply_db_tree_filter_locked(expand_all_matches=True)
 
-    def _apply_db_tree_filter_locked(self) -> None:
+    def _apply_db_tree_filter_locked(
+        self,
+        *,
+        expand_all_matches: bool = True,
+        newly_created_keys: set[str] | None = None,
+    ) -> None:
         """Apply current _db_filter_text across _db_tree (caller holds QSignalBlocker)."""
         query = self._db_filter_text
         filter_active = bool(query)
+        created = newly_created_keys or set()
+        previously_hidden_keys: set[str] = set()
+        if filter_active and not expand_all_matches:
+            for item in self._iter_all_db_tree_items():
+                if item.isHidden():
+                    node = item.data(0, _DB_NODE_META_ROLE)
+                    if (
+                        isinstance(node, LibraryTreeNode)
+                        and node.kind is not LibraryNodeKind.ARCHIVE
+                    ):
+                        previously_hidden_keys.add(node.node_key)
+
+        auto_expand_keys = created | previously_hidden_keys
         for idx in range(self._db_tree.topLevelItemCount()):
             root = self._db_tree.topLevelItem(idx)
             if root is None:
                 continue
             self._filter_db_item_recursive(root, query=query, ancestor_matched=False)
             self._recompute_subtree_tristates(root)
-            self._apply_expand_state_recursive(root, filter_active=filter_active)
+            self._apply_expand_state_recursive(
+                root,
+                filter_active=filter_active,
+                expand_all_matches=expand_all_matches,
+                auto_expand_keys=auto_expand_keys,
+            )
 
     def _filter_db_item_recursive(
         self,
