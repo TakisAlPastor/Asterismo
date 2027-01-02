@@ -8,6 +8,7 @@ from pathlib import Path
 import time
 from PySide6.QtCore import (
     QEvent,
+    QItemSelectionModel,
     QObject,
     QPoint,
     QSignalBlocker,
@@ -847,7 +848,7 @@ class ScannerView(QWidget):
         self._cand_empty_icon.setPixmap(icons.get_svg_pixmap("upload", pal.text_muted, 28))
         self._sync_advanced_toggle_icon(self._advanced_drawer.is_expanded)
         self._db_tree.apply_theme(theme)
-        self._apply_candidate_filter(self._cand_filter_combo.text())
+        self._apply_candidate_filter(self._cand_filter_combo.text(), reload_matches=True)
         self._render_database_tree()
 
     # --------------------------------------------------------------------------
@@ -1351,67 +1352,118 @@ class ScannerView(QWidget):
         raw_counts = self._candidate_repo.get_match_counts_by_candidate()
         self._match_counts = dict(raw_counts) if isinstance(raw_counts, dict) else {}
         self._cand_stack.setCurrentIndex(1 if self._candidates else 0)
-        self._apply_candidate_filter(self._cand_filter_combo.text())
+        self._apply_candidate_filter(self._cand_filter_combo.text(), reload_matches=True)
 
     @Slot(str)
-    def _apply_candidate_filter(self, filter_text: str = "") -> None:
-        """Filter candidate table in memory using palette-driven semantic colors."""
+    def _apply_candidate_filter(
+        self, filter_text: str = "", *, reload_matches: bool = False
+    ) -> None:
+        """Filter candidate table in memory while preserving selection and scroll position."""
         query = filter_text.strip().lower()
         pal = get_palette(self._theme)
-        self._cand_table.setRowCount(0)
 
-        for cand in self._candidates:
+        sel_model = self._cand_table.selectionModel()
+        prev_selected_ids: list[int] = []
+        if sel_model is not None:
+            for index in sel_model.selectedRows():
+                cb_item = self._cand_table.item(index.row(), 0)
+                cid = cb_item.data(Qt.ItemDataRole.UserRole) if cb_item is not None else None
+                if cid is not None:
+                    prev_selected_ids.append(int(cid))
+        prev_primary_id = prev_selected_ids[0] if prev_selected_ids else None
+
+        vbar = self._cand_table.verticalScrollBar()
+        prev_scroll = vbar.value() if vbar is not None else 0
+
+        id_to_row: dict[int, int] = {}
+        # Block only the table widget so itemSelectionChanged/itemChanged are suppressed
+        # while QAbstractItemView's internal selectionModel signals still update viewport state.
+        with QSignalBlocker(self._cand_table):
+            self._cand_table.setRowCount(0)
+
+            for cand in self._candidates:
+                if (
+                    query
+                    and query not in cand.file_name.lower()
+                    and query not in cand.relative_path.lower()
+                ):
+                    continue
+
+                row = self._cand_table.rowCount()
+                self._cand_table.insertRow(row)
+                if cand.id is not None:
+                    id_to_row[int(cand.id)] = row
+
+                cb_item = QTableWidgetItem()
+                cb_item.setFlags(
+                    Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled
+                )
+                cb_item.setCheckState(
+                    Qt.CheckState.Checked
+                    if cand.status != ScanCandidateStatus.MISSING
+                    else Qt.CheckState.Unchecked
+                )
+                cb_item.setData(Qt.ItemDataRole.UserRole, cand.id)
+                self._cand_table.setItem(row, 0, cb_item)
+
+                status_item = QTableWidgetItem(cand.status.value.upper())
+                if cand.status == ScanCandidateStatus.SCANNED:
+                    status_item.setForeground(QColor(pal.status_ok_text))
+                elif cand.status == ScanCandidateStatus.MISSING:
+                    status_item.setForeground(QColor(pal.status_broken_text))
+                else:
+                    status_item.setForeground(QColor(pal.status_missing_text))
+                self._cand_table.setItem(row, 1, status_item)
+
+                name_item = QTableWidgetItem(cand.file_name)
+                name_item.setToolTip(str(cand.file_path))
+                self._cand_table.setItem(row, 2, name_item)
+
+                self._cand_table.setItem(
+                    row, 3, QTableWidgetItem(_format_duration(cand.duration_seconds))
+                )
+
+                quick_text = cand.quick_scanned_at[:19] if cand.quick_scanned_at else "-"
+                self._cand_table.setItem(row, 4, QTableWidgetItem(quick_text))
+
+                long_text = cand.long_scanned_at[:19] if cand.long_scanned_at else "-"
+                self._cand_table.setItem(row, 5, QTableWidgetItem(long_text))
+
+                match_count = self._match_counts.get(cand.id, 0) if cand.id else 0
+                match_item = QTableWidgetItem(str(match_count))
+                if match_count > 0:
+                    match_item.setForeground(QColor(pal.accent))
+                    match_item.setToolTip(f"{match_count} match hits detected")
+                self._cand_table.setItem(row, 6, match_item)
+
+            restored_rows = [
+                id_to_row[cid] for cid in prev_selected_ids if cid in id_to_row
+            ]
+            if sel_model is not None and restored_rows:
+                select_flags = (
+                    QItemSelectionModel.SelectionFlag.Select
+                    | QItemSelectionModel.SelectionFlag.Rows
+                )
+                model = self._cand_table.model()
+                for restored_row in restored_rows:
+                    sel_model.select(model.index(restored_row, 0), select_flags)
+                self._cand_table.setCurrentCell(
+                    restored_rows[0], 0, QItemSelectionModel.SelectionFlag.NoUpdate
+                )
+
+            if vbar is not None:
+                vbar.setValue(min(prev_scroll, vbar.maximum()))
+
+        restored_primary_id = next(
+            (cid for cid in prev_selected_ids if cid in id_to_row), None
+        )
+        if prev_primary_id is not None:
             if (
-                query
-                and query not in cand.file_name.lower()
-                and query not in cand.relative_path.lower()
+                restored_primary_id is None
+                or restored_primary_id != prev_primary_id
+                or reload_matches
             ):
-                continue
-
-            row = self._cand_table.rowCount()
-            self._cand_table.insertRow(row)
-
-            cb_item = QTableWidgetItem()
-            cb_item.setFlags(
-                Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled
-            )
-            cb_item.setCheckState(
-                Qt.CheckState.Checked
-                if cand.status != ScanCandidateStatus.MISSING
-                else Qt.CheckState.Unchecked
-            )
-            cb_item.setData(Qt.ItemDataRole.UserRole, cand.id)
-            self._cand_table.setItem(row, 0, cb_item)
-
-            status_item = QTableWidgetItem(cand.status.value.upper())
-            if cand.status == ScanCandidateStatus.SCANNED:
-                status_item.setForeground(QColor(pal.status_ok_text))
-            elif cand.status == ScanCandidateStatus.MISSING:
-                status_item.setForeground(QColor(pal.status_broken_text))
-            else:
-                status_item.setForeground(QColor(pal.status_missing_text))
-            self._cand_table.setItem(row, 1, status_item)
-
-            name_item = QTableWidgetItem(cand.file_name)
-            name_item.setToolTip(str(cand.file_path))
-            self._cand_table.setItem(row, 2, name_item)
-
-            self._cand_table.setItem(
-                row, 3, QTableWidgetItem(_format_duration(cand.duration_seconds))
-            )
-
-            quick_text = cand.quick_scanned_at[:19] if cand.quick_scanned_at else "-"
-            self._cand_table.setItem(row, 4, QTableWidgetItem(quick_text))
-
-            long_text = cand.long_scanned_at[:19] if cand.long_scanned_at else "-"
-            self._cand_table.setItem(row, 5, QTableWidgetItem(long_text))
-
-            match_count = self._match_counts.get(cand.id, 0) if cand.id else 0
-            match_item = QTableWidgetItem(str(match_count))
-            if match_count > 0:
-                match_item.setForeground(QColor(pal.accent))
-                match_item.setToolTip(f"{match_count} match hits detected")
-            self._cand_table.setItem(row, 6, match_item)
+                self._on_candidate_selected()
 
     # --------------------------------------------------------------------------
     # Target .pklz Database Tree & Async Library Linking
@@ -2292,7 +2344,8 @@ class ScannerView(QWidget):
     @Slot()
     def _on_candidate_selected(self) -> None:
         """Display match records for the currently selected candidate."""
-        selected_rows = self._cand_table.selectionModel().selectedRows()
+        sel_model = self._cand_table.selectionModel()
+        selected_rows = sel_model.selectedRows() if sel_model is not None else []
         if not selected_rows:
             self._matches_table.setRowCount(0)
             self._matches_title.setText(ui_strings.SCANNER_SECTION_MATCHES)

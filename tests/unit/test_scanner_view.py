@@ -7,7 +7,7 @@ import time
 from pathlib import Path
 from unittest.mock import AsyncMock, create_autospec, patch
 
-from PySide6.QtCore import QObject, Qt, Slot
+from PySide6.QtCore import QItemSelectionModel, QObject, Qt, Slot
 from PySide6.QtWidgets import QApplication
 
 from src.core.config.constants import (
@@ -26,6 +26,7 @@ from src.core.config.models import (
     ScanPhase,
     ScanProgressUpdate,
     SecretCredentials,
+    ThemeMode,
     WorkspacePaths,
 )
 from src.core.config.secrets_store import SecretsStore
@@ -1727,5 +1728,348 @@ def test_scanner_view_db_context_menu_check_only_folder_and_reveal_safety(
         off_actions = {act.text(): act for act in off_menu.actions()}
         assert list(off_actions.keys()) == [ui_strings.SCANNER_DB_CTX_REVEAL]
         assert off_actions[ui_strings.SCANNER_DB_CTX_REVEAL].isEnabled() is False
+    finally:
+        view.shutdown_worker(timeout_ms=2000)
+
+
+def test_scanner_view_preserves_selection_and_matches_across_startup_verification_and_live_refresh(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    """Selected candidate row and Match Evidence Inspector survive startup verification and live refreshes."""
+    cand_repo, cat_repo, matcher_service, reconciler, settings_repo = _create_mock_repos(tmp_path)
+    c1 = ScanCandidateRecord(
+        id=10,
+        file_path=tmp_path / "alpha.mp3",
+        file_name="alpha.mp3",
+        relative_path="alpha.mp3",
+        file_size_bytes=512,
+        status=ScanCandidateStatus.SCANNED,
+    )
+    c2 = ScanCandidateRecord(
+        id=20,
+        file_path=tmp_path / "beta.mp3",
+        file_name="beta.mp3",
+        relative_path="beta.mp3",
+        file_size_bytes=512,
+        status=ScanCandidateStatus.PENDING,
+    )
+    match_initial = ScanMatchRecord(
+        id=1,
+        candidate_id=10,
+        engine=ENGINE_NAME_AUDFPRINT,
+        matched_track=r"C:\Users\demo\Music\win_track.mp3",
+        matched_database="archive-1.pklz",
+        aligned_hashes=25,
+        raw_hashes=40,
+        offset_seconds=3.5,
+        confidence=0.83,
+    )
+    match_updated = ScanMatchRecord(
+        id=2,
+        candidate_id=10,
+        engine=ENGINE_NAME_SHAZAM,
+        matched_track="/music/shazam_hit.mp3",
+        matched_database="shazam",
+        aligned_hashes=0,
+        raw_hashes=0,
+        offset_seconds=0.0,
+        confidence=0.95,
+    )
+    cand_repo.list_candidates.return_value = [c1, c2]
+    cand_repo.get_matches_for_candidate.return_value = [match_initial]
+    cat_repo.list_entries.return_value = []
+
+    verify_gate = threading.Event()
+
+    def _gated_verify(cancel_event=None):
+        verify_gate.wait(timeout=2.0)
+        return CandidateVerificationResult(
+            checked_candidates=2,
+            missing_candidates=0,
+            restored_candidates=0,
+            total_candidates=2,
+        )
+
+    reconciler.verify_existing_candidates.side_effect = _gated_verify
+
+    view = ScannerView(
+        candidate_repo=cand_repo,
+        catalog_repo=cat_repo,
+        matcher_service=matcher_service,
+        reconciler=reconciler,
+        settings_repo=settings_repo,
+    )
+    try:
+        verify_thread = view._cand_thread
+        assert verify_thread is not None
+
+        # User selects row 0 before background startup verification completes
+        view._cand_table.selectRow(0)
+        qapp.processEvents()
+        assert view._matches_table.rowCount() == 1
+        assert view._matches_table.item(0, 1).text() == "win_track.mp3"
+        assert view._matches_table.item(0, 1).toolTip() == r"C:\Users\demo\Music\win_track.mp3"
+
+        cand_repo.get_matches_for_candidate.reset_mock()
+        verify_gate.set()
+        wait_for_qthread_finished(verify_thread, timeout_ms=3000)
+        qapp.sendPostedEvents()
+        qapp.processEvents()
+
+        sel_model = view._cand_table.selectionModel()
+        assert sel_model is not None
+        selected_ids = [
+            view._cand_table.item(idx.row(), 0).data(Qt.ItemDataRole.UserRole)
+            for idx in sel_model.selectedRows()
+        ]
+        assert selected_ids == [10]
+        assert view._matches_table.rowCount() == 1
+        assert view._matches_table.item(0, 1).text() == "win_track.mp3"
+        assert view._matches_table.item(0, 1).toolTip() == r"C:\Users\demo\Music\win_track.mp3"
+        cand_repo.get_matches_for_candidate.assert_called_once_with(10)
+
+        # Live per-candidate completion refreshes the selected candidate's matches once
+        cand_repo.get_matches_for_candidate.reset_mock()
+        cand_repo.get_matches_for_candidate.return_value = [match_initial, match_updated]
+        view._on_candidate_completed(object())
+        qapp.processEvents()
+
+        selected_ids_after = [
+            view._cand_table.item(idx.row(), 0).data(Qt.ItemDataRole.UserRole)
+            for idx in sel_model.selectedRows()
+        ]
+        assert selected_ids_after == [10]
+        assert view._matches_table.rowCount() == 2
+        cand_repo.get_matches_for_candidate.assert_called_once_with(10)
+    finally:
+        verify_gate.set()
+        view.shutdown_worker(timeout_ms=2000)
+
+
+def test_scanner_view_preserves_multi_row_selection_scroll_and_theme_switch_and_clamps_scroll(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    """Multi-row selection, vertical scroll offset, and Match Inspector survive refreshes and theme switches."""
+    cand_repo, cat_repo, matcher_service, reconciler, settings_repo = _create_mock_repos(tmp_path)
+    candidates = [
+        ScanCandidateRecord(
+            id=i + 1,
+            file_path=tmp_path / f"track_{i:02d}.mp3",
+            file_name=f"track_{i:02d}.mp3",
+            relative_path=f"track_{i:02d}.mp3",
+            file_size_bytes=512,
+            status=ScanCandidateStatus.SCANNED,
+        )
+        for i in range(25)
+    ]
+    matches_by_id = {
+        6: [
+            ScanMatchRecord(
+                id=106,
+                candidate_id=6,
+                engine=ENGINE_NAME_AUDFPRINT,
+                matched_track="/lib/hit_6.mp3",
+                matched_database="db.pklz",
+                aligned_hashes=20,
+                raw_hashes=30,
+                offset_seconds=1.0,
+                confidence=0.9,
+            )
+        ],
+        9: [
+            ScanMatchRecord(
+                id=109,
+                candidate_id=9,
+                engine=ENGINE_NAME_SHAZAM,
+                matched_track="/lib/hit_9.mp3",
+                matched_database="shazam",
+                aligned_hashes=0,
+                raw_hashes=0,
+                offset_seconds=0.0,
+                confidence=0.92,
+            )
+        ],
+    }
+    cand_repo.list_candidates.return_value = list(candidates)
+    cand_repo.get_matches_for_candidate.side_effect = lambda cid: matches_by_id.get(cid, [])
+    cat_repo.list_entries.return_value = []
+
+    view = ScannerView(
+        candidate_repo=cand_repo,
+        catalog_repo=cat_repo,
+        matcher_service=matcher_service,
+        reconciler=reconciler,
+        settings_repo=settings_repo,
+    )
+    try:
+        wait_for_thread_completion(view, ("_cand_thread",), timeout_ms=3000)
+        qapp.sendPostedEvents()
+        qapp.processEvents()
+
+        view.resize(900, 320)
+        view.show()
+        qapp.processEvents()
+
+        sel_model = view._cand_table.selectionModel()
+        assert sel_model is not None
+        flags = (
+            QItemSelectionModel.SelectionFlag.Select
+            | QItemSelectionModel.SelectionFlag.Rows
+        )
+        sel_model.select(view._cand_table.model().index(5, 0), flags)
+        sel_model.select(view._cand_table.model().index(8, 0), flags)
+        qapp.processEvents()
+
+        vbar = view._cand_table.verticalScrollBar()
+        assert vbar is not None
+        assert vbar.maximum() > 0
+        target_scroll = min(5, vbar.maximum())
+        assert target_scroll > 0
+        vbar.setValue(target_scroll)
+        assert vbar.value() == target_scroll
+        assert view._matches_table.rowCount() == 1
+        assert view._matches_table.item(0, 1).text() == "hit_6.mp3"
+
+        # 1. Database refresh preserves multi-row selection, scroll offset, and inspector
+        cand_repo.get_matches_for_candidate.reset_mock()
+        view.refresh_candidates_from_db()
+        selected_ids = [
+            view._cand_table.item(idx.row(), 0).data(Qt.ItemDataRole.UserRole)
+            for idx in sel_model.selectedRows()
+        ]
+        assert selected_ids == [6, 9]
+        assert vbar.value() == target_scroll
+        assert view._matches_table.rowCount() == 1
+        assert view._matches_table.item(0, 1).text() == "hit_6.mp3"
+        cand_repo.get_matches_for_candidate.assert_called_once_with(6)
+
+        # 2. Theme switch preserves multi-row selection, scroll offset, and re-tints inspector once
+        cand_repo.get_matches_for_candidate.reset_mock()
+        view.apply_theme(ThemeMode.LIGHT)
+        selected_ids_themed = [
+            view._cand_table.item(idx.row(), 0).data(Qt.ItemDataRole.UserRole)
+            for idx in sel_model.selectedRows()
+        ]
+        assert selected_ids_themed == [6, 9]
+        assert vbar.value() == target_scroll
+        assert view._matches_table.rowCount() == 1
+        assert view._matches_table.item(0, 1).text() == "hit_6.mp3"
+        cand_repo.get_matches_for_candidate.assert_called_once_with(6)
+
+        # 3. Shrinking list removes primary row (id=6), keeps id=9, clamps scroll, updates inspector to id=9
+        cand_repo.list_candidates.return_value = [candidates[0], candidates[8]]
+        view.refresh_candidates_from_db()
+        selected_ids_shrunk = [
+            view._cand_table.item(idx.row(), 0).data(Qt.ItemDataRole.UserRole)
+            for idx in sel_model.selectedRows()
+        ]
+        assert selected_ids_shrunk == [9]
+        assert 0 <= vbar.value() <= vbar.maximum()
+        assert view._matches_table.rowCount() == 1
+        assert view._matches_table.item(0, 1).text() == "hit_9.mp3"
+
+        # 4. Emptying queue switches to dropzone and clears Match Evidence Inspector
+        cand_repo.list_candidates.return_value = []
+        view.refresh_candidates_from_db()
+        assert view._cand_stack.currentIndex() == 0
+        assert view._matches_table.rowCount() == 0
+        assert view._matches_title.text() == ui_strings.SCANNER_SECTION_MATCHES
+    finally:
+        view.close()
+        view.shutdown_worker(timeout_ms=2000)
+
+
+def test_scanner_view_text_filter_preserves_selection_without_queries_and_clears_when_hidden_or_deleted(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    """Text filtering performs zero extra match queries and clears inspector when selection is hidden or deleted."""
+    cand_repo, cat_repo, matcher_service, reconciler, settings_repo = _create_mock_repos(tmp_path)
+    c1 = ScanCandidateRecord(
+        id=1,
+        file_path=tmp_path / "alpha.mp3",
+        file_name="alpha.mp3",
+        relative_path="alpha.mp3",
+        file_size_bytes=512,
+        status=ScanCandidateStatus.SCANNED,
+    )
+    c2 = ScanCandidateRecord(
+        id=2,
+        file_path=tmp_path / "beta.mp3",
+        file_name="beta.mp3",
+        relative_path="beta.mp3",
+        file_size_bytes=512,
+        status=ScanCandidateStatus.SCANNED,
+    )
+    m1 = ScanMatchRecord(
+        id=11,
+        candidate_id=1,
+        engine=ENGINE_NAME_AUDFPRINT,
+        matched_track="/lib/alpha_hit.mp3",
+        matched_database="db.pklz",
+        aligned_hashes=18,
+        raw_hashes=22,
+        offset_seconds=2.0,
+        confidence=0.88,
+    )
+    cand_repo.list_candidates.return_value = [c1, c2]
+    cand_repo.get_matches_for_candidate.return_value = [m1]
+    cat_repo.list_entries.return_value = []
+
+    view = ScannerView(
+        candidate_repo=cand_repo,
+        catalog_repo=cat_repo,
+        matcher_service=matcher_service,
+        reconciler=reconciler,
+        settings_repo=settings_repo,
+    )
+    try:
+        wait_for_thread_completion(view, ("_cand_thread",), timeout_ms=3000)
+        qapp.sendPostedEvents()
+        qapp.processEvents()
+
+        # Filtering when nothing is selected performs zero match queries
+        cand_repo.get_matches_for_candidate.reset_mock()
+        view._cand_filter_combo.setText("alpha")
+        view._cand_filter_combo.setText("")
+        cand_repo.get_matches_for_candidate.assert_not_called()
+
+        # Select alpha.mp3 -> Match Evidence Inspector populates
+        view._cand_table.selectRow(0)
+        qapp.processEvents()
+        assert view._matches_table.rowCount() == 1
+        assert view._matches_table.item(0, 1).text() == "alpha_hit.mp3"
+
+        # Filter keeping alpha.mp3 visible -> selection & inspector preserved, ZERO extra match queries
+        cand_repo.get_matches_for_candidate.reset_mock()
+        view._cand_filter_combo.setText("alp")
+        qapp.processEvents()
+        sel_model = view._cand_table.selectionModel()
+        assert sel_model is not None
+        assert [
+            view._cand_table.item(idx.row(), 0).data(Qt.ItemDataRole.UserRole)
+            for idx in sel_model.selectedRows()
+        ] == [1]
+        assert view._matches_table.rowCount() == 1
+        assert view._matches_table.item(0, 1).text() == "alpha_hit.mp3"
+        cand_repo.get_matches_for_candidate.assert_not_called()
+
+        # Filter hiding alpha.mp3 -> clears Match Evidence Inspector and resets title, ZERO match queries
+        view._cand_filter_combo.setText("beta")
+        qapp.processEvents()
+        assert sel_model.selectedRows() == []
+        assert view._matches_table.rowCount() == 0
+        assert view._matches_title.text() == ui_strings.SCANNER_SECTION_MATCHES
+        cand_repo.get_matches_for_candidate.assert_not_called()
+
+        # Clear filter, re-select alpha.mp3, then delete it from DB -> clears Match Evidence Inspector
+        view._cand_filter_combo.setText("")
+        view._cand_table.selectRow(0)
+        qapp.processEvents()
+        assert view._matches_table.rowCount() == 1
+
+        cand_repo.list_candidates.return_value = [c2]
+        view.refresh_candidates_from_db()
+        assert view._matches_table.rowCount() == 0
+        assert view._matches_title.text() == ui_strings.SCANNER_SECTION_MATCHES
     finally:
         view.shutdown_worker(timeout_ms=2000)
