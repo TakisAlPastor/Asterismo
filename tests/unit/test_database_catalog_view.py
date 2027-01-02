@@ -1271,3 +1271,368 @@ def test_wrapped_path_display_expands_height_without_clipping_windows_and_posix_
         assert widget.height() >= narrow_h
     widget.close()
 
+
+def test_catalog_view_tree_live_refresh_reuses_items_preserves_state_and_resets_offline_color(
+    qapp: QApplication,
+    memory_db: DatabaseManager,
+    tmp_path: Path,
+) -> None:
+    """Same-mode Tree live refresh reuses QTreeWidgetItem identity, avoids spurious setCurrentItem, and resets amber foreground."""
+    service, settings_repo, _ = _build_catalog_stack(memory_db, tmp_path)
+    ext_root = tmp_path / "ext_live"
+    sub = ext_root / "sub"
+    sub.mkdir(parents=True)
+    f1 = sub / "batch-2.pklz"
+    f2 = sub / "batch-10.pklz"
+    f1.write_bytes(b"PKLZ1")
+    f2.write_bytes(b"PKLZ2")
+    service.link_folder(ext_root)
+
+    view = DatabaseCatalogView(catalog_service=service, settings_repo=settings_repo)
+    try:
+        wait_for_thread_completion(view, _CATALOG_THREAD_ATTRS)
+        view.resize(1120, 740)
+        view.show()
+        qapp.processEvents()
+
+        # Mark both archives offline first so both archive and folder get amber ForegroundRole
+        view._on_availability_probed({f1: False, f2: False})
+        qapp.processEvents()
+
+        root_item = view._tree_widget.topLevelItem(0)
+        assert root_item is not None
+        root_item.setExpanded(True)
+        sub_item = root_item.child(0)
+        assert sub_item is not None
+        sub_item.setExpanded(True)
+
+        leaves_before = _iter_archive_items(view._tree_widget)
+        assert len(leaves_before) == 2
+        f1_item = next(
+            it for it in leaves_before if Path(it.data(0, Qt.ItemDataRole.UserRole)) == f1
+        )
+        f2_item = next(
+            it for it in leaves_before if Path(it.data(0, Qt.ItemDataRole.UserRole)) == f2
+        )
+        assert f1_item.data(0, Qt.ItemDataRole.ForegroundRole) is not None
+        assert sub_item.data(0, Qt.ItemDataRole.ForegroundRole) is not None
+
+        # Select f1 and sort ascending by name (natural order: batch-2 before batch-10)
+        view._tree_widget.sortItems(0, Qt.SortOrder.AscendingOrder)
+        view._tree_widget.setCurrentItem(f1_item)
+        qapp.processEvents()
+
+        # Spy on setCurrentItem and clear during live refresh
+        with (
+            patch.object(
+                view._tree_widget,
+                "clear",
+                wraps=view._tree_widget.clear,
+            ) as clear_spy,
+            patch.object(
+                view._tree_widget,
+                "setCurrentItem",
+                wraps=view._tree_widget.setCurrentItem,
+            ) as set_current_spy,
+        ):
+            # Transition both archives back online + add a third archive
+            f3 = sub / "batch-3.pklz"
+            f3.write_bytes(b"PKLZ3")
+            service.add_pklz_files([f3])
+            view._availability_cache[f1] = True
+            view._availability_cache[f2] = True
+            view._availability_cache[f3] = True
+            view.refresh_catalog(probe_availability=False)
+            qapp.processEvents()
+
+            assert clear_spy.call_count == 0
+            assert set_current_spy.call_count == 0
+
+        # Exact QTreeWidgetItem identity preserved for root, subfolder, and existing leaves
+        assert view._tree_widget.topLevelItem(0) is root_item
+        assert root_item.child(0) is sub_item
+        assert root_item.isExpanded() is True
+        assert sub_item.isExpanded() is True
+
+        # Natural sort preserved (batch-2, batch-3, batch-10)
+        child_names = [sub_item.child(i).text(0) for i in range(sub_item.childCount())]
+        assert child_names == ["batch-2.pklz", "batch-3.pklz", "batch-10.pklz"]
+        assert sub_item.child(0) is f1_item
+        assert sub_item.child(2) is f2_item
+
+        # Selection preserved and amber ForegroundRole cleared on online transition
+        assert view._tree_widget.currentItem() is f1_item
+        assert f1_item.data(0, Qt.ItemDataRole.ForegroundRole) is None
+        assert f2_item.data(0, Qt.ItemDataRole.ForegroundRole) is None
+        assert sub_item.data(0, Qt.ItemDataRole.ForegroundRole) is None
+    finally:
+        view.close()
+        view.shutdown_worker(timeout_ms=2000)
+
+
+def test_catalog_view_flat_live_refresh_reuses_items_and_mode_toggle_preserves_selection(
+    qapp: QApplication,
+    memory_db: DatabaseManager,
+    tmp_path: Path,
+) -> None:
+    """Flat mode reuses items on live refresh, resets offline styling, and Tree <-> Flat toggles preserve selection."""
+    service, settings_repo, _ = _build_catalog_stack(memory_db, tmp_path)
+    ext_root = tmp_path / "ext_flat"
+    sub = ext_root / "nested"
+    sub.mkdir(parents=True)
+    f1 = sub / "alpha.pklz"
+    f2 = sub / "beta.pklz"
+    f1.write_bytes(b"PKLZ_A")
+    f2.write_bytes(b"PKLZ_B")
+    service.link_folder(ext_root)
+
+    view = DatabaseCatalogView(catalog_service=service, settings_repo=settings_repo)
+    try:
+        wait_for_thread_completion(view, _CATALOG_THREAD_ATTRS)
+
+        # Select alpha.pklz in Tree mode
+        tree_alpha = next(
+            it
+            for it in _iter_archive_items(view._tree_widget)
+            if Path(it.data(0, Qt.ItemDataRole.UserRole)) == f1
+        )
+        view._tree_widget.setCurrentItem(tree_alpha)
+        qapp.processEvents()
+        assert view._selected_archive_entry is not None
+        assert view._selected_archive_entry.file_path == f1
+
+        # Toggle Tree -> Flat: selected archive must stay selected
+        view.set_view_mode("flat")
+        qapp.processEvents()
+        selected_flat = view._tree_widget.selectedItems()
+        assert len(selected_flat) == 1
+        flat_alpha = selected_flat[0]
+        assert Path(flat_alpha.data(0, Qt.ItemDataRole.UserRole)) == f1
+        assert view._tree_widget.columnCount() == 5
+
+        # Mark alpha offline then back online in Flat mode without clearing
+        view._availability_cache[f1] = False
+        view.refresh_catalog(probe_availability=False)
+        assert flat_alpha.data(0, Qt.ItemDataRole.ForegroundRole) is not None
+
+        with patch.object(
+            view._tree_widget,
+            "clear",
+            wraps=view._tree_widget.clear,
+        ) as clear_spy:
+            view._availability_cache[f1] = True
+            view.refresh_catalog(probe_availability=False)
+            assert clear_spy.call_count == 0
+
+        # Same QTreeWidgetItem instance reused in Flat mode with amber foreground cleared
+        assert view._tree_widget.selectedItems() == [flat_alpha]
+        assert flat_alpha.data(0, Qt.ItemDataRole.ForegroundRole) is None
+
+        # Toggle Flat -> Tree: selected archive must stay selected
+        view.set_view_mode("tree")
+        qapp.processEvents()
+        selected_tree = view._tree_widget.selectedItems()
+        assert len(selected_tree) == 1
+        assert Path(selected_tree[0].data(0, Qt.ItemDataRole.UserRole)) == f1
+        assert view._tree_widget.columnCount() == 4
+    finally:
+        view.shutdown_worker(timeout_ms=2000)
+
+
+def test_catalog_view_live_refresh_updates_selected_folder_inspector_and_handles_removal(
+    qapp: QApplication,
+    memory_db: DatabaseManager,
+    tmp_path: Path,
+) -> None:
+    """Live refreshes update Folder Inspector metrics/actions in place and fall back to Empty when node disappears."""
+    service, settings_repo, _ = _build_catalog_stack(memory_db, tmp_path)
+    ext_root = tmp_path / "ext_stream"
+    sub = ext_root / "watzatsong"
+    sub.mkdir(parents=True)
+    f1 = sub / "pack_1.pklz"
+    f1.write_bytes(b"PKLZ1" * 20)
+    service.link_folder(ext_root)
+
+    view = DatabaseCatalogView(catalog_service=service, settings_repo=settings_repo)
+    try:
+        wait_for_thread_completion(view, _CATALOG_THREAD_ATTRS)
+
+        root_item = view._tree_widget.topLevelItem(0)
+        assert root_item is not None
+        root_item.setExpanded(True)
+        sub_item = root_item.child(0)
+        assert sub_item is not None
+        view._tree_widget.setCurrentItem(sub_item)
+        qapp.processEvents()
+
+        assert view._inspector_stack.currentIndex() == 2  # Folder Inspector
+        assert view._folder_metric_dbs.text() == "1"
+        assert view._folder_metric_tracks.text() == "2"
+        assert view._folder_metric_offline.text() == "0"
+        assert view._folder_open_btn.isEnabled() is True
+
+        # Stream a second archive into the selected subfolder
+        f2 = sub / "pack_2.pklz"
+        f2.write_bytes(b"PKLZ2" * 20)
+        service.add_pklz_files([f2])
+        view._availability_cache[f2] = True
+
+        with patch.object(Path, "is_file", side_effect=AssertionError("UI disk I/O")):
+            view.refresh_catalog(probe_availability=False)
+            qapp.processEvents()
+
+        assert view._inspector_stack.currentIndex() == 2
+        assert view._tree_widget.currentItem() is sub_item
+        assert view._folder_metric_dbs.text() == "2"
+        assert view._folder_metric_tracks.text() == "4"
+        assert view._folder_metric_offline.text() == "0"
+
+        # Mark all archives in subfolder offline -> offline count updates and Open disables
+        with patch.object(Path, "is_file", side_effect=AssertionError("UI disk I/O")):
+            view._on_availability_probed({f1: False, f2: False})
+            qapp.processEvents()
+
+        assert view._folder_metric_offline.text() == "2"
+        assert view._folder_open_btn.isEnabled() is False
+
+        # Filter out the selected subfolder -> Inspector transitions to Empty page
+        view._search_input.setText("nonexistent_xyz_query")
+        qapp.processEvents()
+        assert view._inspector_stack.currentIndex() == 0
+    finally:
+        view.shutdown_worker(timeout_ms=2000)
+
+
+def test_catalog_view_live_archive_inspector_preserves_filter_scroll_and_skips_disk_io(
+    qapp: QApplication,
+    memory_db: DatabaseManager,
+    tmp_path: Path,
+) -> None:
+    """Archive Inspector preserves active track filter on unrelated/metadata updates, skips disk I/O, and preserves scroll on True->False flip."""
+    service, settings_repo, _ = _build_catalog_stack(memory_db, tmp_path)
+    ext_root = tmp_path / "ext_arch"
+    ext_root.mkdir(parents=True)
+    f1 = ext_root / "selected.pklz"
+    f1.write_bytes(b"PKLZ_SELECTED")
+    service.link_folder(ext_root)
+
+    # Seed track names into catalog cache with enough items to scroll
+    many_tracks = [f"/music/Track_{i:02d}_1986.mp3" for i in range(40)]
+    entry_f1 = service._repo.get_by_path(f1)
+    assert entry_f1 is not None and entry_f1.id is not None
+    service._repo.upsert_track_cache(entry_f1.id, many_tracks)
+
+    view = DatabaseCatalogView(catalog_service=service, settings_repo=settings_repo)
+    try:
+        wait_for_thread_completion(view, _CATALOG_THREAD_ATTRS)
+        view.resize(1120, 740)
+        view.show()
+        qapp.processEvents()
+
+        f1_item = next(
+            it
+            for it in _iter_archive_items(view._tree_widget)
+            if Path(it.data(0, Qt.ItemDataRole.UserRole)) == f1
+        )
+        view._tree_widget.setCurrentItem(f1_item)
+        wait_for_thread_completion(view, _CATALOG_THREAD_ATTRS)
+        qapp.processEvents()
+
+        assert view._inspector_stack.currentIndex() == 1  # Archive Inspector
+        assert view._track_model.rowCount() == 40
+
+        # User types a track filter and scrolls the track list
+        view._track_filter_input.setText("1986")
+        qapp.processEvents()
+        assert view._track_proxy.rowCount() == 40
+
+        tracks_vbar = view._tracks_view.verticalScrollBar()
+        if tracks_vbar is not None and tracks_vbar.maximum() > 0:
+            tracks_vbar.setValue(tracks_vbar.maximum())
+            qapp.processEvents()
+        saved_track_scroll = tracks_vbar.value() if tracks_vbar is not None else 0
+
+        # 1. Unrelated archive streams in -> filter and track model untouched
+        f_other = ext_root / "unrelated.pklz"
+        f_other.write_bytes(b"PKLZ_OTHER")
+        service.add_pklz_files([f_other])
+        view._availability_cache[f_other] = True
+
+        with patch.object(
+            view._track_model, "set_tracks", wraps=view._track_model.set_tracks
+        ) as set_tracks_spy:
+            view.refresh_catalog(probe_availability=False)
+            qapp.processEvents()
+            assert set_tracks_spy.call_count == 0
+        assert view._track_filter_input.text() == "1986"
+
+        # 2. Availability flips True -> False while tracks are already loaded:
+        #    offline badge appears, Reveal disables, filter & track scroll stay untouched, no set_tracks reload
+        with (
+            patch.object(Path, "is_file", side_effect=AssertionError("UI disk I/O")),
+            patch.object(
+                view._track_model, "set_tracks", wraps=view._track_model.set_tracks
+            ) as set_tracks_spy,
+        ):
+            view._on_availability_probed({f1: False})
+            qapp.processEvents()
+            assert set_tracks_spy.call_count == 0
+
+        assert view._offline_badge.isVisible() is True
+        assert view._inspector_reveal_btn.isEnabled() is False
+        assert view._track_filter_input.text() == "1986"
+        if tracks_vbar is not None and saved_track_scroll > 0:
+            assert tracks_vbar.value() == saved_track_scroll
+
+        # 3. Selected archive metadata updates while back online ->
+        #    header/stats refresh, filter preserved & re-applied, skip_disk_check=True used
+        updated_tracks = [
+            "/music/New_1986_Hit.mp3",
+            "/music/Other_1999.mp3",
+        ]
+        service._repo.upsert_entry(
+            f1,
+            "selected",
+            batch_index=1,
+            track_count=2,
+            total_hashes=999,
+            file_size_bytes=4096,
+            sha256_hash="beef5678" * 8,
+        )
+        service._repo.upsert_track_cache(entry_f1.id, updated_tracks)
+        view._availability_cache[f1] = True
+
+        with (
+            patch.object(
+                service,
+                "get_cached_database_track_names",
+                wraps=service.get_cached_database_track_names,
+            ) as cache_spy,
+            patch.object(Path, "is_file", side_effect=AssertionError("UI disk I/O")),
+            patch.object(Path, "stat", side_effect=AssertionError("UI disk I/O")),
+        ):
+            view.refresh_catalog(probe_availability=False)
+            qapp.processEvents()
+
+            assert cache_spy.call_count == 1
+            assert cache_spy.call_args.kwargs.get("skip_disk_check") is True
+
+        assert view._offline_badge.isVisible() is False
+        assert "999" in view._details_stats_label.text()
+        assert view._track_filter_input.text() == "1986"
+        assert _visible_track_names(view) == ["New_1986_Hit.mp3"]
+
+        # 4. Snapshot clears when switching to Folder Inspector and back to same Archive
+        root_item = view._tree_widget.topLevelItem(0)
+        assert root_item is not None
+        view._tree_widget.setCurrentItem(root_item)
+        qapp.processEvents()
+        assert view._inspector_stack.currentIndex() == 2
+
+        view._tree_widget.setCurrentItem(f1_item)
+        qapp.processEvents()
+        assert view._inspector_stack.currentIndex() == 1
+    finally:
+        view.close()
+        view.shutdown_worker(timeout_ms=2000)
+

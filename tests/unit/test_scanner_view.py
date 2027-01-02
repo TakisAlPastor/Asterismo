@@ -1732,6 +1732,255 @@ def test_scanner_view_db_context_menu_check_only_folder_and_reveal_safety(
         view.shutdown_worker(timeout_ms=2000)
 
 
+def test_scanner_view_live_refresh_reuses_items_preserves_expand_and_tristates(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    """Live refreshes reconcile in place without clear(), preserve mid-indexing expand state, keep unchecked archives unchecked, and update tri-states."""
+    from src.core.config.models import LibrarySourceRecord, LibrarySourceType
+
+    cand_repo, cat_repo, matcher_service, reconciler, settings_repo = _create_mock_repos(tmp_path)
+    cand_repo.list_candidates.return_value = []
+
+    db_root = tmp_path / "DB"
+    p1 = db_root / "watzatsong" / "pack-1.pklz"
+    p2 = db_root / "watzatsong" / "pack-2.pklz"
+    p3 = db_root / "watzatsong" / "pack-3.pklz"
+
+    e1 = PklzCatalogEntry(file_path=p1, file_name=p1.name, prefix_label="wzs", track_count=10)
+    e2 = PklzCatalogEntry(file_path=p2, file_name=p2.name, prefix_label="wzs", track_count=20)
+    e2_updated = PklzCatalogEntry(file_path=p2, file_name=p2.name, prefix_label="wzs", track_count=25)
+    e3 = PklzCatalogEntry(file_path=p3, file_name=p3.name, prefix_label="wzs", track_count=15)
+
+    cat_repo.list_sources.return_value = [
+        LibrarySourceRecord(source_path=db_root, source_type=LibrarySourceType.FOLDER, is_builtin=False),
+    ]
+    cat_repo.list_entries.return_value = [e1, e2]
+
+    view = ScannerView(
+        candidate_repo=cand_repo,
+        catalog_repo=cat_repo,
+        matcher_service=matcher_service,
+        reconciler=reconciler,
+        settings_repo=settings_repo,
+        catalog_service=None,
+    )
+    try:
+        db_item = _find_tree_item_by_prefix(view._db_tree, "DB")
+        wzs_item = _find_tree_item_by_prefix(view._db_tree, "watzatsong")
+        leaf_1 = _find_tree_item_by_prefix(view._db_tree, "pack-1.pklz")
+        leaf_2 = _find_tree_item_by_prefix(view._db_tree, "pack-2.pklz")
+        assert all(x is not None for x in (db_item, wzs_item, leaf_1, leaf_2))
+
+        # User expands branches mid-indexing and unchecks pack-1.pklz
+        db_item.setExpanded(True)
+        wzs_item.setExpanded(True)
+        leaf_1.setCheckState(0, Qt.CheckState.Unchecked)
+        assert wzs_item.checkState(0) == Qt.CheckState.PartiallyChecked
+        assert db_item.checkState(0) == Qt.CheckState.PartiallyChecked
+
+        # Stream in pack-3.pklz and update pack-2.pklz without calling clear()
+        cat_repo.list_entries.return_value = [e1, e2_updated, e3]
+        with patch.object(view._db_tree, "clear", wraps=view._db_tree.clear) as spy_clear:
+            view.reload_databases(auto_check_paths={p3})
+            spy_clear.assert_not_called()
+
+        assert _find_tree_item_by_prefix(view._db_tree, "DB") is db_item
+        assert _find_tree_item_by_prefix(view._db_tree, "watzatsong") is wzs_item
+        assert _find_tree_item_by_prefix(view._db_tree, "pack-1.pklz") is leaf_1
+        assert _find_tree_item_by_prefix(view._db_tree, "pack-2.pklz") is leaf_2
+        leaf_3 = _find_tree_item_by_prefix(view._db_tree, "pack-3.pklz")
+        assert leaf_3 is not None
+
+        # Expand state, updated counts, unchecked preservation, auto-check, and folder tri-states
+        assert db_item.isExpanded() is True
+        assert wzs_item.isExpanded() is True
+        assert leaf_2.text(1) == "25"
+        assert leaf_1.checkState(0) == Qt.CheckState.Unchecked
+        assert leaf_2.checkState(0) == Qt.CheckState.Checked
+        assert leaf_3.checkState(0) == Qt.CheckState.Checked
+        assert wzs_item.checkState(0) == Qt.CheckState.PartiallyChecked
+        assert db_item.checkState(0) == Qt.CheckState.PartiallyChecked
+        assert set(view.get_selected_database_paths()) == {p2, p3}
+
+        # Pruning unchecked pack-1.pklz updates folder tri-states to Checked in place
+        cat_repo.list_entries.return_value = [e2_updated, e3]
+        with patch.object(view._db_tree, "clear", wraps=view._db_tree.clear) as spy_clear:
+            view.reload_databases()
+            spy_clear.assert_not_called()
+
+        assert _find_tree_item_by_prefix(view._db_tree, "pack-1.pklz") is None
+        assert _find_tree_item_by_prefix(view._db_tree, "watzatsong") is wzs_item
+        assert wzs_item.checkState(0) == Qt.CheckState.Checked
+        assert db_item.checkState(0) == Qt.CheckState.Checked
+    finally:
+        view.shutdown_worker(timeout_ms=2000)
+
+
+def test_scanner_view_offline_online_transitions_reset_foreground_and_checkability_in_place(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    """Offline-to-online and online-to-offline transitions reuse items and reset columns 0/1 ForegroundRole and ItemIsUserCheckable on archives and folders."""
+    from PySide6.QtGui import QBrush, QColor
+    from src.core.config.models import LibrarySourceRecord, LibrarySourceType
+    from src.ui.theme import get_palette
+
+    cand_repo, cat_repo, matcher_service, reconciler, settings_repo = _create_mock_repos(tmp_path)
+    cand_repo.list_candidates.return_value = []
+
+    db_root = tmp_path / "DB"
+    p_only = db_root / "offline_only" / "only.pklz"
+    p_online = db_root / "mixed" / "a.pklz"
+    p_off = db_root / "mixed" / "b.pklz"
+
+    cat_repo.list_sources.return_value = [
+        LibrarySourceRecord(source_path=db_root, source_type=LibrarySourceType.FOLDER, is_builtin=False),
+    ]
+    cat_repo.list_entries.return_value = [
+        PklzCatalogEntry(file_path=p_only, file_name=p_only.name, prefix_label="off", track_count=4),
+        PklzCatalogEntry(file_path=p_online, file_name=p_online.name, prefix_label="mix", track_count=8),
+        PklzCatalogEntry(file_path=p_off, file_name=p_off.name, prefix_label="mix", track_count=6),
+    ]
+
+    view = ScannerView(
+        candidate_repo=cand_repo,
+        catalog_repo=cat_repo,
+        matcher_service=matcher_service,
+        reconciler=reconciler,
+        settings_repo=settings_repo,
+        catalog_service=None,
+    )
+    try:
+        pal = get_palette(view._theme)
+        expected_amber = QColor(pal.status_missing_text)
+
+        view._on_catalog_availability_probed({p_only: False, p_online: True, p_off: False})
+
+        folder_only = _find_tree_item_by_prefix(view._db_tree, "offline_only")
+        leaf_only = _find_tree_item_by_prefix(
+            view._db_tree, f"{ui_strings.SCANNER_DB_OFFLINE_PREFIX} only.pklz"
+        )
+        folder_mixed = _find_tree_item_by_prefix(view._db_tree, "mixed")
+        leaf_off = _find_tree_item_by_prefix(
+            view._db_tree, f"{ui_strings.SCANNER_DB_OFFLINE_PREFIX} b.pklz"
+        )
+        assert all(x is not None for x in (folder_only, leaf_only, folder_mixed, leaf_off))
+
+        # Initially offline archive and all-offline folder have amber foreground on columns 0 & 1 and no checkability
+        for item in (folder_only, leaf_only, leaf_off):
+            assert not (item.flags() & Qt.ItemFlag.ItemIsUserCheckable)
+            assert item.checkState(0) == Qt.CheckState.Unchecked
+            for col in (0, 1):
+                fg = item.data(col, Qt.ItemDataRole.ForegroundRole)
+                assert fg is not None
+                color = fg.color() if isinstance(fg, QBrush) else fg
+                assert color == expected_amber
+
+        # Transition both offline archives back online in place
+        with patch.object(view._db_tree, "clear", wraps=view._db_tree.clear) as spy_clear:
+            view._on_catalog_availability_probed({p_only: True, p_off: True})
+            spy_clear.assert_not_called()
+
+        assert _find_tree_item_by_prefix(view._db_tree, "offline_only") is folder_only
+        assert _find_tree_item_by_prefix(view._db_tree, "only.pklz") is leaf_only
+        assert _find_tree_item_by_prefix(view._db_tree, "mixed") is folder_mixed
+        assert _find_tree_item_by_prefix(view._db_tree, "b.pklz") is leaf_off
+
+        for item in (folder_only, leaf_only, leaf_off):
+            assert bool(item.flags() & Qt.ItemFlag.ItemIsUserCheckable) is True
+            assert item.checkState(0) == Qt.CheckState.Checked
+            assert item.data(0, Qt.ItemDataRole.ForegroundRole) is None
+            assert item.data(1, Qt.ItemDataRole.ForegroundRole) is None
+
+        # Transition only.pklz back offline in place -> folder_only and leaf_only regain amber on cols 0 & 1 and lose checkability
+        view._on_catalog_availability_probed({p_only: False})
+        assert _find_tree_item_by_prefix(view._db_tree, "offline_only") is folder_only
+        assert _find_tree_item_by_prefix(
+            view._db_tree, f"{ui_strings.SCANNER_DB_OFFLINE_PREFIX} only.pklz"
+        ) is leaf_only
+        for item in (folder_only, leaf_only):
+            assert not (item.flags() & Qt.ItemFlag.ItemIsUserCheckable)
+            assert item.checkState(0) == Qt.CheckState.Unchecked
+            for col in (0, 1):
+                fg = item.data(col, Qt.ItemDataRole.ForegroundRole)
+                assert fg is not None
+                color = fg.color() if isinstance(fg, QBrush) else fg
+                assert color == expected_amber
+    finally:
+        view.shutdown_worker(timeout_ms=2000)
+
+
+def test_scanner_view_active_filter_preserves_user_collapsed_folders_on_live_refresh(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    """Steady-state live refreshes under an active DB filter keep user-collapsed folders collapsed while auto-expanding newly created matching folders."""
+    from src.core.config.models import LibrarySourceRecord, LibrarySourceType
+
+    cand_repo, cat_repo, matcher_service, reconciler, settings_repo = _create_mock_repos(tmp_path)
+    cand_repo.list_candidates.return_value = []
+
+    db_root = tmp_path / "DB"
+    p_wzs_1 = db_root / "watzatsong" / "pack-1.pklz"
+    p_wzs_2 = db_root / "watzatsong" / "pack-2.pklz"
+    p_extra = db_root / "watzatsong_extra" / "pack-3.pklz"
+    p_other = db_root / "other" / "misc.pklz"
+
+    e_wzs_1 = PklzCatalogEntry(file_path=p_wzs_1, file_name=p_wzs_1.name, prefix_label="wzs", track_count=10)
+    e_wzs_2 = PklzCatalogEntry(file_path=p_wzs_2, file_name=p_wzs_2.name, prefix_label="wzs", track_count=12)
+    e_extra = PklzCatalogEntry(file_path=p_extra, file_name=p_extra.name, prefix_label="extra", track_count=7)
+    e_other = PklzCatalogEntry(file_path=p_other, file_name=p_other.name, prefix_label="other", track_count=5)
+
+    cat_repo.list_sources.return_value = [
+        LibrarySourceRecord(source_path=db_root, source_type=LibrarySourceType.FOLDER, is_builtin=False),
+    ]
+    cat_repo.list_entries.return_value = [e_wzs_1, e_other]
+
+    view = ScannerView(
+        candidate_repo=cand_repo,
+        catalog_repo=cat_repo,
+        matcher_service=matcher_service,
+        reconciler=reconciler,
+        settings_repo=settings_repo,
+        catalog_service=None,
+    )
+    try:
+        view._db_filter_input.setText("watzatsong")
+
+        db_item = _find_tree_item_by_prefix(view._db_tree, "DB")
+        wzs_item = _find_tree_item_by_prefix(view._db_tree, "watzatsong")
+        other_item = _find_tree_item_by_prefix(view._db_tree, "other")
+        assert db_item is not None and wzs_item is not None and other_item is not None
+        assert db_item.isExpanded() is True
+        assert wzs_item.isExpanded() is True
+        assert other_item.isHidden() is True
+
+        # User manually collapses watzatsong while filter remains active
+        wzs_item.setExpanded(False)
+        assert wzs_item.isExpanded() is False
+
+        # Steady-state live refresh adds pack-2 into watzatsong and a new matching folder watzatsong_extra
+        cat_repo.list_entries.return_value = [e_wzs_1, e_wzs_2, e_extra, e_other]
+        view.reload_databases(auto_check_paths={p_wzs_2, p_extra})
+
+        assert _find_tree_item_by_prefix(view._db_tree, "DB") is db_item
+        assert _find_tree_item_by_prefix(view._db_tree, "watzatsong") is wzs_item
+        extra_item = _find_tree_item_by_prefix(view._db_tree, "watzatsong_extra")
+        assert extra_item is not None
+
+        # User-collapsed folder stays collapsed; newly created matching folder auto-expands
+        assert wzs_item.isHidden() is False
+        assert wzs_item.isExpanded() is False
+        assert extra_item.isHidden() is False
+        assert extra_item.isExpanded() is True
+        assert other_item.isHidden() is True
+
+        # Clearing filter restores pre-filter collapsed state
+        view._db_filter_input.setText("")
+        assert db_item.isExpanded() is False
+        assert other_item.isHidden() is False
+    finally:
+        view.shutdown_worker(timeout_ms=2000)
+
+
 def test_scanner_view_preserves_selection_and_matches_across_startup_verification_and_live_refresh(
     qapp: QApplication, tmp_path: Path
 ) -> None:
