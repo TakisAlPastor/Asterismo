@@ -87,6 +87,7 @@ from src.ui.components.library_tree_widget import (
     TrackListModel,
     sort_group_for_node,
 )
+from src.ui.components.tree_reconciler import reconcile_tree_nodes
 from src.ui.theme import (
     LAYOUT_MARGIN_SMALL,
     LAYOUT_MARGIN_STD,
@@ -288,8 +289,12 @@ class DatabaseCatalogView(QWidget):
 
         self._view_mode: str = _VIEW_MODE_TREE
         self._active_source_filter: Path | None = None
+        self._last_filter_query: str = ""
         self._expanded_node_keys: set[str] = set()
         self._selected_archive_entry: PklzCatalogEntry | None = None
+        self._selected_archive_snapshot: (
+            tuple[Path, str, int, int, int, bool] | None
+        ) = None
         self._selected_folder_node: LibraryTreeNode | None = None
 
         self._live_refresh_timer = QTimer(self)
@@ -881,7 +886,7 @@ class DatabaseCatalogView(QWidget):
             self._btn_view_tree.setChecked(normalized == _VIEW_MODE_TREE)
             self._btn_view_flat.setChecked(normalized == _VIEW_MODE_FLAT)
         self._configure_tree_columns()
-        self._apply_filter(self._search_input.text())
+        self._apply_filter(self._search_input.text(), force_clear=True)
 
     def _configure_tree_columns(self) -> None:
         header = self._tree_widget.header()
@@ -915,6 +920,8 @@ class DatabaseCatalogView(QWidget):
             header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
             for col in (2, 3, 4):
                 header.setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
+        if header.sortIndicatorSection() >= self._tree_widget.columnCount():
+            header.setSortIndicator(0, header.sortIndicatorOrder())
 
     # --------------------------------------------------------------------------
     # Source Chips & Scope Filtering
@@ -1144,13 +1151,31 @@ class DatabaseCatalogView(QWidget):
             offline_count=sum(c.offline_count for c in kept_children),
         )
 
-    def _build_catalog_tree_item(
+    @staticmethod
+    def _flatten_archive_leaves(
+        roots: tuple[LibraryTreeNode, ...],
+    ) -> list[LibraryTreeNode]:
+        """Collect all archive leaf LibraryTreeNodes in deterministic depth-first order."""
+        leaves: list[LibraryTreeNode] = []
+
+        def _walk(node: LibraryTreeNode) -> None:
+            if node.kind is LibraryNodeKind.ARCHIVE and node.entry is not None:
+                leaves.append(node)
+                return
+            for child in node.children:
+                _walk(child)
+
+        for root in roots:
+            _walk(root)
+        return leaves
+
+    def _update_tree_mode_item(
         self,
+        item: QTreeWidgetItem,
         node: LibraryTreeNode,
         *,
         mono_font: QFont,
-        prev_selected_key: str | None,
-    ) -> tuple[SortableTreeWidgetItem, QTreeWidgetItem | None]:
+    ) -> None:
         pal = get_palette(self._theme)
         is_archive = node.kind is LibraryNodeKind.ARCHIVE and node.entry is not None
         display_name = (
@@ -1163,24 +1188,23 @@ class DatabaseCatalogView(QWidget):
             else node.name
         )
 
-        item = SortableTreeWidgetItem(
-            [
-                display_name,
-                f"{node.track_count:,}",
-                f"{node.total_hashes:,}",
-                _format_size(node.file_size_bytes),
-            ],
-            sort_group=sort_group_for_node(node.kind, is_builtin=node.is_builtin),
-        )
+        item.setText(0, display_name)
+        item.setText(1, f"{node.track_count:,}")
+        item.setText(2, f"{node.total_hashes:,}")
+        item.setText(3, _format_size(node.file_size_bytes))
         item.setIcon(0, self._icon_for_node(node))
         item.setData(0, _CATALOG_NODE_META_ROLE, node)
         if is_archive and node.entry is not None:
             item.setData(0, Qt.ItemDataRole.UserRole, str(node.entry.file_path))
 
-        item.set_sort_key(0, natural_sort_key(node.name))
-        item.set_sort_key(1, int(node.track_count))
-        item.set_sort_key(2, int(node.total_hashes))
-        item.set_sort_key(3, int(node.file_size_bytes))
+        if isinstance(item, SortableTreeWidgetItem):
+            item.set_sort_group(
+                sort_group_for_node(node.kind, is_builtin=node.is_builtin)
+            )
+            item.set_sort_key(0, natural_sort_key(node.name))
+            item.set_sort_key(1, int(node.track_count))
+            item.set_sort_key(2, int(node.total_hashes))
+            item.set_sort_key(3, int(node.file_size_bytes))
 
         for col in (1, 2, 3):
             item.setTextAlignment(
@@ -1195,45 +1219,99 @@ class DatabaseCatalogView(QWidget):
                     0, f"{ui_strings.SCANNER_DB_OFFLINE_PREFIX} {node.entry.file_path}"
                 )
             else:
+                item.setData(0, Qt.ItemDataRole.ForegroundRole, None)
                 item.setToolTip(0, str(node.entry.file_path))
         else:
             item.setToolTip(0, str(node.path) if node.path is not None else node.name)
             if node.db_count > 0 and node.offline_count == node.db_count:
                 item.setForeground(0, QColor(pal.status_missing_text))
+            else:
+                item.setData(0, Qt.ItemDataRole.ForegroundRole, None)
 
-        restored: QTreeWidgetItem | None = (
-            item if prev_selected_key is not None and node.node_key == prev_selected_key else None
+    def _create_tree_mode_item(
+        self,
+        node: LibraryTreeNode,
+        *,
+        mono_font: QFont,
+    ) -> SortableTreeWidgetItem:
+        item = SortableTreeWidgetItem(
+            ["", "", "", ""],
+            sort_group=sort_group_for_node(node.kind, is_builtin=node.is_builtin),
         )
-        for child_node in node.children:
-            child_item, child_restored = self._build_catalog_tree_item(
-                child_node,
-                mono_font=mono_font,
-                prev_selected_key=prev_selected_key,
-            )
-            item.addChild(child_item)
-            if child_restored is not None:
-                restored = child_restored
+        self._update_tree_mode_item(item, node, mono_font=mono_font)
+        return item
 
-        return item, restored
-
-    def _apply_expand_state_recursive(
-        self, item: QTreeWidgetItem, *, filter_active: bool
+    def _update_flat_mode_item(
+        self,
+        item: QTreeWidgetItem,
+        node: LibraryTreeNode,
+        *,
+        location: str,
+        mono_font: QFont,
     ) -> None:
-        node = item.data(0, _CATALOG_NODE_META_ROLE)
-        if isinstance(node, LibraryTreeNode) and node.kind is not LibraryNodeKind.ARCHIVE:
-            item.setExpanded(True if filter_active else (node.node_key in self._expanded_node_keys))
-            for idx in range(item.childCount()):
-                child = item.child(idx)
-                if child is not None:
-                    self._apply_expand_state_recursive(
-                        child, filter_active=filter_active
-                    )
+        assert node.entry is not None
+        entry = node.entry
+        pal = get_palette(self._theme)
+        display_name = (
+            entry.file_name
+            if node.is_available
+            else f"{ui_strings.SCANNER_DB_OFFLINE_PREFIX} {entry.file_name}"
+        )
+
+        item.setText(0, display_name)
+        item.setText(1, location)
+        item.setText(2, f"{entry.track_count:,}")
+        item.setText(3, f"{entry.total_hashes:,}")
+        item.setText(4, _format_size(entry.file_size_bytes))
+        item.setIcon(0, self._icon_for_node(node))
+        item.setData(0, Qt.ItemDataRole.UserRole, str(entry.file_path))
+        item.setData(0, _CATALOG_NODE_META_ROLE, node)
+
+        if isinstance(item, SortableTreeWidgetItem):
+            item.set_sort_group(sort_group_for_node(LibraryNodeKind.ARCHIVE))
+            item.set_sort_key(0, natural_sort_key(entry.file_name))
+            item.set_sort_key(1, natural_sort_key(location))
+            item.set_sort_key(2, int(entry.track_count))
+            item.set_sort_key(3, int(entry.total_hashes))
+            item.set_sort_key(4, int(entry.file_size_bytes))
+
+        for col in (2, 3, 4):
+            item.setTextAlignment(
+                col, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+            )
+            item.setFont(col, mono_font)
+
+        if not node.is_available:
+            item.setForeground(0, QColor(pal.status_missing_text))
+            item.setToolTip(
+                0, f"{ui_strings.SCANNER_DB_OFFLINE_PREFIX} {entry.file_path}"
+            )
+        else:
+            item.setData(0, Qt.ItemDataRole.ForegroundRole, None)
+            item.setToolTip(0, str(entry.file_path))
+
+    def _create_flat_mode_item(
+        self,
+        node: LibraryTreeNode,
+        *,
+        location: str,
+        mono_font: QFont,
+    ) -> SortableTreeWidgetItem:
+        item = SortableTreeWidgetItem(
+            ["", "", "", "", ""],
+            sort_group=sort_group_for_node(LibraryNodeKind.ARCHIVE),
+        )
+        self._update_flat_mode_item(
+            item, node, location=location, mono_font=mono_font
+        )
+        return item
 
     @Slot(str)
-    def _apply_filter(self, filter_text: str = "") -> None:
+    def _apply_filter(self, filter_text: str = "", *, force_clear: bool = False) -> None:
         """Render Tree or Flat catalog purely in memory with zero disk I/O."""
         query = filter_text.strip().casefold()
-        pal = get_palette(self._theme)
+        filter_changed = query != self._last_filter_query
+        self._last_filter_query = query
         mono_font = self._mono_metric_font()
 
         selected_items = self._tree_widget.selectedItems()
@@ -1246,55 +1324,76 @@ class DatabaseCatalogView(QWidget):
         vbar = self._tree_widget.verticalScrollBar()
         prev_scroll = vbar.value() if vbar is not None else 0
         was_sorting = self._tree_widget.isSortingEnabled()
-        sort_col = self._tree_widget.sortColumn()
-        sort_order = (
-            self._tree_widget.header().sortIndicatorOrder()
-            if self._tree_widget.header() is not None
-            else Qt.SortOrder.AscendingOrder
-        )
 
-        restored_item: QTreeWidgetItem | None = None
+        roots = build_library_tree(
+            self._entries,
+            self._sources,
+            self._availability_cache,
+            builtin_label=ui_strings.CATALOG_SOURCE_BUILTIN,
+            standalone_label=ui_strings.CATALOG_SOURCE_STANDALONE,
+        )
+        if self._active_source_filter is not None:
+            roots = tuple(r for r in roots if r.path == self._active_source_filter)
+
+        reconciled: dict[str, QTreeWidgetItem] = {}
         with QSignalBlocker(self._tree_widget):
             self._tree_widget.setSortingEnabled(False)
-            self._tree_widget.clear()
+            if force_clear:
+                self._tree_widget.clear()
 
             if self._view_mode == _VIEW_MODE_TREE:
-                roots = build_library_tree(
-                    self._entries,
-                    self._sources,
-                    self._availability_cache,
-                    builtin_label=ui_strings.CATALOG_SOURCE_BUILTIN,
-                    standalone_label=ui_strings.CATALOG_SOURCE_STANDALONE,
-                )
-                if self._active_source_filter is not None:
-                    roots = tuple(
-                        r for r in roots if r.path == self._active_source_filter
-                    )
-
+                filtered_roots: list[LibraryTreeNode] = []
                 for root_node in roots:
                     filtered_root = self._filter_tree_node(
                         root_node, query=query, ancestor_matched=False
                     )
-                    if filtered_root is None:
-                        continue
-                    top_item, found = self._build_catalog_tree_item(
-                        filtered_root,
-                        mono_font=mono_font,
-                        prev_selected_key=prev_selected_key,
-                    )
-                    self._tree_widget.addTopLevelItem(top_item)
-                    if found is not None:
-                        restored_item = found
-                    self._apply_expand_state_recursive(
-                        top_item, filter_active=bool(query)
-                    )
-            else:
-                for entry in self._entries:
-                    if self._active_source_filter is not None:
-                        owner = find_enclosing_source_path(entry.file_path, self._sources)
-                        if owner != self._active_source_filter:
-                            continue
+                    if filtered_root is not None:
+                        filtered_roots.append(filtered_root)
 
+                filter_active = bool(query)
+
+                def _on_tree_item_created(
+                    item: QTreeWidgetItem, node: LibraryTreeNode
+                ) -> None:
+                    if node.kind is not LibraryNodeKind.ARCHIVE:
+                        item.setExpanded(
+                            True
+                            if filter_active
+                            else (node.node_key in self._expanded_node_keys)
+                        )
+
+                reconciled = reconcile_tree_nodes(
+                    self._tree_widget,
+                    filtered_roots,
+                    meta_role=_CATALOG_NODE_META_ROLE,
+                    create_item=lambda node: self._create_tree_mode_item(
+                        node, mono_font=mono_font
+                    ),
+                    update_item=lambda item, node: self._update_tree_mode_item(
+                        item, node, mono_font=mono_font
+                    ),
+                    on_item_created=_on_tree_item_created,
+                    preserve_order=False,
+                )
+
+                if filter_changed and not force_clear:
+                    for item in reconciled.values():
+                        node = item.data(0, _CATALOG_NODE_META_ROLE)
+                        if (
+                            isinstance(node, LibraryTreeNode)
+                            and node.kind is not LibraryNodeKind.ARCHIVE
+                        ):
+                            item.setExpanded(
+                                True
+                                if filter_active
+                                else (node.node_key in self._expanded_node_keys)
+                            )
+            else:
+                flat_leaves: list[LibraryTreeNode] = []
+                location_by_key: dict[str, str] = {}
+                for leaf in self._flatten_archive_leaves(roots):
+                    assert leaf.entry is not None
+                    entry = leaf.entry
                     location = format_relative_location(
                         entry,
                         self._sources,
@@ -1308,76 +1407,43 @@ class DatabaseCatalogView(QWidget):
                         and query not in location.casefold()
                     ):
                         continue
+                    location_by_key[leaf.node_key] = location
+                    flat_leaves.append(leaf)
 
-                    is_available = self._availability_cache.get(entry.file_path, True)
-                    display_name = (
-                        entry.file_name
-                        if is_available
-                        else f"{ui_strings.SCANNER_DB_OFFLINE_PREFIX} {entry.file_name}"
-                    )
-                    node = LibraryTreeNode(
-                        node_key=f"archive:{entry.file_path}",
-                        kind=LibraryNodeKind.ARCHIVE,
-                        name=entry.file_name,
-                        path=entry.file_path,
-                        is_builtin=not self._can_copy_to_builtin(entry.file_path),
-                        entry=entry,
-                        is_available=is_available,
-                        db_count=1,
-                        track_count=entry.track_count,
-                        online_track_count=entry.track_count if is_available else 0,
-                        total_hashes=entry.total_hashes,
-                        file_size_bytes=entry.file_size_bytes,
-                        offline_count=0 if is_available else 1,
-                    )
-                    item = SortableTreeWidgetItem(
-                        [
-                            display_name,
-                            location,
-                            f"{entry.track_count:,}",
-                            f"{entry.total_hashes:,}",
-                            _format_size(entry.file_size_bytes),
-                        ],
-                        sort_group=sort_group_for_node(LibraryNodeKind.ARCHIVE),
-                    )
-                    item.setIcon(0, self._icon_for_node(node))
-                    item.setData(0, Qt.ItemDataRole.UserRole, str(entry.file_path))
-                    item.setData(0, _CATALOG_NODE_META_ROLE, node)
-                    item.set_sort_key(0, natural_sort_key(entry.file_name))
-                    item.set_sort_key(1, natural_sort_key(location))
-                    item.set_sort_key(2, int(entry.track_count))
-                    item.set_sort_key(3, int(entry.total_hashes))
-                    item.set_sort_key(4, int(entry.file_size_bytes))
-
-                    for col in (2, 3, 4):
-                        item.setTextAlignment(
-                            col, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
-                        )
-                        item.setFont(col, mono_font)
-
-                    if not is_available:
-                        item.setForeground(0, QColor(pal.status_missing_text))
-                        item.setToolTip(
-                            0, f"{ui_strings.SCANNER_DB_OFFLINE_PREFIX} {entry.file_path}"
-                        )
-                    else:
-                        item.setToolTip(0, str(entry.file_path))
-
-                    self._tree_widget.addTopLevelItem(item)
-                    if prev_selected_key is not None and node.node_key == prev_selected_key:
-                        restored_item = item
+                reconciled = reconcile_tree_nodes(
+                    self._tree_widget,
+                    flat_leaves,
+                    meta_role=_CATALOG_NODE_META_ROLE,
+                    create_item=lambda node: self._create_flat_mode_item(
+                        node,
+                        location=location_by_key[node.node_key],
+                        mono_font=mono_font,
+                    ),
+                    update_item=lambda item, node: self._update_flat_mode_item(
+                        item,
+                        node,
+                        location=location_by_key[node.node_key],
+                        mono_font=mono_font,
+                    ),
+                    preserve_order=False,
+                )
 
             self._tree_widget.setSortingEnabled(was_sorting)
-            if was_sorting and 0 <= sort_col < self._tree_widget.columnCount():
-                self._tree_widget.sortItems(sort_col, sort_order)
 
-            if restored_item is not None:
+            restored_item = (
+                reconciled.get(prev_selected_key)
+                if prev_selected_key is not None
+                else None
+            )
+            if restored_item is not None and (
+                self._tree_widget.currentItem() is not restored_item
+                or not restored_item.isSelected()
+            ):
                 self._tree_widget.setCurrentItem(restored_item)
             if vbar is not None:
                 vbar.setValue(min(prev_scroll, vbar.maximum()))
 
-        if prev_selected_key is not None and restored_item is None:
-            self._on_tree_selection_changed()
+        self._sync_inspector_with_selection()
 
     # --------------------------------------------------------------------------
     # Dual Inspector (Empty / Archive / Folder)
@@ -1401,22 +1467,173 @@ class DatabaseCatalogView(QWidget):
         else:
             self._show_folder_inspector(node)
 
+    @staticmethod
+    def _archive_snapshot(
+        entry: PklzCatalogEntry, is_available: bool
+    ) -> tuple[Path, str, int, int, int, bool]:
+        return (
+            entry.file_path,
+            entry.sha256_hash or "",
+            entry.track_count,
+            entry.total_hashes,
+            entry.file_size_bytes,
+            is_available,
+        )
+
+    @staticmethod
+    def _folder_snapshot(
+        node: LibraryTreeNode,
+    ) -> tuple[str, LibraryNodeKind, str, Path | None, bool, bool, int, int, int, int, int]:
+        return (
+            node.node_key,
+            node.kind,
+            node.name,
+            node.path,
+            node.is_builtin,
+            node.is_available,
+            node.db_count,
+            node.track_count,
+            node.total_hashes,
+            node.file_size_bytes,
+            node.offline_count,
+        )
+
+    def _sync_inspector_with_selection(self) -> None:
+        """Synchronize the right-hand Inspector with the active tree selection after a live refresh."""
+        items = self._tree_widget.selectedItems()
+        if not items:
+            if (
+                self._inspector_stack.currentIndex() != _INSPECTOR_PAGE_EMPTY
+                or self._selected_archive_entry is not None
+                or self._selected_folder_node is not None
+            ):
+                self._show_empty_inspector()
+            return
+
+        node = items[0].data(0, _CATALOG_NODE_META_ROLE)
+        if not isinstance(node, LibraryTreeNode):
+            self._show_empty_inspector()
+            return
+
+        if node.kind is LibraryNodeKind.ARCHIVE and node.entry is not None:
+            self._sync_archive_inspector_in_place(node)
+            return
+
+        if (
+            self._inspector_stack.currentIndex() == _INSPECTOR_PAGE_FOLDER
+            and self._selected_folder_node is not None
+            and self._folder_snapshot(self._selected_folder_node)
+            == self._folder_snapshot(node)
+        ):
+            return
+        self._show_folder_inspector(node)
+
+    def _sync_archive_inspector_in_place(self, node: LibraryTreeNode) -> None:
+        """Update Archive Inspector in place when metadata or availability changes without wiping track filter."""
+        assert node.entry is not None
+        entry = node.entry
+        file_path = entry.file_path
+        is_available = self._availability_cache.get(file_path, True)
+        new_snapshot = self._archive_snapshot(entry, is_available)
+        prev_snapshot = self._selected_archive_snapshot
+
+        if (
+            self._inspector_stack.currentIndex() == _INSPECTOR_PAGE_ARCHIVE
+            and prev_snapshot == new_snapshot
+        ):
+            return
+
+        if (
+            self._inspector_stack.currentIndex() != _INSPECTOR_PAGE_ARCHIVE
+            or prev_snapshot is None
+            or prev_snapshot[0] != new_snapshot[0]
+        ):
+            self._show_archive_inspector(node, skip_disk_check=True)
+            return
+
+        metadata_changed = prev_snapshot[:5] != new_snapshot[:5]
+        sha_changed = prev_snapshot[1] != new_snapshot[1]
+        became_online_without_tracks = (
+            (not prev_snapshot[5])
+            and is_available
+            and self._track_model.rowCount() == 0
+        )
+
+        self._selected_archive_entry = entry
+        self._selected_archive_snapshot = new_snapshot
+        self._selected_folder_node = None
+
+        self._details_title.setText(entry.file_name)
+        self._details_title.setToolTip(entry.file_name)
+        self._details_path_label.setText(str(file_path))
+        full_sha = entry.sha256_hash or ""
+        self._details_sha256_label.setText(_abbreviate_sha256(full_sha))
+        self._details_sha256_label.setToolTip(full_sha)
+        self._details_stats_label.setText(
+            f"{entry.total_hashes:,} · {_format_size(entry.file_size_bytes)}"
+        )
+        self._offline_badge.setVisible(not is_available)
+        if sha_changed:
+            self._reset_sha_copy_button()
+        self._btn_copy_sha256.setEnabled(bool(entry.sha256_hash))
+        self._sync_inspector_action_states()
+
+        if not (metadata_changed or became_online_without_tracks):
+            return
+
+        self._track_proxy.setFilterFixedString(self._track_filter_input.text().strip())
+        cached_names = self._service.get_cached_database_track_names(
+            file_path, allow_offline=True, skip_disk_check=True
+        )
+        if isinstance(cached_names, list):
+            self._track_load_request_id += 1
+            self._pending_track_request = None
+            self._populate_track_list(cached_names)
+            return
+
+        if not is_available:
+            self._track_load_request_id += 1
+            self._pending_track_request = None
+            self._tracks_count_label.setText(ui_strings.CATALOG_TRACKS_FILE_NOT_FOUND)
+            self._track_model.clear()
+            return
+
+        if self._shutting_down:
+            return
+
+        self._track_load_request_id += 1
+        request_id = self._track_load_request_id
+        self._tracks_count_label.setText(ui_strings.CATALOG_LOADING_TRACKS)
+        self._track_model.clear()
+
+        if self._track_thread is not None:
+            self._pending_track_request = (request_id, file_path)
+        else:
+            self._start_track_loader(request_id, file_path)
+
     def _show_empty_inspector(self) -> None:
         self._track_load_request_id += 1
         self._pending_track_request = None
         self._selected_archive_entry = None
+        self._selected_archive_snapshot = None
         self._selected_folder_node = None
         self._offline_badge.setVisible(False)
         self._track_model.clear()
         self._inspector_stack.setCurrentIndex(_INSPECTOR_PAGE_EMPTY)
 
-    def _show_archive_inspector(self, node: LibraryTreeNode) -> None:
+    def _show_archive_inspector(
+        self,
+        node: LibraryTreeNode,
+        *,
+        skip_disk_check: bool = False,
+    ) -> None:
         assert node.entry is not None
         entry = node.entry
         file_path = entry.file_path
         is_available = self._availability_cache.get(file_path, True)
 
         self._selected_archive_entry = entry
+        self._selected_archive_snapshot = self._archive_snapshot(entry, is_available)
         self._selected_folder_node = None
         self._inspector_stack.setCurrentIndex(_INSPECTOR_PAGE_ARCHIVE)
 
@@ -1439,7 +1656,7 @@ class DatabaseCatalogView(QWidget):
             self._track_filter_input.clear()
         self._track_proxy.setFilterFixedString("")
 
-        if not is_available:
+        if not is_available or skip_disk_check:
             cached_names = self._service.get_cached_database_track_names(
                 file_path, allow_offline=True, skip_disk_check=True
             )
@@ -1478,6 +1695,7 @@ class DatabaseCatalogView(QWidget):
         self._track_load_request_id += 1
         self._pending_track_request = None
         self._selected_archive_entry = None
+        self._selected_archive_snapshot = None
         self._selected_folder_node = node
         self._inspector_stack.setCurrentIndex(_INSPECTOR_PAGE_FOLDER)
 
@@ -2018,7 +2236,6 @@ class DatabaseCatalogView(QWidget):
         self._card_offline[1].setText(f"{offline_count:,}")
         if changed:
             self._apply_filter(self._search_input.text())
-            self._on_tree_selection_changed()
 
     @Slot(object)
     def _on_sync_completed(self, result: LibrarySyncResult) -> None:
