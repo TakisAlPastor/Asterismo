@@ -12,8 +12,8 @@
 
 ## 3. Regression & Full Suite Verification
 
-- [ ] 3.1 Run the Scanner view test suite (`QT_QPA_PLATFORM=offscreen uv run --frozen --no-sync pytest tests/unit/test_scanner_view.py -v`) and verify repeated deterministic execution of `test_scanner_view_displays_bare_filename_for_windows_authored_track_on_posix` passes with zero flakes.
-- [ ] 3.2 Run the full repository test suite (`QT_QPA_PLATFORM=offscreen uv run --frozen --no-sync pytest`) and verify all tests pass with zero regressions.
+- [x] 3.1 Run the Scanner view test suite (`QT_QPA_PLATFORM=offscreen uv run --frozen --no-sync pytest tests/unit/test_scanner_view.py -v`) and verify repeated deterministic execution of `test_scanner_view_displays_bare_filename_for_windows_authored_track_on_posix` passes with zero flakes.
+- [x] 3.2 Run the full repository test suite (`QT_QPA_PLATFORM=offscreen uv run --frozen --no-sync pytest`) and verify all tests pass with zero regressions.
 
 ## Workflow follow-up
 
