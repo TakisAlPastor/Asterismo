@@ -4,7 +4,7 @@ from __future__ import annotations
 
 # Application metadata
 APP_NAME: str = "Asterismo"
-APP_VERSION: str = "0.3.0"  # x-release-please-version
+APP_VERSION: str = "0.3.1"  # x-release-please-version
 MIN_PYTHON_VERSION: tuple[int, int] = (3, 12)
 
 # File and directory names
