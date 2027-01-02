@@ -1,8 +1,17 @@
 """Behavioral unit tests for SortableTreeWidgetItem, TrackListModel, and FlowLayout."""
 from __future__ import annotations
 
-from PySide6.QtCore import QSortFilterProxyModel, Qt
+from PySide6.QtCore import (
+    QEvent,
+    QModelIndex,
+    QPointF,
+    QSignalBlocker,
+    QSortFilterProxyModel,
+    Qt,
+)
+from PySide6.QtGui import QCursor, QMouseEvent
 from PySide6.QtWidgets import QApplication, QPushButton, QTreeWidget, QWidget
+import pytest
 
 from src.core.config.models import ThemeMode
 from src.core.fingerprinter.library_tree import LibraryNodeKind, natural_sort_key
@@ -246,5 +255,170 @@ def test_library_tree_widget_renders_branches_and_syncs_theme(
     assert tree.theme == ThemeMode.LIGHT
     pixmap_light = tree.grab()
     assert not pixmap_light.isNull()
+
+    tree.close()
+
+
+def _send_hover_move(tree: LibraryTreeWidget, item: SortableTreeWidgetItem) -> None:
+    """Dispatch a mouseMoveEvent over the visual center of item in tree."""
+    rect = tree.visualItemRect(item)
+    assert not rect.isEmpty()
+    pos = QPointF(rect.center())
+    event = QMouseEvent(
+        QEvent.Type.MouseMove,
+        pos,
+        pos,
+        Qt.MouseButton.NoButton,
+        Qt.MouseButton.NoButton,
+        Qt.KeyboardModifier.NoModifier,
+    )
+    tree.mouseMoveEvent(event)
+
+
+def _populate_nested_tree(tree: LibraryTreeWidget, prefix: str = "pack") -> tuple[
+    SortableTreeWidgetItem,
+    SortableTreeWidgetItem,
+    SortableTreeWidgetItem,
+]:
+    """Populate a 3-level expanded tree and return (root, folder, leaf)."""
+    root = SortableTreeWidgetItem([f"{prefix}-root", "10"])
+    folder = SortableTreeWidgetItem([f"{prefix}-folder", "10"])
+    leaf = SortableTreeWidgetItem([f"{prefix}-leaf.pklz", "10"])
+    folder.addChild(leaf)
+    root.addChild(folder)
+    tree.addTopLevelItem(root)
+    root.setExpanded(True)
+    folder.setExpanded(True)
+    return root, folder, leaf
+
+
+def test_library_tree_widget_clears_hover_safely_across_resets_removals_and_signal_blocker(
+    qapp: QApplication,
+) -> None:
+    """Hover + clear()/takeTopLevelItem()/sort + heap churn under QSignalBlocker never crashes or keeps stale hover."""
+    _ = qapp
+    tree = LibraryTreeWidget(theme=ThemeMode.DARK)
+    tree.setColumnCount(2)
+    tree.setHeaderLabels(["Name", "Tracks"])
+    tree.resize(360, 240)
+    tree.show()
+
+    # 1. Hover a nested leaf, then clear under QSignalBlocker + heap churn + mouseMove/leave/paint
+    _, _, leaf = _populate_nested_tree(tree, "cycle1")
+    _send_hover_move(tree, leaf)
+    assert tree.hovered_index.isValid()
+
+    with QSignalBlocker(tree):
+        tree.clear()
+    assert not tree.hovered_index.isValid()
+
+    # Churn heap with temporary items to encourage memory reuse of freed C++ QTreeWidgetItems
+    churn_items = [SortableTreeWidgetItem([f"churn-{i}", str(i)]) for i in range(64)]
+    del churn_items
+
+    # Repopulate and exercise mouseMoveEvent, paint, and leaveEvent
+    _, _, leaf2 = _populate_nested_tree(tree, "cycle2")
+    _send_hover_move(tree, leaf2)
+    assert tree.hovered_index.isValid()
+    assert not tree.grab().isNull()
+
+    # 2. Remove the hovered top-level subtree via takeTopLevelItem
+    removed = tree.takeTopLevelItem(0)
+    assert removed is not None
+    del removed
+    assert not tree.hovered_index.isValid()
+
+    tree.leaveEvent(QEvent(QEvent.Type.Leave))
+    assert not tree.hovered_index.isValid()
+    assert not tree.grab().isNull()
+
+    # 3. Repeated rapid hover + clear + repopulate + sort + leave cycles
+    tree.setSortingEnabled(True)
+    for cycle in range(5):
+        root, _, nested_leaf = _populate_nested_tree(tree, f"rapid-{cycle}")
+        sibling = SortableTreeWidgetItem([f"aaa-{cycle}", "1"])
+        tree.addTopLevelItem(sibling)
+        _send_hover_move(tree, nested_leaf)
+        tree.sortItems(0, Qt.SortOrder.DescendingOrder)
+        assert not tree.grab().isNull()
+        with QSignalBlocker(tree):
+            tree.clear()
+        assert not tree.hovered_index.isValid()
+        tree.leaveEvent(QEvent(QEvent.Type.Leave))
+        _ = root
+
+    # 4. Guard against invalid or collapsed/empty visual rects
+    assert tree._row_update_rect(QModelIndex()).isEmpty()
+    root, folder, collapsed_leaf = _populate_nested_tree(tree, "collapsed")
+    folder.setExpanded(False)
+    collapsed_idx = tree.indexFromItem(collapsed_leaf, 0)
+    assert tree._row_update_rect(collapsed_idx).isEmpty()
+    _ = root
+
+    tree.close()
+
+
+def test_library_tree_widget_resyncs_stationary_cursor_hover_across_sort_and_row_removal(
+    qapp: QApplication,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stationary cursor over the viewport retains branch-gutter hover across layoutChanged and rowsRemoved."""
+    _ = qapp
+    tree = LibraryTreeWidget(theme=ThemeMode.DARK)
+    tree.setColumnCount(2)
+    tree.setHeaderLabels(["Name", "Tracks"])
+    tree.setSortingEnabled(True)
+
+    alpha = SortableTreeWidgetItem(["alpha.pklz", "10"])
+    alpha.set_sort_key(0, natural_sort_key("alpha.pklz"))
+    beta = SortableTreeWidgetItem(["beta.pklz", "20"])
+    beta.set_sort_key(0, natural_sort_key("beta.pklz"))
+    tree.addTopLevelItems([alpha, beta])
+    tree.sortItems(0, Qt.SortOrder.AscendingOrder)
+
+    tree.resize(360, 220)
+    tree.show()
+
+    # Position the stationary cursor over row 0 (alpha initially)
+    row0_local = tree.visualItemRect(alpha).center()
+    row0_global = tree.viewport().mapToGlobal(row0_local)
+    _send_hover_move(tree, alpha)
+    assert tree.hovered_index == tree.indexFromItem(alpha, 0)
+
+    under_mouse = True
+    monkeypatch.setattr(tree.viewport(), "underMouse", lambda: under_mouse)
+    monkeypatch.setattr(QCursor, "pos", staticmethod(lambda: row0_global))
+
+    # 1. Sorting reverses order (beta moves into row 0); stationary cursor re-syncs to beta
+    tree.sortItems(0, Qt.SortOrder.DescendingOrder)
+    assert tree.topLevelItem(0) is beta
+    assert tree.hovered_index.isValid()
+    assert tree.hovered_index == tree.indexFromItem(beta, 0)
+
+    # 2. Removing row 0 shifts alpha back into row 0; stationary cursor re-syncs to alpha
+    removed = tree.takeTopLevelItem(0)
+    assert removed is beta
+    del removed
+    assert tree.topLevelItem(0) is alpha
+    assert tree.hovered_index.isValid()
+    assert tree.hovered_index == tree.indexFromItem(alpha, 0)
+
+    # 3. Removing the last remaining row leaves empty space under the cursor -> hover invalid
+    removed_last = tree.takeTopLevelItem(0)
+    assert removed_last is alpha
+    del removed_last
+    assert not tree.hovered_index.isValid()
+
+    # 4. When cursor is NOT over viewport (underMouse() == False), sort clears hover without re-syncing
+    gamma = SortableTreeWidgetItem(["gamma.pklz", "5"])
+    delta = SortableTreeWidgetItem(["delta.pklz", "15"])
+    tree.addTopLevelItems([gamma, delta])
+    tree.sortItems(0, Qt.SortOrder.AscendingOrder)
+    _send_hover_move(tree, gamma)
+    assert tree.hovered_index == tree.indexFromItem(gamma, 0)
+
+    under_mouse = False
+    tree.sortItems(0, Qt.SortOrder.DescendingOrder)
+    assert not tree.hovered_index.isValid()
 
     tree.close()

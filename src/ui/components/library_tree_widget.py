@@ -13,7 +13,7 @@ from PySide6.QtCore import (
     QRect,
     Qt,
 )
-from PySide6.QtGui import QColor, QMouseEvent, QPainter
+from PySide6.QtGui import QColor, QCursor, QMouseEvent, QPainter
 from PySide6.QtWidgets import QTreeWidget, QTreeWidgetItem, QWidget
 
 from src.core.config.models import ThemeMode
@@ -119,45 +119,119 @@ class LibraryTreeWidget(QTreeWidget):
     ) -> None:
         super().__init__(parent)
         self._theme: ThemeMode = theme
-        self._hovered_index: QModelIndex = QModelIndex()
+        self._hovered_index: QPersistentModelIndex = QPersistentModelIndex()
         self.setIndentation(TREE_INDENTATION_PX)
         self.setUniformRowHeights(True)
         self.setMouseTracking(True)
         self.viewport().setMouseTracking(True)
+
+        model = self.model()
+        if model is not None:
+            model.modelAboutToBeReset.connect(self._clear_hovered_index)
+            model.modelReset.connect(self._clear_hovered_index)
+            model.rowsAboutToBeRemoved.connect(self._clear_hovered_index)
+            model.layoutAboutToBeChanged.connect(self._clear_hovered_index)
+            model.layoutChanged.connect(self._sync_hovered_index_from_cursor)
+            model.rowsRemoved.connect(self._sync_hovered_index_from_cursor)
 
     @property
     def theme(self) -> ThemeMode:
         """Return the currently synchronized theme mode."""
         return self._theme
 
+    @property
+    def hovered_index(self) -> QModelIndex:
+        """Return the currently hovered column-0 model index, or an invalid index if none."""
+        return (
+            QModelIndex(self._hovered_index)
+            if self._hovered_index.isValid()
+            else QModelIndex()
+        )
+
     def apply_theme(self, theme: ThemeMode) -> None:
         """Synchronize branch selection and chevron colors with the active theme."""
         self._theme = theme
         self.viewport().update()
 
+    def _clear_hovered_index(self, *_args: object) -> None:
+        """Invalidate cached hover index before or during structural model mutations."""
+        had_hover = self._hovered_index.isValid()
+        self._hovered_index = QPersistentModelIndex()
+        viewport = self.viewport()
+        if had_hover and viewport is not None:
+            viewport.update()
+
+    def _sync_hovered_index_from_cursor(self, *_args: object) -> None:
+        """Re-sync hovered row from the live cursor after layout changes or row removals."""
+        viewport = self.viewport()
+        if viewport is None or not viewport.underMouse():
+            return
+        local_pos = viewport.mapFromGlobal(QCursor.pos())
+        idx = self.indexAt(local_pos)
+        normalized = idx.siblingAtColumn(0) if idx.isValid() else QModelIndex()
+        old_idx = (
+            QModelIndex(self._hovered_index)
+            if self._hovered_index.isValid()
+            else QModelIndex()
+        )
+        if normalized != old_idx:
+            self._hovered_index = (
+                QPersistentModelIndex(normalized)
+                if normalized.isValid()
+                else QPersistentModelIndex()
+            )
+            if old_idx.isValid():
+                old_rect = self._row_update_rect(old_idx)
+                if not old_rect.isEmpty():
+                    viewport.update(old_rect)
+            if normalized.isValid():
+                new_rect = self._row_update_rect(normalized)
+                if not new_rect.isEmpty():
+                    viewport.update(new_rect)
+
     def _row_update_rect(self, index: QModelIndex) -> QRect:
         """Compute full-width viewport rectangle covering branch gutter and row cells."""
+        if not index.isValid():
+            return QRect()
         vrect = self.visualRect(index)
+        if vrect.isEmpty():
+            return QRect()
         return QRect(0, vrect.top(), self.viewport().width(), vrect.height())
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802 - Qt override
         super().mouseMoveEvent(event)
         idx = self.indexAt(event.position().toPoint())
         normalized = idx.siblingAtColumn(0) if idx.isValid() else QModelIndex()
-        if normalized != self._hovered_index:
-            old_idx = self._hovered_index
-            self._hovered_index = normalized
+        old_idx = (
+            QModelIndex(self._hovered_index)
+            if self._hovered_index.isValid()
+            else QModelIndex()
+        )
+        if normalized != old_idx:
+            self._hovered_index = (
+                QPersistentModelIndex(normalized)
+                if normalized.isValid()
+                else QPersistentModelIndex()
+            )
             if old_idx.isValid():
-                self.viewport().update(self._row_update_rect(old_idx))
+                old_rect = self._row_update_rect(old_idx)
+                if not old_rect.isEmpty():
+                    self.viewport().update(old_rect)
             if normalized.isValid():
-                self.viewport().update(self._row_update_rect(normalized))
+                new_rect = self._row_update_rect(normalized)
+                if not new_rect.isEmpty():
+                    self.viewport().update(new_rect)
 
     def leaveEvent(self, event: QEvent) -> None:  # noqa: N802 - Qt override
         super().leaveEvent(event)
         if self._hovered_index.isValid():
-            old_idx = self._hovered_index
-            self._hovered_index = QModelIndex()
-            self.viewport().update(self._row_update_rect(old_idx))
+            old_idx = QModelIndex(self._hovered_index)
+            self._hovered_index = QPersistentModelIndex()
+            old_rect = self._row_update_rect(old_idx)
+            if not old_rect.isEmpty():
+                self.viewport().update(old_rect)
+        else:
+            self._hovered_index = QPersistentModelIndex()
 
     def drawBranches(  # noqa: N802 - Qt override
         self,
@@ -173,7 +247,10 @@ class LibraryTreeWidget(QTreeWidget):
         row_index = index.siblingAtColumn(0)
         sel_model = self.selectionModel()
         is_selected = sel_model is not None and sel_model.isSelected(row_index)
-        is_hovered = self._hovered_index.isValid() and row_index == self._hovered_index
+        is_hovered = (
+            self._hovered_index.isValid()
+            and row_index == QModelIndex(self._hovered_index)
+        )
 
         painter.save()
         if is_selected:
