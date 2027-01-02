@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.3.1](https://github.com/TakisAlPastor/Asterismo/compare/v0.3.0...v0.3.1) (2027-01-02)
+
+
+### Performance Improvements
+
+* **packaging:** optimize release bundle size by dropping scipy, pruning Qt6, and upgrading compression ([#33](https://github.com/TakisAlPastor/Asterismo/issues/33)) ([74b1b99](https://github.com/TakisAlPastor/Asterismo/commit/74b1b999b96249bca7bb0b15a42ebe27f514b018))
+
+
+### Bug Fixes
+
+* **ui:** stabilize live library tree refreshes and prevent hover SIGSEGV ([#35](https://github.com/TakisAlPastor/Asterismo/issues/35)) ([4dcca6c](https://github.com/TakisAlPastor/Asterismo/commit/4dcca6c773f61c330be397452f1cfa067e4c9318))
+* **ui:** stabilize scanner candidate table state across refreshes ([#36](https://github.com/TakisAlPastor/Asterismo/issues/36)) ([229f9e3](https://github.com/TakisAlPastor/Asterismo/commit/229f9e34687254e617ad73cc34e18f69457c9b1d))
+
 ## [0.3.0](https://github.com/TakisAlPastor/Asterismo/compare/v0.2.1...v0.3.0) (2026-12-29)
 
 
